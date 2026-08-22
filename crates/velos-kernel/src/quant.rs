@@ -1,0 +1,114 @@
+//! Description of quantized tensors.
+//!
+//! A quantized tensor is not a single buffer: it is packed payload plus the
+//! metadata needed to reconstruct real numbers from it. Modelling that as a
+//! [`DType`](crate::dtype::DType) variant would let callers build tensors that
+//! cannot be interpreted, so it gets its own view type instead.
+
+use crate::shape::Shape;
+use crate::tensor::{TensorMut, TensorRef};
+
+/// Granularity at which quantization parameters are shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QuantGranularity {
+    /// One scale (and zero point) for the whole tensor.
+    PerTensor,
+    /// One per output channel, i.e. per row of a weight matrix.
+    PerChannel,
+    /// One per token, i.e. per row of an activation matrix. Computed at runtime.
+    PerToken,
+    /// One per contiguous run of `size` elements along the reduction axis.
+    PerGroup {
+        /// Number of elements sharing a scale. Typically 32, 64 or 128.
+        size: usize,
+    },
+}
+
+/// A concrete quantization format.
+///
+/// Backends advertise the exact set they accept through
+/// [`Capabilities::quant_schemes`](crate::device::Capabilities::quant_schemes);
+/// the engine is expected to match against that list at model-load time rather
+/// than discovering gaps on the first forward pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QuantScheme {
+    /// Symmetric 8-bit integer.
+    Int8 {
+        /// Scale sharing granularity.
+        granularity: QuantGranularity,
+    },
+    /// 4-bit integer, two values per byte.
+    Int4 {
+        /// Scale sharing granularity. `PerGroup` in practice.
+        granularity: QuantGranularity,
+        /// Whether a zero point is present (asymmetric) or implied to be zero.
+        asymmetric: bool,
+    },
+    /// 8-bit float, `E4M3`.
+    Fp8E4M3 {
+        /// Scale sharing granularity.
+        granularity: QuantGranularity,
+    },
+    /// NormalFloat4, as used by QLoRA.
+    Nf4 {
+        /// Scale sharing granularity. `PerGroup` in practice.
+        granularity: QuantGranularity,
+    },
+}
+
+/// How the packed payload of a quantized tensor is arranged.
+///
+/// Two backends can both claim `Int4 { PerGroup { 128 }, .. }` and still
+/// disagree on bit interleaving. This field makes that disagreement explicit,
+/// so the engine can pick a checkpoint format the backend actually reads
+/// instead of silently producing garbage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PackFormat {
+    /// Values in ascending index order, no interleaving. The reference format.
+    Linear,
+    /// AWQ / GPTQ-style interleaving used by many CUDA kernels.
+    Interleaved {
+        /// Backend-defined interleave identifier, e.g. a lane count.
+        variant: u16,
+    },
+}
+
+/// A read-only view of a quantized tensor.
+#[derive(Debug, Clone, Copy)]
+pub struct QuantizedTensorRef<'a> {
+    /// Packed values, typically `U8` or `I32` storage.
+    pub packed: TensorRef<'a>,
+    /// Dequantization scales. Extents follow `scheme`'s granularity.
+    pub scales: TensorRef<'a>,
+    /// Zero points, present only for asymmetric schemes.
+    pub zero_points: Option<TensorRef<'a>>,
+    /// Per-group bias added after dequantization, used by some GPTQ exports.
+    pub group_bias: Option<TensorRef<'a>>,
+    /// Format the payload was quantized in.
+    pub scheme: QuantScheme,
+    /// Payload packing.
+    pub pack: PackFormat,
+    /// Logical (dequantized) extents, which `packed.desc.shape` does not carry.
+    pub logical_shape: Shape,
+}
+
+/// A writable view of a quantized tensor, used as the destination of
+/// quantization operations.
+#[derive(Debug)]
+pub struct QuantizedTensorMut<'a> {
+    /// Packed values.
+    pub packed: TensorMut<'a>,
+    /// Dequantization scales.
+    pub scales: TensorMut<'a>,
+    /// Zero points, for asymmetric schemes.
+    pub zero_points: Option<TensorMut<'a>>,
+    /// Target format.
+    pub scheme: QuantScheme,
+    /// Target packing.
+    pub pack: PackFormat,
+    /// Logical (dequantized) extents.
+    pub logical_shape: Shape,
+}
