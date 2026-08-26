@@ -1,0 +1,17 @@
+//! Operation groups: one trait per [`OpGroup`](crate::device::OpGroup)
+//! variant, landing incrementally.
+//!
+//! Each group trait becomes a supertrait of
+//! [`Kernels`](crate::backend::Kernels) when it lands, which is what forces
+//! every backend to answer every entry point — a backend that lacks a group
+//! still implements its methods and returns
+//! [`KernelError::Unsupported`](crate::KernelError::Unsupported), and the
+//! engine rules that path out at start-up via
+//! [`Capabilities::op_groups`](crate::device::Capabilities::op_groups).
+//!
+//! [`norm`] landed first as the end-to-end pathfinder (simplest contract: no
+//! workspace); the five mandatory groups (`Transfer`,
+//! `Shape`, `Elementwise`, `Reduce`, `Matmul`) follow per the roadmap in
+//! `docs/design/kernel-api.md` §10.
+
+pub mod norm;

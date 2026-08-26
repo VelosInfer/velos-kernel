@@ -1,5 +1,5 @@
 [package]
-name = "velos-kernel"
+name = "hal_api"
 description = "Hardware-agnostic kernel abstraction layer for the Velos inference engine"
 version.workspace = true
 edition.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+half = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

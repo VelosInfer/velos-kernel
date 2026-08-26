@@ -96,10 +96,10 @@ pub trait DeviceContext: Send + Sync {
 
 /// The complete operation surface of a device.
 ///
-/// This is the seam the engine codes against. It will gain one supertrait per
-/// [`OpGroup`](crate::device::OpGroup) as the groups are declared, which is why
-/// it is currently empty: the aggregation point is part of the architecture,
-/// the group contents are not settled yet.
+/// This is the seam the engine codes against. It gains one supertrait per
+/// [`OpGroup`](crate::device::OpGroup) as the groups are declared;
+/// [`NormOps`](crate::ops::norm::NormOps) landed first as the end-to-end
+/// pathfinder.
 ///
 /// Aggregating instead of exposing `Option<&dyn SomeOps>` accessors keeps
 /// engine call sites free of unwrapping. A backend that lacks a group still
@@ -107,7 +107,7 @@ pub trait DeviceContext: Send + Sync {
 /// [`KernelError::Unsupported`](crate::KernelError::Unsupported); the engine is
 /// expected to have ruled that out via [`DeviceContext::capabilities`] long
 /// before it issues a launch.
-pub trait Kernels: Send + Sync {
+pub trait Kernels: crate::ops::norm::NormOps + Send + Sync {
     /// Name of the backend implementing these kernels, for error attribution.
     fn backend_name(&self) -> &'static str;
 }
@@ -136,7 +136,6 @@ pub trait BackendPlugin: Send + Sync {
     /// returned `true`.
     fn instantiate(&self) -> Result<Arc<dyn KernelBackend>>;
 }
-
 /// Process-wide directory of backends.
 pub trait BackendRegistry: Send + Sync {
     /// Adds a plugin. Registering a name twice replaces the earlier entry,

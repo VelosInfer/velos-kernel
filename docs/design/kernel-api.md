@@ -2,7 +2,7 @@
 
 状态：**草案，待评审**
 版本：v0.0.1
-适用范围：`velos-kernel` crate（纯接口，不含任何实现）
+适用范围：`hal_api` crate（纯接口，不含任何实现）
 
 ---
 
@@ -13,11 +13,11 @@
 - **engine**：请求批处理、调度、KV cache 策略、模型结构、采样策略。随业务和算法演进，改动频繁。
 - **kernel**：每种硬件各写一遍的算子、内存管理、流同步。随硬件供应商演进，改动昂贵。
 
-`velos-kernel` 就是这两者之间的那一条线。它的唯一职责是：**让 engine 完整表达一次前向计算，而全程不出现任何厂商 API 的名字**。
+`hal_api` 就是这两者之间的那一条线。它的唯一职责是：**让 engine 完整表达一次前向计算，而全程不出现任何厂商 API 的名字**。
 
 ```
         engine：批处理 / 调度 / KV cache 策略 / 模型图 / 采样
- ─────────────────────────────────────────────────────────────  velos-kernel（本 crate）
+ ─────────────────────────────────────────────────────────────  hal_api（本 crate）
         backend：CPU 参考实现 / CUDA / ROCm / Metal / NPU ...
 ```
 
@@ -544,9 +544,15 @@ k.matmul(attn_out.as_mut(), ctx_states.as_ref(), wo.as_ref(), None, &plan.o_gemm
 5. **`Moe` / `Collective` 是否需要提到第一波**（§5）。如果首个目标模型是 MoE，或首日就要张量并行，就得提前。
 6. **量化 `PackFormat` 的粒度**（§3.9）。当前用 `Interleaved { variant: u16 }` 这种后端自定义标识，是否要改成显式枚举 AWQ / GPTQ / Marlin 等具体格式。
 7. **文档语言约定**：设计文档中文，代码 rustdoc 英文。是否统一成中文。
+8. **算子级变体选择与执行绑定层**：变体选择走 launch 期 `VariantSet` 查表（键为每个算子自定义的小 struct），engine 经由 `Executor` 获得无上下文的调用点。启动期 `plan_*` + `OpPlan` 句柄方案已评审后移除，理由见 `exec-layer.md` 顶部的决策变更说明。
+9. **宽签名算子的参数形态**：操作数超过约 5 个的算子（attention、sampling）用 args 结构体，必填字段直填、可缺省项聚合进带 `Default` 的 `#[non_exhaustive]` opts 子结构；窄签名算子维持位置参数。影响 §5 各组 trait 与 `Executor` 配对方法的签名，见 `exec-layer.md` §3.6/§4.3。
+
+（历史记录：曾设计过进程级 facade 与 sgl-kernel 风格的逐算子注册表两个便利层方案，均已评审后移除；后者的 trace 与数值 bisect 机制保留为 `exec-layer.md` 的开放问题。）
 
 ---
 
 ## 10. 下一步
 
 按你确认的结论，下一步只做一件事：**声明 §5 表格里必需的五个组（`Transfer` / `Shape` / `Elementwise` / `Reduce` / `Matmul`）的 trait，仍然不写实现**，并把它们挂到 `Kernels` 上。确认后再往下推进 `Norm` / `Position` / `Attention`。
+
+（进展注记：`Norm` 组的 `rms_norm` 已提前落地为端到端探路者——`ops::norm::NormOps` 挂上 `Kernels`、`exec::Executor` 长出配对转发方法，算子实现归厂商后端所有：`crates/backends/cpu`（参考实现，标量 + NEON 变体、内联执行）与 `crates/backends/cuda`（结构骨架，kernel 本体随 FFI 落地）。变体选择政策已定：**一律 launch 期查表分发**，键为每个算子自定义的小 struct（永不启发式、永不实测）；启动期 `plan_*` + `OpPlan` 句柄机制已移除，理由见 `exec-layer.md` 顶部的决策变更说明。可运行示例 `cargo run -p hal_api_cpu --example end_to_end` 验证整条链路。后端 crate 的文件布局即模板：`src/ops/` 每组一个文件，`context.rs` 的能力上报与 `ops/` 的实现同一次变更内保持一致。同功能多实现（变体）的注册与 launch 期分发骨架是跨厂商公共机制，提供在 `hal_api::variant`（`VariantSet`，可选用）；主机侧计算的 dtype 泛型辅助提供在 `hal_api::element`（`Element` trait + `half` 重导出，candle `Map1`/`UnaryOpT` 同款模式）——CPU 后端的 `ops/norm.rs` 同时是两者的用例：一份泛型标量实现按 `(dtype, hidden)` 键注册 f32/f16/bf16 三个单态化 + NEON 快路径。）

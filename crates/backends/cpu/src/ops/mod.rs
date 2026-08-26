@@ -1,0 +1,89 @@
+//! Operator implementations, one file per operation group.
+//!
+//! [`CpuKernels`] is the aggregation point: it implements
+//! [`Kernels`](hal_api::backend::Kernels) plus one group trait per file
+//! in this folder. Adding a group means adding a file here, an `impl` block
+//! on `CpuKernels`, and the matching entry in the capability report
+//! (`context.rs`), all in the same change.
+//!
+//! Ops with multiple same-semantics implementations register them in a
+//! [`VariantSet`](hal_api::variant::VariantSet) (shared machinery from
+//! the interface crate) and dispatch through it; `norm.rs` is the worked
+//! example.
+
+mod norm;
+
+use hal_api::backend::Kernels;
+use hal_api::device::DeviceId;
+use hal_api::error::{KernelError, Result};
+use hal_api::shape::Layout;
+use hal_api::tensor::{DevicePtr, TensorDesc};
+
+use crate::BACKEND_NAME;
+
+pub(crate) struct CpuKernels {
+    device: DeviceId,
+}
+
+impl CpuKernels {
+    pub(crate) fn new(device: DeviceId) -> Self {
+        Self { device }
+    }
+}
+
+impl Kernels for CpuKernels {
+    fn backend_name(&self) -> &'static str {
+        BACKEND_NAME
+    }
+}
+
+// ── shared operand validation, used by every group in this folder ──────────
+
+/// One operand as the validators see it: descriptor + location.
+pub(crate) struct Operand<'t> {
+    pub(crate) desc: &'t TensorDesc,
+    pub(crate) device: DeviceId,
+}
+
+/// Contract checks every entry point runs before touching memory
+/// (`kernel-api.md` §3.4: argument errors are reported synchronously):
+/// right device, contiguous layout, and all operands sharing one dtype
+/// (the first operand sets the expectation). Whether that dtype is
+/// *supported* is not decided here — the op's variant table answers that
+/// with `UnsupportedConfig` when no candidate accepts the key.
+pub(crate) fn check_operands(
+    op: &'static str,
+    expected_device: DeviceId,
+    operands: &[Operand<'_>],
+) -> Result<()> {
+    for o in operands {
+        if o.device != expected_device {
+            return Err(KernelError::DeviceMismatch {
+                op,
+                expected: expected_device,
+                actual: o.device,
+            });
+        }
+        if o.desc.dtype != operands[0].desc.dtype {
+            return Err(KernelError::DTypeMismatch {
+                op,
+                expected: operands[0].desc.dtype,
+                actual: o.desc.dtype,
+            });
+        }
+        if o.desc.layout != Layout::Contiguous {
+            return Err(KernelError::UnsupportedConfig {
+                op,
+                detail: "cpu reference backend only accepts contiguous operands".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a device pointer to a host address. Valid only because this
+/// backend stores virtual addresses in `DevicePtr::base`. Byte-typed;
+/// kernels cast to their element type after dtype dispatch.
+pub(crate) fn host_ptr(ptr: DevicePtr) -> *mut u8 {
+    (ptr.base + ptr.byte_offset as u64) as *mut u8
+}

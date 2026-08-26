@@ -1,12 +1,12 @@
-# velos-kernel
+# hal_api
 
 Velos 推理引擎的硬件抽象层：为 engine 提供一套与硬件无关的算子接口，使 engine 无需感知不同后端的算子差异。
 
-本仓库**只定义接口**。具体算子由独立的后端 crate（`velos-kernel-cpu`、`velos-kernel-cuda`、……）实现。
+本仓库**只定义接口**。具体算子由独立的后端 crate（`hal_api_cpu`、`hal_api_cuda`、……）实现。
 
 ```
         engine：批处理 / 调度 / KV cache 策略 / 模型图 / 采样
- ─────────────────────────────────────────────────────────────  velos-kernel
+ ─────────────────────────────────────────────────────────────  hal_api
         backend：CPU 参考实现 / CUDA / ROCm / Metal / NPU ...
 ```
 

@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/velos-kernel"]
+members = [
+    "crates/hal_api",
+    "crates/backends/cpu",
+    "crates/backends/cuda",
+]
 
 [workspace.package]
 version = "0.0.1"
@@ -10,6 +14,7 @@ license = "Apache-2.0"
 repository = "https://github.com/velos/velos-kernel"
 
 [workspace.dependencies]
+half = "2"
 thiserror = "2"
 
 [workspace.lints.rust]

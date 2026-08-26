@@ -1,7 +1,7 @@
 //! Hardware-agnostic kernel abstraction for the Velos inference engine.
 //!
 //! This crate declares *only* an interface. It contains no kernels, no vendor
-//! bindings, and no policy. Backends (`velos-kernel-cpu`, `velos-kernel-cuda`,
+//! bindings, and no policy. Backends (`hal_api_cpu`, `hal_api_cuda`,
 //! ...) implement these traits; the engine consumes them and never names a
 //! vendor API.
 //!
@@ -19,6 +19,22 @@
 //! rewritten per vendor. The interface is the smallest surface that lets those
 //! two evolve independently.
 //!
+//! # Source layout
+//!
+//! Shared vocabulary types live grouped under `src/base/` and are re-exported
+//! at the crate root (`hal_api::tensor`, ...), so the grouping is purely a
+//! source-tree concern:
+//!
+//! ```text
+//! src/backend.rs  } traits a device backend must implement
+//! src/stream.rs   }
+//! src/memory.rs   }
+//! src/ops/        }
+//! src/base/       shared vocabulary types + provided utilities
+//!                 (device, dtype, shape, tensor, quant, error, variant, element)
+//! src/exec/       engine-side binding layer; backends never reference it
+//! ```
+//!
 //! # Where to start
 //!
 //! - [`backend`] — discovery and the handle chain the engine holds.
@@ -26,28 +42,41 @@
 //! - [`stream`] — the asynchrony contract, which governs every operation.
 //! - [`device`] — capability reporting, i.e. how the engine learns what a
 //!   backend can do before it tries.
+//! - [`exec`] — the engine-facing binding layer (`Executor`). Engine-only:
+//!   backends implement the other modules' traits and never reference this
+//!   one.
+//! - [`variant`] — the backend-facing counterpart: an optional utility for
+//!   registering and dispatching same-operation implementation variants.
+//!   Variant selection is a launch-time lookup on a cheap key struct; there
+//!   is no start-up planning step.
+//! - [`element`] — typed element access for host-computing backends: one
+//!   generic kernel per op instead of one per dtype.
 //!
 //! The operation groups themselves are catalogued in
 //! `docs/design/kernel-api.md` and land incrementally as traits under `ops`.
+//! The executor design is covered in `docs/design/exec-layer.md`.
 
+mod base;
 pub mod backend;
-pub mod device;
-pub mod dtype;
-pub mod error;
+pub mod exec;
 pub mod memory;
-pub mod quant;
-pub mod shape;
+pub mod ops;
 pub mod stream;
-pub mod tensor;
+
+pub use crate::base::{device, dtype, element, error, quant, shape, tensor, variant};
 
 pub use crate::backend::{BackendPlugin, BackendRegistry, DeviceContext, KernelBackend, Kernels};
 pub use crate::device::{Capabilities, DeviceId, DeviceKind, DeviceProperties, FeatureSet, OpGroup};
 pub use crate::dtype::{AccumDType, DType, DTypeClass};
+pub use crate::element::Element;
 pub use crate::error::{KernelError, Result};
+pub use crate::exec::Executor;
 pub use crate::memory::{Allocation, DeviceAllocator, MemoryInfo, MemoryKind, Workspace};
+pub use crate::ops::norm::NormOps;
 pub use crate::quant::{
     PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef,
 };
 pub use crate::shape::{DimRange, Layout, LayoutRequirement, Shape, Strides, MAX_RANK};
 pub use crate::stream::{Event, ExecutableGraph, GraphCapture, LaunchCtx, Stream, StreamPriority};
 pub use crate::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
+pub use crate::variant::{Variant, VariantSet};

@@ -27,11 +27,12 @@ use crate::memory::Workspace;
 ///
 /// The engine uses this to keep latency-critical decode steps ahead of bulk
 /// prefill work on backends that honour priorities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum StreamPriority {
     /// Background work: weight loading, KV offload, metric collection.
     Low,
     /// Default.
+    #[default]
     Normal,
     /// Latency-critical work.
     High,
@@ -122,7 +123,6 @@ pub struct LaunchCtx<'a> {
     /// `*_workspace_size` query asked for more.
     pub workspace: Workspace<'a>,
 }
-
 /// Recording a fixed sequence of launches for cheap replay.
 ///
 /// Autoregressive decode issues the same few hundred launches every step, where

@@ -1,0 +1,24 @@
+//! Shared vocabulary and provided machinery: no trait in here is something
+//! a device backend *must* implement.
+//!
+//! - Plain data types both sides speak: [`device`] (identity, properties,
+//!   capabilities), [`dtype`], [`shape`], [`tensor`] (borrowed views),
+//!   [`quant`], [`error`].
+//! - Optional backend-side utilities with provided implementations:
+//!   [`variant`] (variant registration + dispatch), [`element`] (dtype
+//!   genericity for host-computing backends).
+//!
+//! These modules are re-exported at the crate root, so paths stay
+//! `hal_api::tensor::...` etc.; this folder exists to keep the shared
+//! vocabulary physically separate from the backend contract modules
+//! (`backend`, `stream`, `memory`, `ops/`) and the engine-side glue in
+//! `exec/`.
+
+pub mod device;
+pub mod dtype;
+pub mod element;
+pub mod error;
+pub mod quant;
+pub mod shape;
+pub mod tensor;
+pub mod variant;

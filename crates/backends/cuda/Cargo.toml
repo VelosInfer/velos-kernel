@@ -1,0 +1,42 @@
+[package]
+name = "hal_api_cuda"
+description = "CUDA backend for the hal_api interface (driver-API plumbing via cudarc; kernels land incrementally)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hal_api = { path = "../../hal_api" }
+# The vendor runtime lives *inside this crate only* and is opt-in. With the
+# `cuda` feature off, cudarc is not compiled at all, so the crate builds on any
+# host (macOS, CI without a toolkit, ...) and stays a truthful skeleton. With it
+# on, `dynamic-loading` makes cudarc dlopen `libcuda` at run time rather than
+# link it, so even the feature build needs no CUDA toolkit present and a
+# driverless host fails cleanly at run time instead of at link time.
+#
+# NOTE (see the plan's verification caveat): exact feature names track cudarc's
+# releases (currently 0.19); adjust if a name drifts. We pull only `driver` —
+# cuBLAS/nvrtc/etc. arrive with the ops that need them. The bindings version is
+# pinned (`cuda-12080`) rather than probed from `nvcc`, so the feature builds on
+# a driver-only deploy host with no toolkit; `dynamic-loading` then dlopens
+# `libcuda` at run time. Bump the `cuda-XXXXX` pin to match your target CUDA.
+cudarc = { version = "0.19", default-features = false, optional = true, features = [
+    "driver",
+    "dynamic-loading",
+    "cuda-12080",
+] }
+
+[features]
+# Turn on the real CUDA backend. Off by default on purpose (see above).
+cuda = ["dep:cudarc"]
+
+# Plumbing smoke test — runs on a real GPU host, compiles anywhere with the
+# feature. Harmless (prints "no device") when no CUDA device is present.
+[[example]]
+name = "device_smoke"
+required-features = ["cuda"]
+
+[lints]
+workspace = true
