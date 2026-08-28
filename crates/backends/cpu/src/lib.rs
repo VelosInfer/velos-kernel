@@ -21,6 +21,7 @@
 //! ```text
 //! src/
 //! ├── lib.rs      CpuBackend: discovery entry point (KernelBackend)
+//! │               CpuPlugin:  registration record (BackendPlugin)
 //! ├── context.rs  CpuContext: properties, capabilities, handle roots
 //! ├── stream.rs   CpuStream / CpuEvent: inline-completion stream
 //! ├── alloc.rs    CpuAllocator: heap allocation behind DevicePtr
@@ -29,8 +30,9 @@
 //!                   dispatched through hal_api::variant::VariantSet)
 //! ```
 //!
-//! Only [`CpuBackend`] is public: the engine drives everything else through
-//! the trait objects returned by [`KernelBackend::open`].
+//! Only [`CpuBackend`] and [`CpuPlugin`] are public: the engine drives
+//! everything else through the trait objects returned by
+//! [`KernelBackend::open`].
 
 mod alloc;
 mod context;
@@ -39,7 +41,7 @@ mod stream;
 
 use std::sync::Arc;
 
-use hal_api::backend::{DeviceContext, KernelBackend};
+use hal_api::backend::{BackendPlugin, DeviceContext, KernelBackend};
 use hal_api::device::{DeviceId, DeviceKind, DeviceProperties};
 use hal_api::error::{KernelError, Result};
 
@@ -70,5 +72,33 @@ impl KernelBackend for CpuBackend {
             return Err(KernelError::DeviceUnavailable(device));
         }
         Ok(Arc::new(context::CpuContext::new(device)?))
+    }
+}
+
+/// Registration record for [`CpuBackend`].
+///
+/// Register this last-resort backend alongside every accelerator plugin: it is
+/// available on every host, so `select_best` can always answer.
+#[derive(Debug, Default)]
+pub struct CpuPlugin;
+
+impl BackendPlugin for CpuPlugin {
+    fn name(&self) -> &'static str {
+        BACKEND_NAME
+    }
+
+    /// Lowest possible weight: any accelerator that reports itself available
+    /// outranks the reference backend.
+    fn priority(&self) -> i32 {
+        i32::MIN
+    }
+
+    /// A host always has a CPU.
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn instantiate(&self) -> Result<Arc<dyn KernelBackend>> {
+        Ok(Arc::new(CpuBackend))
     }
 }

@@ -1,8 +1,8 @@
 //! Variant registration and launch-time dispatch, for backends.
 //!
-//! The backend-side counterpart of [`exec`](crate::exec): where `exec` is
-//! shared engine-facing glue, this is shared *backend*-facing glue — a zero-
-//! policy data structure every backend may use to host multiple
+//! The backend-side counterpart of [`frontend`](crate::frontend): where
+//! `frontend` is shared caller-facing glue, this is shared *backend*-facing
+//! glue — a zero-policy data structure every backend may use to host multiple
 //! same-semantics implementations of one operation without inventing its own
 //! dispatch plumbing.
 //!

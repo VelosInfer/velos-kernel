@@ -47,7 +47,7 @@
 ## 2. 分层与句柄链
 
 ```
-BackendRegistry          进程级：这台机器上有哪些后端可用
+Registry                 进程级：这台机器上有哪些后端可用
   └─ KernelBackend       一个厂商 runtime：它能驱动哪些设备
        └─ DeviceContext  一张卡：持有 allocator / stream / kernels
             └─ Kernels   算子面：engine 真正调用的东西
@@ -201,6 +201,10 @@ Transformer 推理最高用到 rank 5（paged KV cache）。用 `Vec<usize>` 会
 - `is_available()` 必须便宜、不 panic、**不能把驱动初始化留下来**——它会在每台机器上对每个已注册插件调用一次。仅仅编译进了 CUDA 后端，不应该导致在无 GPU 的机器上初始化 CUDA。
 - `instantiate()` 只在 `is_available()` 为真时调用。
 - `priority()` 决定 `select_best()` 的选择顺序，CPU 参考后端排最低，天然成为 fallback。
+
+注册表本身不碰厂商 API，所以具体实现就放在本 crate 里，并且**只有一个实现、一个进程单例** `Registry::global()`——注册是启动期动作，没有天然的持有者，套一层 trait 再留出"换个注册表实现"的口子属于没有需求的抽象。它落在 `frontend/registry.rs`（`RwLock<Vec<Arc<dyn BackendPlugin>>>`，同名注册原地替换）而不是 `backend.rs`：后者只放后端必须实现的 trait，而"选哪个后端"是调用方的动作，和 `Executor` 同属调用方一侧。插件代码一律在锁外调用，插件里再回查注册表也不会死锁。
+
+"不能把驱动初始化留下来"这条约束决定了 CUDA 插件的探测方式：不能调 `cuInit`，于是退化成驱动**存在性**探测——Linux 上查 `/dev/nvidiactl`（内核模块已加载）与 `/dev/nvidia0`（本 namespace 至少暴露了一张卡，容器只分到 0 张卡时这条才判得对）；feature 关闭时直接返回 `false`；其他平台没有同等便宜的探测，交由 `devices()` / `open()` 定论。
 
 ### 3.14 graph capture 从第一天就在抽象里
 
@@ -393,12 +397,17 @@ pub trait BackendPlugin: Send + Sync {
     fn instantiate(&self) -> Result<Arc<dyn KernelBackend>>;
 }
 
-pub trait BackendRegistry: Send + Sync {
-    fn register(&self, plugin: Arc<dyn BackendPlugin>) -> Result<()>;
-    fn registered(&self) -> Vec<&'static str>;
-    fn available(&self) -> Vec<&'static str>;
-    fn get(&self, name: &str) -> Result<Arc<dyn KernelBackend>>;
-    fn select_best(&self) -> Result<Arc<dyn KernelBackend>>;
+/// 唯一实现 + 进程单例，落在 `frontend/registry.rs`（见 §3.13）：调用方一侧，不是后端契约。
+pub struct Registry { /* RwLock<Vec<Arc<dyn BackendPlugin>>> */ }
+
+impl Registry {
+    pub fn global() -> &'static Registry;
+    pub fn new() -> Self;                 // 仅供测试隔离
+    pub fn register(&self, plugin: Arc<dyn BackendPlugin>);   // 无可失败之处
+    pub fn registered(&self) -> Vec<&'static str>;
+    pub fn available(&self) -> Vec<&'static str>;
+    pub fn get(&self, name: &str) -> Result<Arc<dyn KernelBackend>>;
+    pub fn select_best(&self) -> Result<Arc<dyn KernelBackend>>;
 }
 ```
 
@@ -487,8 +496,10 @@ pub struct FeatureSet {
 下面是伪代码，用来检验接口形状是否顺手；算子名是 §5 的规划名，尚未声明。
 
 ```rust
-// 启动期：选后端、开设备、按能力特化计划
-let backend = registry.select_best()?;
+// 启动期：注册后端、选后端、开设备、按能力特化计划
+Registry::global().register(Arc::new(CudaPlugin));
+Registry::global().register(Arc::new(CpuPlugin));   // priority 最低，兜底
+let backend = Registry::global().select_best()?;
 let ctx = backend.open(DeviceId { kind: DeviceKind::Cuda, index: 0 })?;
 
 let caps = ctx.capabilities();

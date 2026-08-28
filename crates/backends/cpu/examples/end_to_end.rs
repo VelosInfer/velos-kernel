@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! main()                              engine 侧（本文件只有 engine 代码）
-//!   CpuBackend::open()                后端发现与设备打开（KernelBackend 链）
+//!   Registry::global().register(CpuPlugin)  后端注册：唯一点名后端 crate 的地方
+//!   registry.select_best()            按 priority 选出可用后端
+//!   backend.open(device)              打开设备（KernelBackend 链）
 //!   ctx.capabilities()                启动期能力检查
 //!   ctx.allocator().allocate()        裸分配（内存归 engine 管）
 //!   TensorRef / TensorMut             描述视图（不搬数据）
@@ -20,16 +22,16 @@
 //! ```
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
-use hal_api::backend::KernelBackend;
 use hal_api::device::OpGroup;
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::exec::Executor;
+use hal_api::frontend::{Executor, Registry};
 use hal_api::memory::{MemoryKind, Workspace};
 use hal_api::shape::{Layout, Shape, MAX_RANK};
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
-use hal_api_cpu::CpuBackend;
+use hal_api_cpu::CpuPlugin;
 
 fn shape_of(dims: &[usize]) -> Shape {
     let mut s = Shape {
@@ -45,8 +47,13 @@ fn main() -> Result<()> {
     const HIDDEN: usize = 8;
     const EPS: f32 = 1e-6;
 
-    // 1. 后端发现 → 打开设备（真实 engine 走 BackendRegistry::select_best）
-    let backend = CpuBackend;
+    // 1. 后端注册 → 选型 → 打开设备（标准发现路径）
+    //    注册是整条链上唯一需要点名具体后端 crate 的地方；真实 engine 会在这里
+    //    把 CudaPlugin 等一并注册进去，CpuPlugin 的 priority 最低，天然做兜底。
+    let registry = Registry::global();
+    registry.register(Arc::new(CpuPlugin));
+
+    let backend = registry.select_best()?;
     let device = backend.devices()?[0];
     let ctx = backend.open(device)?;
 
@@ -126,6 +133,8 @@ fn main() -> Result<()> {
             max_abs_diff = max_abs_diff.max((device_out[r * HIDDEN + i] - expected).abs());
         }
     }
+    println!("registered     : {:?}", registry.registered());
+    println!("available      : {:?}", registry.available());
     println!("backend        : {}", ctx.backend_name());
     println!("device         : {:?} ({})", ctx.device(), ctx.properties().name);
     println!("op             : rms_norm [{ROWS}x{HIDDEN}] f32, eps={EPS}");

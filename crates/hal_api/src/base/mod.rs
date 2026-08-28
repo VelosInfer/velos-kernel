@@ -11,8 +11,8 @@
 //! These modules are re-exported at the crate root, so paths stay
 //! `hal_api::tensor::...` etc.; this folder exists to keep the shared
 //! vocabulary physically separate from the backend contract modules
-//! (`backend`, `stream`, `memory`, `ops/`) and the engine-side glue in
-//! `exec/`.
+//! (`backend`, `stream`, `memory`, `ops/`) and the caller-facing layer in
+//! `frontend/`.
 
 pub mod device;
 pub mod dtype;

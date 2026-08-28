@@ -32,23 +32,26 @@
 //! src/ops/        }
 //! src/base/       shared vocabulary types + provided utilities
 //!                 (device, dtype, shape, tensor, quant, error, variant, element)
-//! src/exec/       engine-side binding layer; backends never reference it
+//! src/frontend/   the caller's side, `backend`'s counterpart:
+//!                 Registry + Executor. Backends never reference this folder.
 //! ```
 //!
 //! # Where to start
 //!
-//! - [`backend`] — discovery and the handle chain the engine holds.
+//! - [`frontend`] — the caller's side, and where a session starts: `Registry`
+//!   (which backends exist) then `Executor` (how operations are issued).
+//!   Callers only: backends implement the other modules' traits and never
+//!   reference this one.
+//! - [`backend`] — the handle chain the engine holds once a backend is picked,
+//!   and the traits a vendor implements.
 //! - [`tensor`] — how memory is described to a kernel.
 //! - [`stream`] — the asynchrony contract, which governs every operation.
 //! - [`device`] — capability reporting, i.e. how the engine learns what a
 //!   backend can do before it tries.
-//! - [`exec`] — the engine-facing binding layer (`Executor`). Engine-only:
-//!   backends implement the other modules' traits and never reference this
-//!   one.
-//! - [`variant`] — the backend-facing counterpart: an optional utility for
-//!   registering and dispatching same-operation implementation variants.
-//!   Variant selection is a launch-time lookup on a cheap key struct; there
-//!   is no start-up planning step.
+//! - [`variant`] — the backend-facing counterpart of `frontend`: an optional
+//!   utility for registering and dispatching same-operation implementation
+//!   variants. Variant selection is a launch-time lookup on a cheap key
+//!   struct; there is no start-up planning step.
 //! - [`element`] — typed element access for host-computing backends: one
 //!   generic kernel per op instead of one per dtype.
 //!
@@ -58,19 +61,19 @@
 
 mod base;
 pub mod backend;
-pub mod exec;
+pub mod frontend;
 pub mod memory;
 pub mod ops;
 pub mod stream;
 
 pub use crate::base::{device, dtype, element, error, quant, shape, tensor, variant};
 
-pub use crate::backend::{BackendPlugin, BackendRegistry, DeviceContext, KernelBackend, Kernels};
+pub use crate::backend::{BackendPlugin, DeviceContext, KernelBackend, Kernels};
 pub use crate::device::{Capabilities, DeviceId, DeviceKind, DeviceProperties, FeatureSet, OpGroup};
 pub use crate::dtype::{AccumDType, DType, DTypeClass};
 pub use crate::element::Element;
 pub use crate::error::{KernelError, Result};
-pub use crate::exec::Executor;
+pub use crate::frontend::{Executor, Registry};
 pub use crate::memory::{Allocation, DeviceAllocator, MemoryInfo, MemoryKind, Workspace};
 pub use crate::ops::norm::NormOps;
 pub use crate::quant::{

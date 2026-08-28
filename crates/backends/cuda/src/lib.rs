@@ -26,6 +26,7 @@
 //! ```text
 //! src/
 //! ├── lib.rs      CudaBackend: discovery entry point (KernelBackend)
+//! │               CudaPlugin:  registration record (BackendPlugin)
 //! ├── error.rs    DriverError -> KernelError mapping          (cuda feature)
 //! ├── context.rs  CudaCtx: properties, capabilities, handles  (cuda feature)
 //! ├── stream.rs   CudaStreamHandle / CudaEventHandle          (cuda feature)
@@ -47,7 +48,7 @@ mod stream;
 
 use std::sync::Arc;
 
-use hal_api::backend::{DeviceContext, KernelBackend};
+use hal_api::backend::{BackendPlugin, DeviceContext, KernelBackend};
 use hal_api::device::{DeviceId, DeviceProperties};
 use hal_api::error::{KernelError, Result};
 
@@ -124,4 +125,64 @@ impl KernelBackend for CudaBackend {
             "cuda backend requires the `cuda` cargo feature (skeleton build)".into(),
         ))
     }
+}
+
+/// Registration record for [`CudaBackend`].
+///
+/// The interesting part is [`BackendPlugin::is_available`], which must answer
+/// **without** calling `cuInit`: it runs for every registered plugin on every
+/// host, and `kernel-api.md` §3.13 requires it not to leave the driver
+/// initialised. So it is a driver-*presence* probe, not a CUDA query:
+///
+/// - **`cuda` feature off** — always `false`. The skeleton build cannot open a
+///   device, so claiming availability would only make `select_best` pick a
+///   backend that fails on first use.
+/// - **Linux** — device nodes. `/dev/nvidiactl` exists only once the kernel
+///   module is loaded, and `/dev/nvidia0` only once at least one device is
+///   exposed to this mount namespace, which is what makes the probe correct
+///   inside a container that was given no GPUs.
+/// - **other platforms** — assumed present; there is no equally cheap probe, so
+///   the authoritative answers remain [`KernelBackend::devices`] (empty list)
+///   and [`KernelBackend::open`] (error).
+#[derive(Debug, Default)]
+pub struct CudaPlugin;
+
+impl BackendPlugin for CudaPlugin {
+    fn name(&self) -> &'static str {
+        BACKEND_NAME
+    }
+
+    /// Above the CPU reference backend, leaving room both below (other
+    /// general-purpose accelerators) and above (a deployment-specific backend).
+    fn priority(&self) -> i32 {
+        100
+    }
+
+    fn is_available(&self) -> bool {
+        driver_visible()
+    }
+
+    fn instantiate(&self) -> Result<Arc<dyn KernelBackend>> {
+        Ok(Arc::new(CudaBackend))
+    }
+}
+
+/// Skeleton build: nothing to drive.
+#[cfg(not(feature = "cuda"))]
+fn driver_visible() -> bool {
+    false
+}
+
+/// Kernel module loaded *and* at least one device visible here.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn driver_visible() -> bool {
+    use std::path::Path;
+
+    Path::new("/dev/nvidiactl").exists() && Path::new("/dev/nvidia0").exists()
+}
+
+/// No cheap probe available; defer the verdict to `devices()` / `open()`.
+#[cfg(all(feature = "cuda", not(target_os = "linux")))]
+fn driver_visible() -> bool {
+    true
 }

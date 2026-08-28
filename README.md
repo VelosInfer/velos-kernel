@@ -24,7 +24,8 @@ Velos 推理引擎的硬件抽象层：为 engine 提供一套与硬件无关的
 | `memory` | `DeviceAllocator`、`Allocation`、`Workspace` |
 | `stream` | `Stream`、`Event`、`LaunchCtx`、`GraphCapture` |
 | `device` | `DeviceId`、`DeviceProperties`、`Capabilities`、`OpGroup` |
-| `backend` | `KernelBackend`、`DeviceContext`、`Kernels`、`BackendRegistry` |
+| `backend` | `KernelBackend`、`DeviceContext`、`Kernels`、`BackendPlugin` |
+| `frontend` | 调用方一侧（`backend` 的对偶）：`Registry`（后端发现，进程单例）、`Executor`（调用绑定）。后端不引用本模块 |
 
 算子组本身尚未声明，清单与分组理由见设计文档。
 

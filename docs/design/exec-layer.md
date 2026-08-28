@@ -1,8 +1,8 @@
 # Velos Kernel 算子计划与执行绑定层设计
 
-状态：**plan 模块已移除；exec 模块保留**
+状态：**plan 模块已移除；exec 模块保留，并于 2026-08-28 更名为 `frontend`**
 版本：v0.0.1
-适用范围：`hal_api` crate 的 `exec` 模块（engine 侧绑定层，`src/exec/` 文件夹，engine-only）
+适用范围：`hal_api` crate 的 `frontend` 模块（调用方一侧，`backend` 的对偶，`src/frontend/` 文件夹）。原名 `exec`，改名是为了让文件夹名字自己说明方向——`frontend` 摆在 `backend.rs` 旁边不需要解释。同时把 `Registry` 从 `base/` 挪了进来："选哪个后端"是调用方的动作。
 前置阅读：`kernel-api.md`（本文档假定你已了解其 §3.4 异步契约、§3.5 workspace、§3.7 能力协商、§3.14 graph capture）
 
 > **决策变更（2026-08-27）：`plan` 模块连同 `OpPlan` / `PlanId` / `PlanStore` / `Plans` 已从代码中删除。**
@@ -55,14 +55,14 @@
 ```
 engine 模型代码       exec.matmul(out, a, b, None, id)      ← 调用点无上下文
 ─────────────────────────────────────────────────────────
-hal_api::exec    Executor + PlanStore：绑定与存放（本文档）
+hal_api::frontend  Executor + PlanStore：绑定与存放（本文档）
 hal_api::plan    OpPlan：后端签发的变体句柄（本文档）
 ─────────────────────────────────────────────────────────
 Kernels 裸算子面      k.matmul(out, a, b, bias, &plan, &lc)  ← 全显式，无隐藏状态
 backend               变体候选集、选择启发式、kernel 本体
 ```
 
-**归属切分**：`OpPlan` 是后端契约的一部分（后端实现它、`plan_*` 签发它），放 `plan` 模块；`Executor`/`PlanStore` 是 engine 侧的零计算、零厂商代码、零策略转发骨架，放 `exec` 模块（`src/exec/` 文件夹：`plan_store.rs` + `executor.rs`）。两者同居 `hal_api` crate，但边界是方向性的：后端只实现 `exec` 之外各模块声明的 trait，永不引用 `exec`；只有 engine（和测试/示例调用方）使用它。放在同一 crate 共享同一套绑定惯例，所有 engine 不必各自发明；`exec` 自身仍是纯转发声明 + 存储，不含计算，不破坏 crate 的纯接口定位。
+**归属切分**：`OpPlan` 是后端契约的一部分（后端实现它、`plan_*` 签发它），放 `plan` 模块；`Executor`/`PlanStore` 是调用方一侧的零计算、零厂商代码、零策略转发骨架，放 `frontend` 模块（`src/frontend/` 文件夹）。两者同居 `hal_api` crate，但边界是方向性的：后端只实现 `frontend` 之外各模块声明的 trait，永不引用 `frontend`；只有 engine（和测试/示例调用方）使用它。放在同一 crate 共享同一套绑定惯例，所有 engine 不必各自发明；`frontend` 模块自身仍是纯转发声明 + 存储，不含计算，不破坏 crate 的纯接口定位。
 
 对应地，"哪些东西放厂商 backend、哪些放 kernel 侧"的完整论证：**契约（trait 签名与语义）、存放与预算（`PlanStore`/`max_workspace_size`）必须全厂商一致，在 kernel 仓库**；**变体候选集与选择逻辑只有厂商自己看得见**（tile 配置、occupancy、厂商库自带的 heuristic 如 cuBLASLt algo），集中到 kernel 侧就得发明跨厂商性能模型 + 公共变体注册表，两者都已被否——所以选择逻辑在各厂商 backend 的 `plan_*` 实现里。
 
@@ -186,7 +186,7 @@ pub trait OpPlan: Send + Sync {
 
 契约要点：句柄不可变（后端不得在句柄背后换变体）；生命周期不超过签发它的 `DeviceContext`；跨后端传递返回 `ForeignHandle`、跨设备返回 `DeviceMismatch`（与 `Event` 的规则一致）。
 
-### 4.2 `exec` —— engine 侧骨架（本 crate 提供，零策略）
+### 4.2 `frontend` —— 调用方一侧的骨架（本 crate 提供，零策略）
 
 ```rust
 pub struct PlanId<P: ?Sized> { /* index: u32 */ }        // Copy + Eq + Hash + Debug
@@ -329,8 +329,9 @@ pub struct AttnOpts<'a> {
 ```rust
 use hal_api::*;
 
-// 1. 发现后端、打开设备（既有 backend 链）
-let backend = registry.select_best()?;
+// 1. 注册后端、发现设备、打开（既有 backend 链）
+Registry::global().register(Arc::new(CudaPlugin));
+let backend = Registry::global().select_best()?;
 let ctx = backend.open(DeviceId { kind: DeviceKind::Cuda, index: 0 })?;
 let k = ctx.kernels();
 let caps = ctx.capabilities();   // 能力协商：决定走哪些配置，略
@@ -446,11 +447,11 @@ compute.synchronize_timeout(Duration::from_secs(5))?;   // 设备侧错误在此
 
 ## 7. 待确认的开放问题
 
-1. ~~`exec` 模块留在本 crate 还是拆独立 crate~~ **已定**：留在 `hal_api` 内、以 `src/exec/` 文件夹模块隔离（§2）。曾短暂拆为独立的 `velos-exec` crate，因功能单薄（两个存储类型 + 一个转发结构体）不值一个发布单元而收回；"后端不依赖 exec"的约束由评审惯例维持，若未来违例增多再重新拆 crate。
+1. ~~`exec` 模块留在本 crate 还是拆独立 crate~~ **已定**：留在 `hal_api` 内、以 `src/frontend/` 文件夹模块隔离（§2；模块 2026-08-28 由 `exec` 更名为 `frontend`）。曾短暂拆为独立的 `velos-exec` crate，因功能单薄（两个存储类型 + 一个转发结构体）不值一个发布单元而收回；"后端不依赖调用方一侧"的约束由评审惯例维持，若未来违例增多再重新拆 crate。
 2. **带 plan 的组的清单**（§3.2）。`Reduce`（sort / top_k 有变体空间）要不要加入？当前判断是其变体选择便宜、不值得句柄化。
 3. **`PlanId` 错 store 误用 panic vs 返回 `Result`**（§3.3）。当前选 panic（engine bug 不是可恢复错误），代价是 `Executor` 方法内有一次隐式 panic 路径。
 4. **plan 缓存的持久化**。将来 `plan_*` 引入实测调优后，"按 (backend, arch, 配置) 缓存到磁盘"放后端内部还是 engine 侧？影响 `plan_*` 是否需要接收缓存目录之类的环境信息。
-5. **`Plans` 聚合结构 vs engine 自组**。当前 `Plans` 由 `exec` 模块定义并随组增长，好处是 `max_workspace_size` 与 `Executor` 转发有统一挂点；坏处是多了一个随组演进的类型。
+5. **`Plans` 聚合结构 vs engine 自组**。当前 `Plans` 由 `frontend` 模块定义并随组增长，好处是 `max_workspace_size` 与 `Executor` 转发有统一挂点；坏处是多了一个随组演进的类型。
 6. **trace 机制**（借鉴 sglang.kernels 的 `enable_fused_op_trace`）：每次 launch 记录 (op, 选中变体, device, 操作数描述符)，真实负载跑一遍即得 benchmark 该覆盖的 shape/dtype 全集。挂点在 `LaunchCtx` 未来的 profiling scope，开关放 `Executor` 还是 `LaunchCtx` 待定。
 7. **数值 bisect 开关**（借鉴 `set_fused_op_backend`）：强制 `plan_*` 选参考变体（整体或按组），定位"同一后端内选错变体"引入的数值回归——CPU 参考后端只能对拍跨后端，对不出这种。形态可能是 `plan_*` 的配置项或环境变量，归后端实现、由 conformance suite 约定语义。
 8. **新算子的霰弹修改收敛**（首批组落地时执行）：a) `Executor` 转发方法改由 `forward_ops!` 声明宏生成——声明处写一次签名，宏补 `launch_ctx` 和 `PlanId` 查表，结构性保证转发体零逻辑；调用点仍是普通方法，不引入调用点宏。b) "能力上报与 `ops/` 实现同步"从评审约定升级为 conformance 测试：对上报的每个 op group 逐入口调用、断言不返回 `Unsupported`。不做的路线（已否）：trait 默认体返 `Unsupported`（拆掉编译期强制）、proc-macro 单源生成（挤压契约散文）、运行时注册表（丢静态分发）。

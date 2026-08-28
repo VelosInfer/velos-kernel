@@ -4,11 +4,14 @@
 //! The handle chain is deliberately three levels deep:
 //!
 //! ```text
-//! BackendRegistry  -- process-wide, "which backends exist on this host"
+//! Registry            -- process-wide, "which backends exist on this host"
 //!   -> KernelBackend  -- one per vendor runtime, "which devices does it drive"
 //!        -> DeviceContext  -- one per device, owns allocator/streams/kernels
 //!             -> Kernels   -- the operation surface the engine calls
 //! ```
+//!
+//! Only the traits are here; the top of that chain is concrete machinery and
+//! lives in [`frontend`](crate::frontend).
 //!
 //! Splitting backend from device context is what makes tensor parallelism
 //! straightforward: one `KernelBackend` hands out N independent
@@ -121,8 +124,9 @@ pub trait BackendPlugin: Send + Sync {
     /// Identifier the resulting backend will report.
     fn name(&self) -> &'static str;
 
-    /// Selection weight for [`BackendRegistry::select_best`]; higher wins.
-    /// The CPU reference backend sits lowest so it acts as the fallback.
+    /// Selection weight for
+    /// [`Registry::select_best`](crate::frontend::Registry::select_best); higher
+    /// wins. The CPU reference backend sits lowest so it acts as the fallback.
     fn priority(&self) -> i32;
 
     /// Whether the host can actually use this backend right now: driver
@@ -135,22 +139,4 @@ pub trait BackendPlugin: Send + Sync {
     /// Instantiates the backend. Only called when [`BackendPlugin::is_available`]
     /// returned `true`.
     fn instantiate(&self) -> Result<Arc<dyn KernelBackend>>;
-}
-/// Process-wide directory of backends.
-pub trait BackendRegistry: Send + Sync {
-    /// Adds a plugin. Registering a name twice replaces the earlier entry,
-    /// which is what lets a deployment override a built-in backend.
-    fn register(&self, plugin: Arc<dyn BackendPlugin>) -> Result<()>;
-
-    /// Names of all registered plugins, whether or not they are available.
-    fn registered(&self) -> Vec<&'static str>;
-
-    /// Names of the plugins that report themselves usable on this host.
-    fn available(&self) -> Vec<&'static str>;
-
-    /// Instantiates a backend by name, for explicit configuration.
-    fn get(&self, name: &str) -> Result<Arc<dyn KernelBackend>>;
-
-    /// Instantiates the highest-priority available backend.
-    fn select_best(&self) -> Result<Arc<dyn KernelBackend>>;
 }

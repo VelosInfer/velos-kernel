@@ -1,5 +1,21 @@
-//! The execution binding layer: context-free call sites over the stateless
-//! kernel interface.
+//! **The front end of the interface: the caller's side.** Everything in this
+//! module is for whoever *uses* the kernel interface — the engine, the
+//! conformance suite, benchmarks, examples — never for its implementor.
+//! Backends implement the traits declared outside this module and must not
+//! reference anything inside it. That direction is the whole point of the
+//! folder, and the reason it is named as `backend`'s counterpart: seeing
+//! `crate::frontend::` in backend code is a layering violation on sight.
+//!
+//! Two pieces of concrete machinery live here, with zero compute, zero vendor
+//! code and zero policy between them:
+//!
+//! - [`Registry`] — **start-up**: which backends exist on this host, and which
+//!   one to open. Plugins register into it; it hands back a
+//!   [`KernelBackend`](crate::backend::KernelBackend).
+//! - [`Executor`] — **steady state**: context-free call sites over the
+//!   otherwise stateless operation surface.
+//!
+//! # Why [`Executor`] exists
 //!
 //! Everything else in this crate is deliberately stateless: every operation
 //! receives its stream and workspace explicitly. That is the right property
@@ -15,16 +31,13 @@
 //! steady-state code reads `exec.rms_norm(out, x, w, eps)` instead of
 //! threading a [`LaunchCtx`](crate::stream::LaunchCtx) through every call.
 //!
-//! This module is engine-facing glue with zero compute, zero vendor code and
-//! zero policy. The boundary inside the crate is directional: backends
-//! implement the traits declared *outside* this module and never reference
-//! anything in it; only the engine (and example/test callers) use it.
-//!
 //! The rules, in exchange:
 //!
 //! - **No globals, no thread-locals.** An executor is built from explicit
 //!   parts, per worker, per forward pass. A "current stream" ambient would
 //!   reintroduce exactly the hidden state the kernel interface rejects.
+//!   ([`Registry`] is the one deliberate singleton, and it holds no device
+//!   state — only the list of registered plugins.)
 //! - **One device per executor.** The stream and the workspace must belong to
 //!   the same device; violations surface as
 //!   [`KernelError::DeviceMismatch`](crate::KernelError::DeviceMismatch)
@@ -46,5 +59,7 @@
 //! `docs/design/exec-layer.md` §3.6).
 
 mod executor;
+mod registry;
 
 pub use executor::Executor;
+pub use registry::Registry;
