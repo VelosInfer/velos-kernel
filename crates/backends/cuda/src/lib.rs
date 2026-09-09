@@ -21,16 +21,45 @@
 //! honestly reports no op groups; the real kernel (and the matching capability
 //! entry) lands next.
 //!
+//! # What cudarc is here for
+//!
+//! **The `sys` bindings and `dynamic-loading`, not the safe wrappers.** Generating
+//! our own bindings would mean either running bindgen at build time (which needs
+//! CUDA headers on the build host, breaking the promise above) or hand-writing
+//! FFI declarations — and a wrong struct layout (`CUmemAllocationProp` has
+//! reserved fields, `CUdevResource` wraps a union behind 92 bytes of padding) is
+//! silent memory corruption rather than a compile error. That is the part worth
+//! depending on someone else for.
+//!
+//! Which layer to reach for, in order of preference:
+//!
+//! 1. **`CudaContext`** — context lifetime only. Nothing else pairs
+//!    `cuDevicePrimaryCtxRetain`/`Release` for us, and `bind_to_thread` has to
+//!    come from the same object that owns the `CUcontext`.
+//! 2. **`result::`** — cudarc's thin wrappers, where one exists whose signature
+//!    is sufficient: device attributes, `malloc_sync`/`free_sync`,
+//!    `mem_get_info`.
+//! 3. **`sys::` + [`error::check`]** — everything else. Three things justify
+//!    dropping to it, and every site should be one of them: cudarc has no
+//!    wrapper (virtual memory, green contexts), its wrapper is missing a
+//!    parameter (`new_stream()` has no priority, hence
+//!    `cuStreamCreateWithPriority`), or a non-blocking query is needed
+//!    (`cuStreamQuery`, `cuEventQuery` — `synchronize()` only blocks).
+//!
+//! Streams and events sit entirely in tier 3 as a consequence: see `stream.rs`.
+//!
 //! # Layout (mirrors the CPU reference backend)
 //!
 //! ```text
 //! src/
 //! ├── lib.rs      CudaBackend: discovery entry point (KernelBackend)
 //! │               CudaPlugin:  registration record (BackendPlugin)
-//! ├── error.rs    DriverError -> KernelError mapping          (cuda feature)
+//! ├── error.rs    DriverError / CUresult -> KernelError mapping (cuda feature)
 //! ├── context.rs  CudaCtx: properties, capabilities, handles  (cuda feature)
 //! ├── stream.rs   CudaStreamHandle / CudaEventHandle          (cuda feature)
 //! ├── alloc.rs    CudaAllocator: raw cuMemAlloc behind DevicePtr (cuda feature)
+//! ├── vmem.rs     CudaVirtualMemory: VMM reserve/map          (cuda feature)
+//! ├── green.rs    CudaRootPartition: green-context SM splits  (cuda feature)
 //! └── ops/        operator implementations, one file per group
 //!     └── norm.rs   NormOps: rms_norm — stub until the kernel lands
 //! ```
@@ -44,7 +73,11 @@ mod context;
 #[cfg(feature = "cuda")]
 mod error;
 #[cfg(feature = "cuda")]
+mod green;
+#[cfg(feature = "cuda")]
 mod stream;
+#[cfg(feature = "cuda")]
+mod vmem;
 
 use std::sync::Arc;
 

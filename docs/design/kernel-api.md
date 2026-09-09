@@ -212,6 +212,37 @@ decode 阶段每步都发出相同的几百次 launch，提交开销占单步耗
 
 这件事**必须在抽象层第一版就留好位置**：它对 engine 有反向要求（batch 要 padding 到桶大小、操作数地址要跨重放稳定），事后再加会推翻 engine 的内存复用逻辑。所以 `GraphCapture` / `ExecutableGraph` 现在就定义，由 `FeatureSet::graph_capture` 声明是否可用。
 
+### 3.15 虚拟内存：把"地址"和"物理页"拆开
+
+`DeviceAllocator::allocate` 里地址由驱动挑、大小一次定终身。KV cache 想长大只有两条路：一开始就按最坏情况占满物理显存，或者重新分配再搬数据——后者会改变张量地址，把已经录好的 graph 全部作废。
+
+`VirtualMemory`（`memory.rs`）把两件事拆开：`reserve` 只占地址空间（不花显存，可以远超显存总量），`allocate_physical` + `map` 按需往里填页。**张量地址从此不动**，graph 保持有效，物理占用随负载增长。这不是多加一个 `MemoryKind` 能表达的，因为它反转了"谁决定地址"。
+
+`map` 顺带把 `cuMemSetAccess` 一起做了：只映射不授权的页在 launch 时才炸成非法地址，分两步只是给调用方留了个必踩的坑。所有改映射的方法都是 `unsafe`——驱动不会拦你 unmap 掉正在被 in-flight kernel 读的页。
+
+粒度由 `granularity()` 报，取驱动的 **MINIMUM** 而非 RECOMMENDED：这个值是契约（"所有 size 和 offset 都必须是它的整数倍"），报大了会禁掉驱动本来接受的映射。
+
+### 3.16 计算单元切分：prefill 与 decode 共存
+
+`StreamPriority` 解决不了共存问题。优先级影响的是**派发顺序**，它不会把已经占满全部 SM、还要跑几毫秒的 prefill GEMM 赶下来，所以同卡的 decode 步延迟仍然跟着 prefill 抖。
+
+`ComputePartition`（`stream.rs`）把这件事变成硬保证：`split_off` 切出互不相交的分区，各自 `create_stream`，两边拿到的是不同的硬件，尾延迟解耦——代价是谁都不能再爆发式吃满整卡。这层只提供切分，"哪个分区跑 prefill"是 engine 的策略。
+
+命名刻意不叫 green context：NVIDIA 是 green context，HIP 是 CU mask，Level Zero 是 sub-device，三者做的是同一件事（把 stream 限制在一组计算单元上），所以接口命名的是**效果**而不是任一厂商的叫法。
+
+`ComputePartition::compute_units()` 报的是**下界**（申请值），驱动可能向上取整到它的 SM 粒度。取下界是安全方向：grid 开小了只是浪费，开大了会踩驱动约束。递归切分时误差只会**向下累积**，方向仍然安全。
+
+切分只有**一个 trait、一个原语**。`DeviceContext::root_partition()` 交出的就是"整卡这个分区"，再往下全靠 `split_off(units) -> (切出的, 余下的)` 递归——20/30/50 就是切两刀。根不是特殊类型，所以取整、算 grid、再切在任何深度写法都一样。
+
+这里删过两样东西，理由记下来免得被加回去：
+
+- **"切成 N 个相等分区"的 `split`**（对应驱动 `cuDevSmResourceSplitByCount` 的 `minCount` 语义，份数由驱动定）。并置的两个负载很少配得上相等份额，常见形态是"延迟敏感的拿一小片、吞吐导向的拿其余全部"，等分写不出这个比例；而 `split_off` 切两次就覆盖了等分。
+- **`ComputePartitioning` trait**。合并 `split_off` 到分区上之后它成了 `ComputePartition` 的真子集，而且 `min_partition_units()` 只挂在根上是个实际缺陷：调用方必须把申请值向下取整到粒度才不会超预算，从嵌套分区出发却拿不到那个数。粒度是设备属性、每层都一样，所以搬到 `ComputePartition` 上，两个 trait 随之合一。
+
+实现上非对称切分靠的是把驱动的 `remaining` 出参接出来，递归靠的是把每个分区自己的 `CUdevResource` 存下来（否则要走 `cuGreenCtxGetDevResource` 再读回）。根分区**不建 green context**——它拥有全部 SM，没有要约束的东西，`create_stream()` 直接给普通 stream。
+
+一条 stream 属于且只属于一个分区，绑定在创建时定死；同一个分区可以开多条 stream。"让一条 stream 覆盖多个分区"这个诉求在驱动层的正确表达是先构造一个更大的分区（`cuDevResourceGenerateDesc` 接受资源**数组**），当前实现把长度硬编码成 1，暂不支持——递归切分能覆盖大部分同类需求，所以没有优先做。
+
 ---
 
 ## 4. 接口说明
@@ -313,6 +344,21 @@ pub trait DeviceAllocator: Send + Sync {
     fn allocation_granularity(&self, kind: MemoryKind) -> usize;
     fn memory_info(&self) -> Result<MemoryInfo>;
 }
+
+// §3.15 —— 可选，由 FeatureSet::virtual_memory 声明
+pub struct VirtualRange  { pub ptr: DevicePtr, pub size: usize, pub device: DeviceId }
+pub struct PhysicalBlock { pub handle: u64,    pub size: usize, pub device: DeviceId }
+
+pub trait VirtualMemory: Send + Sync {
+    fn device(&self) -> DeviceId;
+    fn granularity(&self) -> usize;                       // MINIMUM，不是 RECOMMENDED
+    fn reserve(&self, size: usize, align: usize) -> Result<VirtualRange>;
+    unsafe fn release(&self, range: VirtualRange) -> Result<()>;
+    fn allocate_physical(&self, size: usize) -> Result<PhysicalBlock>;
+    unsafe fn free_physical(&self, block: PhysicalBlock) -> Result<()>;
+    unsafe fn map(&self, range: VirtualRange, offset: usize, block: PhysicalBlock) -> Result<()>;
+    unsafe fn unmap(&self, range: VirtualRange, offset: usize, size: usize) -> Result<()>;
+}
 ```
 
 `allocation_granularity` 暴露出来，是为了 engine 的池能对齐到同一个粒度，避免内部碎片。
@@ -353,6 +399,19 @@ pub trait ExecutableGraph: Send + Sync {
     fn node_count(&self) -> usize;
     fn as_any(&self) -> &dyn Any;
 }
+
+// §3.16 —— 可选，由 FeatureSet::compute_partitioning 声明
+// 只有一个 trait：整卡就是根分区，根不是特殊类型
+pub trait ComputePartition: Send + Sync {
+    fn device(&self) -> DeviceId;
+    fn compute_units(&self) -> u32;         // 下界：驱动可能向上取整
+    fn min_partition_units(&self) -> u32;   // 设备粒度，每层都一样，所以每层都能拿到
+    fn create_stream(&self, priority: StreamPriority) -> Result<Arc<dyn Stream>>;
+    // 唯一的切分原语，可递归：(切出的, 余下的)
+    fn split_off(&self, units: u32)
+        -> Result<(Arc<dyn ComputePartition>, Arc<dyn ComputePartition>)>;
+    fn as_any(&self) -> &dyn Any;
+}
 ```
 
 几点说明：
@@ -381,6 +440,8 @@ pub trait DeviceContext: Send + Sync {
     fn create_stream(&self, priority: StreamPriority) -> Result<Arc<dyn Stream>>;
     fn default_stream(&self) -> &Arc<dyn Stream>;
     fn graph_capture(&self) -> Option<&dyn GraphCapture>;
+    fn virtual_memory(&self) -> Option<&dyn VirtualMemory>;            // §3.15
+    fn root_partition(&self) -> Option<&dyn ComputePartition>;          // §3.16
     fn kernels(&self) -> &dyn Kernels;
     fn as_any(&self) -> &dyn Any;
 }
@@ -449,9 +510,10 @@ pub struct FeatureSet {
     pub graph_capture: bool,
     pub pinned_host_memory: bool,
     pub unified_memory: bool,
-    pub virtual_memory: bool,   // 虚拟预留 + 按需落物理页，用于 KV cache 增长
+    pub virtual_memory: bool,        // 虚拟预留 + 按需落物理页，用于 KV cache 增长
+    pub compute_partitioning: bool,  // 计算单元硬切分，用于 prefill/decode 共存
     pub peer_access: bool,
-    pub deterministic: bool,    // engine 的逐位复现模式依赖它
+    pub deterministic: bool,         // engine 的逐位复现模式依赖它
 }
 ```
 

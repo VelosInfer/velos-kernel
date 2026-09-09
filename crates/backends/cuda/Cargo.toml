@@ -11,17 +11,23 @@ repository.workspace = true
 hal_api = { path = "../../hal_api" }
 # The vendor runtime lives *inside this crate only* and is opt-in. With the
 # `cuda` feature off, cudarc is not compiled at all, so the crate builds on any
-# host (macOS, CI without a toolkit, ...) and stays a truthful skeleton. With it
-# on, `dynamic-loading` makes cudarc dlopen `libcuda` at run time rather than
-# link it, so even the feature build needs no CUDA toolkit present and a
-# driverless host fails cleanly at run time instead of at link time.
+# host (macOS, CI without a toolkit, ...) and stays a truthful skeleton.
+#
+# What we actually depend on is cudarc's **`sys` bindings plus
+# `dynamic-loading`**, not its safe wrappers — see the crate docs for the
+# layer-selection rule. `dynamic-loading` dlopens `libcuda` at run time rather
+# than linking it, so even the feature build needs no CUDA toolkit present and a
+# driverless host fails cleanly at run time instead of at link time. Rolling our
+# own bindings would mean bindgen at build time (needs headers, defeats the
+# above) or hand-written struct layouts, where a mistake is silent memory
+# corruption.
 #
 # NOTE (see the plan's verification caveat): exact feature names track cudarc's
 # releases (currently 0.19); adjust if a name drifts. We pull only `driver` —
 # cuBLAS/nvrtc/etc. arrive with the ops that need them. The bindings version is
-# pinned (`cuda-12080`) rather than probed from `nvcc`, so the feature builds on
-# a driver-only deploy host with no toolkit; `dynamic-loading` then dlopens
-# `libcuda` at run time. Bump the `cuda-XXXXX` pin to match your target CUDA.
+# pinned (`cuda-12080`) rather than probed from `nvcc`, both so the feature
+# builds on a driver-only deploy host and so the `sys::` symbol names this crate
+# calls stay put. Bump the `cuda-XXXXX` pin to match your target CUDA.
 cudarc = { version = "0.19", default-features = false, optional = true, features = [
     "driver",
     "dynamic-loading",

@@ -7,9 +7,9 @@ use hal_api::backend::{DeviceContext, Kernels};
 use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGroup};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::DeviceAllocator;
+use hal_api::memory::{DeviceAllocator, VirtualMemory};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
-use hal_api::stream::{GraphCapture, Stream, StreamPriority};
+use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 use crate::alloc::CpuAllocator;
 use crate::ops::CpuKernels;
@@ -94,6 +94,14 @@ impl DeviceContext for CpuContext {
         &self.default_stream
     }
     fn graph_capture(&self) -> Option<&dyn GraphCapture> {
+        None
+    }
+    fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
+        // Heap allocation only: there is no address reservation to hand out.
+        None
+    }
+    fn root_partition(&self) -> Option<&dyn ComputePartition> {
+        // Nothing to partition: this backend runs inline on the calling thread.
         None
     }
     fn kernels(&self) -> &dyn Kernels {

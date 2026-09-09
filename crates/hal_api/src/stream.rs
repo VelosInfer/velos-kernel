@@ -18,6 +18,7 @@
 
 use core::any::Any;
 use core::time::Duration;
+use std::sync::Arc;
 
 use crate::device::DeviceId;
 use crate::error::Result;
@@ -188,6 +189,89 @@ pub trait ExecutableGraph: Send + Sync {
 
     /// Number of launches recorded, for logging and sanity checks.
     fn node_count(&self) -> usize;
+
+    /// Escape hatch for backend-specific downcasting.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// A set of compute units that work can be confined to, and the unit of
+/// partitioning.
+///
+/// Offered only when
+/// [`FeatureSet::compute_partitioning`](crate::device::FeatureSet::compute_partitioning)
+/// is set, via
+/// [`DeviceContext::root_partition`](crate::backend::DeviceContext::root_partition),
+/// which hands back the whole device as the root. Everything below it comes from
+/// [`Self::split_off`] — the root is not a special type, so rounding, sizing and
+/// cutting read the same at every depth.
+///
+/// This exists because [`StreamPriority`] does not solve co-location. Priority
+/// influences the order work is *dispatched*; it does not evict a prefill GEMM
+/// that has already occupied every compute unit for the next few milliseconds,
+/// so a decode step sharing the device still sees its latency move with
+/// whatever prefill is doing. A partition bounds that: the two get disjoint
+/// hardware and their tail latencies stop being coupled, at the cost of neither
+/// being able to burst into the whole device.
+///
+/// The vendor mechanisms this maps onto are all "restrict a stream to a set of
+/// units" — CUDA green contexts, HIP compute-unit masks, Level Zero
+/// sub-devices — which is why the interface names the *effect* rather than any
+/// one of them.
+pub trait ComputePartition: Send + Sync {
+    /// Device this partition belongs to.
+    fn device(&self) -> DeviceId;
+
+    /// Compute units this partition owns, which is what the engine sizes launch
+    /// grids and occupancy estimates against — not
+    /// [`DeviceProperties::compute_units`](crate::device::DeviceProperties::compute_units),
+    /// which stays the whole device's figure however finely it has been cut.
+    ///
+    /// A **lower bound**: a cut may have been rounded up to
+    /// [`Self::min_partition_units`], which correspondingly shrinks the
+    /// remainder, and the interface reports the guaranteed figure rather than
+    /// the hoped-for one. Under-reporting only wastes capacity; over-reporting
+    /// would have the engine size grids for units it does not own.
+    fn compute_units(&self) -> u32;
+
+    /// Granularity every cut is rounded up to: the smallest number of units a
+    /// partition may have.
+    ///
+    /// A device property, identical at every depth, which is why it lives here
+    /// rather than only on the root — rounding a request down to a multiple of
+    /// it is how a caller avoids overshooting its budget, and that has to work
+    /// from a nested partition too.
+    fn min_partition_units(&self) -> u32;
+
+    /// Creates a stream whose work runs only on this partition's units.
+    ///
+    /// Otherwise an ordinary [`Stream`]: same asynchrony contract, same event
+    /// interop with streams from other partitions and from
+    /// [`DeviceContext::create_stream`](crate::backend::DeviceContext::create_stream).
+    ///
+    /// A stream belongs to exactly one partition, fixed at creation. Several
+    /// streams may share a partition; none may span two.
+    fn create_stream(&self, priority: StreamPriority) -> Result<Arc<dyn Stream>>;
+
+    /// Cuts `units` off this partition, returning `(taken, remainder)`.
+    ///
+    /// The **only** cutting primitive. An "N equal partitions" call was tried
+    /// and dropped: two co-located workloads are rarely worth equal shares — the
+    /// usual shape is a small slice for the latency-critical one and everything
+    /// else for the throughput-oriented one — and equal splits cannot express
+    /// that, while two `split_off`s express both. Applied recursively it reaches
+    /// any layout: 20/30/50 is two cuts.
+    ///
+    /// Because [`Self::compute_units`] is a lower bound at every level, the
+    /// bound on a twice-cut partition is looser than on a once-cut one — error
+    /// only ever accumulates downward, which is the safe direction.
+    ///
+    /// Returns
+    /// [`KernelError::InvalidArgument`](crate::KernelError::InvalidArgument)
+    /// if `units` is zero or leaves nothing for the remainder.
+    fn split_off(
+        &self,
+        units: u32,
+    ) -> Result<(Arc<dyn ComputePartition>, Arc<dyn ComputePartition>)>;
 
     /// Escape hatch for backend-specific downcasting.
     fn as_any(&self) -> &dyn Any;

@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use crate::device::{Capabilities, DeviceId, DeviceProperties};
 use crate::error::Result;
-use crate::memory::DeviceAllocator;
-use crate::stream::{GraphCapture, Stream, StreamPriority};
+use crate::memory::{DeviceAllocator, VirtualMemory};
+use crate::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 /// A vendor runtime that can drive zero or more devices.
 ///
@@ -89,6 +89,19 @@ pub trait DeviceContext: Send + Sync {
     /// [`FeatureSet::graph_capture`](crate::device::FeatureSet::graph_capture)
     /// is set.
     fn graph_capture(&self) -> Option<&dyn GraphCapture>;
+
+    /// Virtual-memory support, when
+    /// [`FeatureSet::virtual_memory`](crate::device::FeatureSet::virtual_memory)
+    /// is set.
+    fn virtual_memory(&self) -> Option<&dyn VirtualMemory>;
+
+    /// Compute-unit partitioning, when
+    /// [`FeatureSet::compute_partitioning`](crate::device::FeatureSet::compute_partitioning)
+    /// is set.
+    ///
+    /// Returns the whole device as the root partition; everything finer comes
+    /// from [`ComputePartition::split_off`].
+    fn root_partition(&self) -> Option<&dyn ComputePartition>;
 
     /// The operation surface.
     fn kernels(&self) -> &dyn Kernels;

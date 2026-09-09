@@ -21,8 +21,8 @@ Velos 推理引擎的硬件抽象层：为 engine 提供一套与硬件无关的
 | `shape` | `Shape`、`Strides`、`Layout`、`LayoutRequirement` |
 | `tensor` | `DevicePtr`、`TensorDesc`、`TensorRef` / `TensorMut` |
 | `quant` | `QuantScheme`、`PackFormat`、`QuantizedTensorRef` / `Mut` |
-| `memory` | `DeviceAllocator`、`Allocation`、`Workspace` |
-| `stream` | `Stream`、`Event`、`LaunchCtx`、`GraphCapture` |
+| `memory` | `DeviceAllocator`、`Allocation`、`Workspace`、`VirtualMemory` |
+| `stream` | `Stream`、`Event`、`LaunchCtx`、`GraphCapture`、`ComputePartition` |
 | `device` | `DeviceId`、`DeviceProperties`、`Capabilities`、`OpGroup` |
 | `backend` | `KernelBackend`、`DeviceContext`、`Kernels`、`BackendPlugin` |
 | `frontend` | 调用方一侧（`backend` 的对偶）：`Registry`（后端发现，进程单例）、`Executor`（调用绑定）。后端不引用本模块 |

@@ -5,8 +5,8 @@
 //! own message so the engine can log and route without knowing CUDA
 //! (`error.rs`: backends never panic across this boundary).
 
-use cudarc::driver::DriverError;
-use hal_api::error::KernelError;
+use cudarc::driver::{DriverError, sys};
+use hal_api::error::{KernelError, Result};
 
 /// Turns a `cudarc` driver failure into a [`KernelError::Driver`] tagged with
 /// the logical operation name.
@@ -19,5 +19,18 @@ pub(crate) fn map_driver(op: &'static str, err: DriverError) -> KernelError {
         op,
         code: err.0 as i64,
         message: format!("{err:?}"),
+    }
+}
+
+/// [`map_driver`] for the raw `sys::` calls, which return a bare `CUresult`
+/// instead of cudarc's `Result`.
+///
+/// Used by the parts of this backend that reach past cudarc's safe surface
+/// because it has none for them yet (virtual memory, green contexts).
+pub(crate) fn check(op: &'static str, status: sys::CUresult) -> Result<()> {
+    if status == sys::CUresult::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(map_driver(op, DriverError(status)))
     }
 }

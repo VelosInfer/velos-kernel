@@ -77,14 +77,18 @@ pub use crate::dtype::{AccumDType, DType, DTypeClass};
 pub use crate::element::Element;
 pub use crate::error::{KernelError, Result};
 pub use crate::frontend::{Executor, Registry};
-pub use crate::memory::{Allocation, DeviceAllocator, MemoryInfo, MemoryKind, Workspace};
+pub use crate::memory::{
+    Allocation, DeviceAllocator, MemoryInfo, MemoryKind, PhysicalBlock, VirtualMemory,
+    VirtualRange, Workspace,
+};
 pub use crate::ops::norm::NormOps;
 pub use crate::quant::{
     PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef,
 };
 pub use crate::shape::{DimRange, Layout, LayoutRequirement, Shape, Strides, MAX_RANK};
 pub use crate::stream::{
-    Event, ExecutableGraph, GraphCapture, LaunchCtx, LaunchInfo, Stream, StreamPriority,
+    ComputePartition, Event, ExecutableGraph, GraphCapture, LaunchCtx, LaunchInfo, Stream,
+    StreamPriority,
 };
 pub use crate::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 pub use crate::variant::{Variant, VariantSet};

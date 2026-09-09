@@ -12,15 +12,17 @@ use hal_api::backend::{DeviceContext, Kernels};
 use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::DeviceAllocator;
+use hal_api::memory::{DeviceAllocator, VirtualMemory};
 use hal_api::shape::MAX_RANK;
-use hal_api::stream::{GraphCapture, Stream, StreamPriority};
+use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 use crate::BACKEND_NAME;
 use crate::alloc::CudaAllocator;
 use crate::error::map_driver;
+use crate::green::{self, CudaRootPartition};
 use crate::ops::CudaKernels;
-use crate::stream::CudaStreamHandle;
+use crate::stream::{CudaStreamHandle, PriorityRange};
+use crate::vmem::CudaVirtualMemory;
 
 /// Static facts for one device, queryable without an open context.
 pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
@@ -67,7 +69,11 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 /// stub, and claiming `Norm` we cannot run would turn a start-up config error
 /// into a mid-inference failure (`Capabilities` docs). It gains `OpGroup::Norm`
 /// in the same change that lands the real kernel.
-fn capabilities() -> Capabilities {
+///
+/// The two optional-feature flags are passed in rather than hard-coded: both
+/// depend on what this particular device and driver support, probed in
+/// [`CudaCtx::new`].
+fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilities {
     Capabilities {
         storage_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
         compute_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
@@ -79,12 +85,41 @@ fn capabilities() -> Capabilities {
         features: FeatureSet {
             concurrent_streams: true,
             pinned_host_memory: true,
-            // graph_capture / peer / unified / vmem land with the features
-            // that use them.
+            virtual_memory,
+            compute_partitioning,
+            // graph_capture / peer / unified land with the features that use
+            // them.
             ..FeatureSet::default()
         },
         layout_requirements: Vec::new(),
     }
+}
+
+/// Whether the device can do virtual-memory management at all.
+///
+/// A device attribute, not a driver version: `cuMemCreate` exists everywhere
+/// since CUDA 10.2 but fails on hardware that cannot back mappings this way.
+fn supports_vmm(cu_device: sys::CUdevice) -> bool {
+    // SAFETY: `cu_device` is a valid device handle.
+    unsafe {
+        result::device::get_attribute(
+            cu_device,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+        )
+    }
+    .is_ok_and(|v| v != 0)
+}
+
+/// Whether the driver is new enough for green contexts (CUDA 12.4).
+///
+/// Version-gated rather than attribute-gated because the entry points simply do
+/// not exist in older drivers, and with `dynamic-loading` that surfaces as a
+/// symbol lookup failure rather than a clean error.
+fn supports_green_contexts() -> bool {
+    let mut version: std::ffi::c_int = 0;
+    // SAFETY: plain out-param query, valid once the driver is loaded.
+    let queried = unsafe { sys::cuDriverGetVersion(&mut version) } == sys::CUresult::CUDA_SUCCESS;
+    queried && version >= green::MIN_DRIVER_VERSION
 }
 
 pub(crate) struct CudaCtx {
@@ -98,23 +133,64 @@ pub(crate) struct CudaCtx {
     allocator: CudaAllocator,
     kernels: CudaKernels,
     default_stream: Arc<dyn Stream>,
+    /// The device's stream-priority window, queried once so `create_stream` can
+    /// map [`StreamPriority`] onto it.
+    priorities: PriorityRange,
+    /// `None` when the device does not support VMM, which is exactly when
+    /// `FeatureSet::virtual_memory` is false.
+    vmem: Option<CudaVirtualMemory>,
+    /// `None` when the driver predates green contexts.
+    partitioning: Option<CudaRootPartition>,
 }
 
 impl CudaCtx {
     /// Wraps an already-created primary context (`open()` owns creation).
     pub(crate) fn new(device: DeviceId, ctx: Arc<CudaContext>) -> Result<Self> {
-        let default_stream: Arc<dyn Stream> = Arc::new(CudaStreamHandle::new(
-            device,
-            StreamPriority::Normal,
-            ctx.default_stream(),
-        ));
+        const OP: &str = "open";
+        let props = properties_for(device)?;
+        let cu_device = result::device::get(device.index as i32).map_err(|e| map_driver(OP, e))?;
+        // Bind before any raw query below: they all act on the calling thread's
+        // current context.
+        ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
+        // Device-specific and never changes, so query it once here rather than
+        // per `create_stream`.
+        let priorities = PriorityRange::query(OP)?;
+        // Created rather than taken from cudarc's `default_stream()`, so that
+        // its flags and priority are ours and knowable — `DeviceContext` only
+        // promises "a stream for callers with no concurrency needs".
+        let default_stream =
+            CudaStreamHandle::create(OP, device, StreamPriority::Normal, priorities, ctx.clone())?;
+
+        // Optional features are probed once, here: a context that reports a
+        // feature must also be able to hand out the object implementing it, so
+        // the flag and the `Option` are derived from the same probe.
+        let vmem = if supports_vmm(cu_device) {
+            Some(CudaVirtualMemory::new(device, ctx.clone(), cu_device)?)
+        } else {
+            None
+        };
+        let partitioning = if supports_green_contexts() {
+            Some(CudaRootPartition::new(
+                device,
+                ctx.clone(),
+                cu_device,
+                props.compute_units,
+                priorities,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             device,
-            props: properties_for(device)?,
-            caps: capabilities(),
+            caps: capabilities(vmem.is_some(), partitioning.is_some()),
+            props,
             allocator: CudaAllocator::new(device, ctx.clone()),
             kernels: CudaKernels::new(device),
             default_stream,
+            priorities,
+            vmem,
+            partitioning,
             ctx,
         })
     }
@@ -137,16 +213,23 @@ impl DeviceContext for CudaCtx {
         &self.allocator
     }
     fn create_stream(&self, priority: StreamPriority) -> Result<Arc<dyn Stream>> {
-        // TODO(priority): honour `priority` via cuStreamCreateWithPriority once
-        // the stream-priority range is wired; plain streams for now.
-        let stream = self.ctx.new_stream().map_err(|e| map_driver("create_stream", e))?;
-        Ok(Arc::new(CudaStreamHandle::new(self.device, priority, stream)))
+        const OP: &str = "create_stream";
+        self.ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
+        CudaStreamHandle::create(OP, self.device, priority, self.priorities, self.ctx.clone())
     }
     fn default_stream(&self) -> &Arc<dyn Stream> {
         &self.default_stream
     }
     fn graph_capture(&self) -> Option<&dyn GraphCapture> {
         None // FeatureSet::graph_capture is false until capture lands.
+    }
+    fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
+        self.vmem.as_ref().map(|v| v as &dyn VirtualMemory)
+    }
+    fn root_partition(&self) -> Option<&dyn ComputePartition> {
+        self.partitioning
+            .as_ref()
+            .map(|p| p as &dyn ComputePartition)
     }
     fn kernels(&self) -> &dyn Kernels {
         &self.kernels

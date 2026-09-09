@@ -151,8 +151,13 @@ pub struct FeatureSet {
     /// Host and device share an address space, so copies can be elided.
     pub unified_memory: bool,
     /// Device memory can be reserved virtually and backed on demand, which the
-    /// engine uses to grow the KV cache without reallocating.
+    /// engine uses to grow the KV cache without reallocating. See
+    /// [`VirtualMemory`](crate::memory::VirtualMemory).
     pub virtual_memory: bool,
+    /// Compute units can be split into partitions that do not interfere, which
+    /// the engine uses to co-locate prefill and decode. See
+    /// [`ComputePartition`](crate::stream::ComputePartition).
+    pub compute_partitioning: bool,
     /// Peer-to-peer device transfers without staging through the host.
     pub peer_access: bool,
     /// Deterministic results for a fixed shape and batch composition. Required

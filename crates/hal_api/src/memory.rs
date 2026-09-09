@@ -107,3 +107,111 @@ pub trait DeviceAllocator: Send + Sync {
     /// Current occupancy.
     fn memory_info(&self) -> Result<MemoryInfo>;
 }
+
+/// A reserved range of device virtual addresses with nothing behind it yet.
+///
+/// Plain data with no `Drop`, for the same reason as [`Allocation`]: the engine
+/// decides when the reservation goes away. Leaking one leaks address space,
+/// which is cheap — leaking a [`PhysicalBlock`] leaks memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualRange {
+    /// Base of the reserved range.
+    pub ptr: DevicePtr,
+    /// Size of the reservation in bytes.
+    pub size: usize,
+    /// Device whose address space this range belongs to.
+    pub device: DeviceId,
+}
+
+/// One unit of physical device memory, mappable into a [`VirtualRange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalBlock {
+    /// Backend-opaque handle; meaningless outside the [`VirtualMemory`] that
+    /// produced it.
+    pub handle: u64,
+    /// Size in bytes. Always a multiple of [`VirtualMemory::granularity`].
+    pub size: usize,
+    /// Device the memory lives on.
+    pub device: DeviceId,
+}
+
+/// Reserving address space separately from backing it with memory.
+///
+/// Offered only when [`FeatureSet::virtual_memory`](crate::device::FeatureSet::virtual_memory)
+/// is set, via [`DeviceContext::virtual_memory`](crate::backend::DeviceContext::virtual_memory).
+///
+/// The reason this exists as its own trait rather than as another
+/// [`MemoryKind`] is that it inverts who owns the address: with
+/// [`DeviceAllocator::allocate`] the driver picks an address and the size is
+/// fixed forever; here the engine reserves the worst-case range once and then
+/// commits physical pages into it as load arrives. That is what makes a KV
+/// cache growable **without moving anything** — tensor addresses stay put, so
+/// captured graphs stay valid and no pointer fix-up pass is needed — and it is
+/// also why the physical footprint no longer has to be sized for the worst case
+/// at start-up.
+///
+/// Everything that changes a mapping is `unsafe`: the driver will happily
+/// unmap pages that enqueued-but-unfinished work still reads.
+pub trait VirtualMemory: Send + Sync {
+    /// Device this operates on.
+    fn device(&self) -> DeviceId;
+
+    /// Unit every size and offset in this trait must be a multiple of.
+    ///
+    /// Typically far coarser than [`DeviceAllocator::allocation_granularity`]
+    /// (megabytes, not bytes), because it is a page-table granularity. The
+    /// engine sizes its KV blocks from this.
+    fn granularity(&self) -> usize;
+
+    /// Reserves `size` bytes of address space, aligned to `align`.
+    ///
+    /// Reserving costs no device memory, so the engine may reserve far more
+    /// than the device has.
+    fn reserve(&self, size: usize, align: usize) -> Result<VirtualRange>;
+
+    /// Returns a reservation to the driver.
+    ///
+    /// # Safety
+    ///
+    /// `range` must come from this instance and must be fully unmapped.
+    unsafe fn release(&self, range: VirtualRange) -> Result<()>;
+
+    /// Allocates `size` bytes of physical memory, not yet visible at any
+    /// address.
+    ///
+    /// Returns [`KernelError::OutOfMemory`](crate::KernelError::OutOfMemory)
+    /// rather than aborting, so the engine can evict KV blocks and retry.
+    fn allocate_physical(&self, size: usize) -> Result<PhysicalBlock>;
+
+    /// Releases physical memory.
+    ///
+    /// # Safety
+    ///
+    /// `block` must come from this instance and must no longer be mapped
+    /// anywhere.
+    unsafe fn free_physical(&self, block: PhysicalBlock) -> Result<()>;
+
+    /// Maps `block` at `range.ptr + offset` and grants the device read/write
+    /// access to it, after which the range is usable as ordinary device memory.
+    ///
+    /// Access is granted here rather than in a separate call because a mapping
+    /// without it is unusable, and forgetting the second step fails as an
+    /// illegal address at launch time instead of here.
+    ///
+    /// # Safety
+    ///
+    /// `offset` and `block.size` must be multiples of [`Self::granularity`],
+    /// `offset + block.size` must fit inside `range`, and the target pages must
+    /// not already be mapped.
+    unsafe fn map(&self, range: VirtualRange, offset: usize, block: PhysicalBlock) -> Result<()>;
+
+    /// Unmaps `size` bytes at `range.ptr + offset`, leaving the address space
+    /// reserved and the physical memory allocated.
+    ///
+    /// # Safety
+    ///
+    /// The region must be currently mapped, and no enqueued-but-unfinished
+    /// work may still access it — normally established by waiting on an
+    /// [`Event`](crate::stream::Event).
+    unsafe fn unmap(&self, range: VirtualRange, offset: usize, size: usize) -> Result<()>;
+}
