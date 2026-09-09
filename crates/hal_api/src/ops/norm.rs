@@ -6,7 +6,7 @@
 //! [`variant`](crate::variant) for the shared dispatch utility.
 
 use crate::error::Result;
-use crate::stream::LaunchCtx;
+use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{TensorMut, TensorRef};
 
 /// Normalisation operations.
@@ -38,7 +38,9 @@ pub trait NormOps {
     ///
     /// Enqueues on `lc.stream` and returns; completion is observed through
     /// stream synchronisation. Shape/dtype/device validation errors are
-    /// reported eagerly from this call. Needs no workspace.
+    /// reported eagerly from this call. Needs no workspace. The returned
+    /// [`LaunchInfo`] describes what was submitted — which variant ran, if the
+    /// backend has several.
     fn rms_norm(
         &self,
         out: TensorMut<'_>,
@@ -46,5 +48,5 @@ pub trait NormOps {
         weight: TensorRef<'_>,
         eps: f32,
         lc: &LaunchCtx<'_>,
-    ) -> Result<()>;
+    ) -> Result<LaunchInfo>;
 }

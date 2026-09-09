@@ -76,6 +76,10 @@ pub struct VariantSet<K: ?Sized + 'static, F: 'static> {
 impl<K: ?Sized, F> VariantSet<K, F> {
     /// First candidate whose precondition accepts `key`.
     ///
+    /// The winner's [`name`](Variant::name) is what an entry point puts in its
+    /// [`LaunchInfo`](crate::stream::LaunchInfo), which is how variant names
+    /// reach launch traces.
+    ///
     /// Returns [`KernelError::UnsupportedConfig`] when no candidate matches.
     pub fn select(&self, key: &K) -> Result<&Variant<K, F>> {
         self.candidates

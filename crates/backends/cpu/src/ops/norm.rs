@@ -21,7 +21,7 @@ use hal_api::dtype::DType;
 use hal_api::element::Element;
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::norm::NormOps;
-use hal_api::stream::LaunchCtx;
+use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 use hal_api::variant::{Variant, VariantSet};
 
@@ -86,7 +86,7 @@ impl NormOps for CpuKernels {
         weight: TensorRef<'_>,
         eps: f32,
         _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace needed
-    ) -> Result<()> {
+    ) -> Result<LaunchInfo> {
         const OP: &str = "rms_norm";
 
         check_operands(
@@ -147,7 +147,7 @@ impl NormOps for CpuKernels {
                 eps,
             )
         }
-        Ok(())
+        Ok(LaunchInfo::with_variant(variant.name))
     }
 }
 

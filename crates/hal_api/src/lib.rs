@@ -31,7 +31,8 @@
 //! src/memory.rs   }
 //! src/ops/        }
 //! src/base/       shared vocabulary types + provided utilities
-//!                 (device, dtype, shape, tensor, quant, error, variant, element)
+//!                 (device, dtype, shape, tensor, quant, error, variant,
+//!                 element, trace)
 //! src/frontend/   the caller's side, `backend`'s counterpart:
 //!                 Registry + Executor. Backends never reference this folder.
 //! ```
@@ -54,6 +55,8 @@
 //!   struct; there is no start-up planning step.
 //! - [`element`] — typed element access for host-computing backends: one
 //!   generic kernel per op instead of one per dtype.
+//! - [`trace`] — optional launch tracing: op name, operand shapes and the
+//!   selected variant, printed without any change at the call sites.
 //!
 //! The operation groups themselves are catalogued in
 //! `docs/design/kernel-api.md` and land incrementally as traits under `ops`.
@@ -66,7 +69,7 @@ pub mod memory;
 pub mod ops;
 pub mod stream;
 
-pub use crate::base::{device, dtype, element, error, quant, shape, tensor, variant};
+pub use crate::base::{device, dtype, element, error, quant, shape, tensor, trace, variant};
 
 pub use crate::backend::{BackendPlugin, DeviceContext, KernelBackend, Kernels};
 pub use crate::device::{Capabilities, DeviceId, DeviceKind, DeviceProperties, FeatureSet, OpGroup};
@@ -80,6 +83,8 @@ pub use crate::quant::{
     PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef,
 };
 pub use crate::shape::{DimRange, Layout, LayoutRequirement, Shape, Strides, MAX_RANK};
-pub use crate::stream::{Event, ExecutableGraph, GraphCapture, LaunchCtx, Stream, StreamPriority};
+pub use crate::stream::{
+    Event, ExecutableGraph, GraphCapture, LaunchCtx, LaunchInfo, Stream, StreamPriority,
+};
 pub use crate::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 pub use crate::variant::{Variant, VariantSet};

@@ -3,8 +3,9 @@
 use crate::backend::Kernels;
 use crate::error::Result;
 use crate::memory::Workspace;
-use crate::stream::{LaunchCtx, Stream};
+use crate::stream::{LaunchCtx, LaunchInfo, Stream};
 use crate::tensor::{TensorMut, TensorRef};
+use crate::trace::{self, OpCall, Operand};
 
 /// A transient binding of everything a launch needs besides its operands.
 ///
@@ -45,8 +46,31 @@ impl<'a> Executor<'a> {
         input: TensorRef<'_>,
         weight: TensorRef<'_>,
         eps: f32,
-    ) -> Result<()> {
-        self.kernels
-            .rms_norm(out, input, weight, eps, &self.launch_ctx())
+    ) -> Result<LaunchInfo> {
+        let Some(hook) = trace::active() else {
+            return self
+                .kernels
+                .rms_norm(out, input, weight, eps, &self.launch_ctx());
+        };
+        // Descriptors are copied out before the operands move into the launch,
+        // and the line is emitted after it: what the backend reports about the
+        // launch is only known once the call returns.
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "input", desc: input.desc },
+            Operand { name: "weight", desc: weight.desc },
+        ];
+        let (backend, device) = (self.kernels.backend_name(), out.device);
+        let launched = self
+            .kernels
+            .rms_norm(out, input, weight, eps, &self.launch_ctx());
+        hook.on_launch(&OpCall {
+            op: "rms_norm",
+            backend,
+            device,
+            operands: &operands,
+            variant: launched.as_ref().ok().and_then(|info| info.variant),
+        });
+        launched
     }
 }

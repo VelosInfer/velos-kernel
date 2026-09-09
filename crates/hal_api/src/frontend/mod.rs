@@ -13,7 +13,8 @@
 //!   one to open. Plugins register into it; it hands back a
 //!   [`KernelBackend`](crate::backend::KernelBackend).
 //! - [`Executor`] — **steady state**: context-free call sites over the
-//!   otherwise stateless operation surface.
+//!   otherwise stateless operation surface, and the place where each launch is
+//!   reported to [`trace`](crate::trace) if anything is listening.
 //!
 //! # Why [`Executor`] exists
 //!
@@ -37,7 +38,9 @@
 //!   parts, per worker, per forward pass. A "current stream" ambient would
 //!   reintroduce exactly the hidden state the kernel interface rejects.
 //!   ([`Registry`] is the one deliberate singleton, and it holds no device
-//!   state — only the list of registered plugins.)
+//!   state — only the list of registered plugins. The [`trace`](crate::trace)
+//!   sink is process-wide too, but observes launches without being able to
+//!   change them; see its docs.)
 //! - **One device per executor.** The stream and the workspace must belong to
 //!   the same device; violations surface as
 //!   [`KernelError::DeviceMismatch`](crate::KernelError::DeviceMismatch)
@@ -50,8 +53,10 @@
 //!
 //! When an operation group lands on [`Kernels`](crate::backend::Kernels),
 //! [`Executor`] gains one method per operation: same name, same operand list,
-//! minus the `LaunchCtx` parameter. Bodies are pure forwarding; no logic
-//! lives here — in particular no variant selection, which is a launch-time
+//! minus the `LaunchCtx` parameter. Bodies are forwarding plus the
+//! [`trace`](crate::trace) report every method owes — its operand list is the
+//! only per-operation part of tracing. No other logic lives here, in particular
+//! no variant selection, which is a launch-time
 //! lookup on a cheap key struct inside the backend (see
 //! [`variant`](crate::variant)). Wide-signature operations (more than ~5
 //! operands: attention, sampling) take a single args struct whose optional

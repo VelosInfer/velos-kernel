@@ -123,6 +123,41 @@ pub struct LaunchCtx<'a> {
     /// `*_workspace_size` query asked for more.
     pub workspace: Workspace<'a>,
 }
+
+/// What an operation reports back about the launch it just submitted.
+///
+/// The mirror of [`LaunchCtx`], and it exists for the same reason: facts that
+/// only the backend knows travel out through one struct, so adding another —
+/// bytes of workspace actually used, whether a fast path was declined — does not
+/// touch the signature of every operation in the crate.
+///
+/// It describes *submission*, never completion: an operation returns as soon as
+/// the work is enqueued, so nothing in here can say anything about how the
+/// kernel fared. Reporting is also best-effort — a backend that has nothing to
+/// say returns [`LaunchInfo::default`], which is why every field is optional.
+///
+/// Constructed through [`LaunchInfo::with_variant`] and [`LaunchInfo::default`]
+/// rather than by struct literal, so that later fields are not a breaking change
+/// for backends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LaunchInfo {
+    /// Name of the implementation the backend picked, when it has variants to
+    /// pick from. Filled automatically when dispatching through a
+    /// [`VariantSet`](crate::variant::VariantSet); `None` means the backend has
+    /// one implementation, or chose not to report which it ran.
+    pub variant: Option<&'static str>,
+}
+
+impl LaunchInfo {
+    /// Reports the implementation that ran, e.g.
+    /// [`Variant::name`](crate::variant::Variant::name).
+    pub const fn with_variant(name: &'static str) -> Self {
+        Self {
+            variant: Some(name),
+        }
+    }
+}
 /// Recording a fixed sequence of launches for cheap replay.
 ///
 /// Autoregressive decode issues the same few hundred launches every step, where
