@@ -38,6 +38,12 @@ cudarc = { version = "0.19", default-features = false, optional = true, features
 # Turn on the real CUDA backend. Off by default on purpose (see above).
 cuda = ["dep:cudarc"]
 
+# Link the FlashInfer attention kernels via our FFI wrapper. Opt-in and separate
+# from `cuda` because it is the one place that breaks the zero-toolkit rule: the
+# artifact is nvcc-compiled (offline, by scripts/build_flashinfer.sh) and linking
+# it pulls in cudart + libstdc++. Default builds never touch nvcc.
+flashinfer = ["cuda"]
+
 # Plumbing smoke test — runs on a real GPU host, compiles anywhere with the
 # feature. Harmless (prints "no device") when no CUDA device is present.
 [[example]]

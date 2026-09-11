@@ -1,0 +1,5 @@
+[submodule "third_party/flashinfer"]
+	path = third_party/flashinfer
+	url = https://github.com/flashinfer-ai/flashinfer.git
+	shallow = true
+	branch = v0.6.18
