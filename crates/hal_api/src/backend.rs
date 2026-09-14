@@ -115,7 +115,7 @@ pub trait DeviceContext: Send + Sync {
 /// This is the seam the engine codes against. It gains one supertrait per
 /// [`OpGroup`](crate::device::OpGroup) as the groups are declared;
 /// [`NormOps`](crate::ops::norm::NormOps) landed first as the end-to-end
-/// pathfinder.
+/// pathfinder, [`AttentionOps`](crate::ops::attention::AttentionOps) next.
 ///
 /// Aggregating instead of exposing `Option<&dyn SomeOps>` accessors keeps
 /// engine call sites free of unwrapping. A backend that lacks a group still
@@ -123,7 +123,9 @@ pub trait DeviceContext: Send + Sync {
 /// [`KernelError::Unsupported`](crate::KernelError::Unsupported); the engine is
 /// expected to have ruled that out via [`DeviceContext::capabilities`] long
 /// before it issues a launch.
-pub trait Kernels: crate::ops::norm::NormOps + Send + Sync {
+pub trait Kernels:
+    crate::ops::norm::NormOps + crate::ops::attention::AttentionOps + Send + Sync
+{
     /// Name of the backend implementing these kernels, for error attribution.
     fn backend_name(&self) -> &'static str;
 }

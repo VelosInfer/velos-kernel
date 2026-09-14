@@ -1,0 +1,301 @@
+//! Rust side of the FlashInfer FFI — the three C symbols in
+//! `csrc/flashinfer_ffi.cu` and thin, `Result`-returning wrappers over them.
+//!
+//! Compiled only under the `flashinfer` feature, which is exactly when
+//! `build.rs` links the offline-nvcc-compiled `libflashinfer_ffi.a` that
+//! provides these symbols. Everything here is the paged-prefill (full-attention)
+//! path: bf16 core, `head_dim == 256`, GQA, causal or non-causal. See the `.cu`
+//! header for the operator's scope.
+//!
+//! The C ABI returns a `cudaError_t` as `int`, with two negative sentinels the
+//! wrapper turns into typed errors: `-1` (head_dim must be 256), `-2` (bad
+//! head grouping). Any positive value is a driver error.
+
+use core::ffi::c_void;
+use core::ptr;
+
+use cudarc::driver::sys;
+use hal_api::error::{KernelError, Result};
+use hal_api::ops::attention::{
+    AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape, PagedPrefillWorkspace,
+    PagedPrefillWorkspaceSizes, PagedRagged, ShapeFingerprint,
+};
+use hal_api::tensor::DevicePtr;
+
+/// `PrefillPlanInfo` serialises to exactly this many `int64`s
+/// (`scheduler.cuh`: `ToVector`/`FromVector`). The plan handle carries the blob.
+const PLAN_INFO_LEN: usize = 15;
+
+unsafe extern "C" {
+    fn flashinfer_prefill_workspace_size(
+        qo_indptr_h: *const i32,
+        kv_page_indptr_h: *const i32,
+        total_num_rows: u32,
+        batch_size: u32,
+        num_qo_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        page_size: u32,
+        stream: *mut c_void,
+        out_float_ws_bytes: *mut usize,
+        out_int_ws_bytes: *mut usize,
+    ) -> i32;
+}
+
+unsafe extern "C" {
+    fn flashinfer_prefill_plan(
+        float_ws: *mut c_void,
+        float_ws_bytes: usize,
+        int_ws: *mut c_void,
+        pinned_int_ws: *mut c_void,
+        int_ws_bytes: usize,
+        qo_indptr_h: *const i32,
+        kv_page_indptr_h: *const i32,
+        total_num_rows: u32,
+        batch_size: u32,
+        num_qo_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        page_size: u32,
+        stream: *mut c_void,
+        plan_info_out: *mut i64,
+    ) -> i32;
+}
+
+unsafe extern "C" {
+    fn flashinfer_prefill_run(
+        float_ws: *mut c_void,
+        int_ws: *mut c_void,
+        plan_info_vec: *const i64,
+        q: *const c_void,
+        k_data: *const c_void,
+        v_data: *const c_void,
+        k_strides: *const i64,
+        v_strides: *const i64,
+        qo_indptr_d: *const i32,
+        kv_page_indptr_d: *const i32,
+        kv_page_indices_d: *const i32,
+        kv_last_page_len_d: *const i32,
+        o: *mut c_void,
+        lse: *mut f32,
+        batch_size: u32,
+        num_qo_heads: u32,
+        num_kv_heads: u32,
+        page_size: u32,
+        head_dim: u32,
+        q_stride_n: i64,
+        q_stride_h: i64,
+        layout: i32,
+        sm_scale: f32,
+        causal: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+/// Backend-private preparation handle: the serialised `PrefillPlanInfo` blob
+/// plus the fingerprint of the batch shape it was built for, so the launch needs
+/// only device pointers and can cheaply reject a mismatched shape.
+pub(crate) struct CudaPrefillPlan {
+    plan_info: [i64; PLAN_INFO_LEN],
+    fingerprint: ShapeFingerprint,
+}
+
+impl AttentionPrepared for CudaPrefillPlan {
+    fn fingerprint(&self) -> ShapeFingerprint {
+        self.fingerprint
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// Absolute device (or pinned-host) address behind a [`DevicePtr`]. Valid
+/// because this backend stores raw addresses in `base` (`alloc.rs`).
+fn addr(p: DevicePtr) -> u64 {
+    p.base + p.byte_offset as u64
+}
+
+/// Maps the C ABI's `int` status onto a [`KernelError`].
+fn check_ffi(op: &'static str, status: i32) -> Result<()> {
+    match status {
+        0 => Ok(()),
+        -1 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: "flashinfer full_attention is compiled only for head_dim == 256".into(),
+        }),
+        -2 => Err(KernelError::InvalidArgument {
+            op,
+            detail: "num_qo_heads must be a positive multiple of num_kv_heads".into(),
+        }),
+        code => Err(KernelError::Driver {
+            op,
+            code: code as i64,
+            message: "flashinfer kernel returned a non-zero cudaError_t".into(),
+        }),
+    }
+}
+
+/// Validates that a host `indptr` slice has the `batch_size + 1` entries the
+/// scheduler indexes.
+fn check_indptr(op: &'static str, name: &str, indptr: &[i32], batch_size: u32) -> Result<()> {
+    let expected = batch_size as usize + 1;
+    if indptr.len() != expected {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: format!("{name} must have batch_size + 1 = {expected} entries, got {}", indptr.len()),
+        });
+    }
+    Ok(())
+}
+
+/// Guards a caller buffer against the size the scheduler reported.
+fn require_ws(op: &'static str, have: usize, need: usize) -> Result<()> {
+    if have < need {
+        return Err(KernelError::WorkspaceTooSmall {
+            op,
+            required: need,
+            provided: have,
+        });
+    }
+    Ok(())
+}
+
+/// Sizes the plan/run scratch. Pure host computation — passes a null stream, as
+/// the sizing path never enqueues.
+pub(crate) fn workspace_size(
+    op: &'static str,
+    shape: &PagedPrefillShape,
+    qo_indptr_host: &[i32],
+    kv_page_indptr_host: &[i32],
+) -> Result<PagedPrefillWorkspaceSizes> {
+    check_indptr(op, "qo_indptr_host", qo_indptr_host, shape.batch_size)?;
+    check_indptr(op, "kv_page_indptr_host", kv_page_indptr_host, shape.batch_size)?;
+
+    let mut float_ws: usize = 0;
+    let mut int_ws: usize = 0;
+    let status = unsafe {
+        flashinfer_prefill_workspace_size(
+            qo_indptr_host.as_ptr(),
+            kv_page_indptr_host.as_ptr(),
+            shape.total_qo_rows,
+            shape.batch_size,
+            shape.num_qo_heads,
+            shape.num_kv_heads,
+            shape.head_dim,
+            shape.page_size,
+            ptr::null_mut(),
+            &mut float_ws,
+            &mut int_ws,
+        )
+    };
+    check_ffi(op, status)?;
+    Ok(PagedPrefillWorkspaceSizes {
+        device_int_bytes: int_ws,
+        device_float_bytes: float_ws,
+        // The pinned staging buffer mirrors the device int buffer 1:1 (`plan`
+        // copies one into the other).
+        host_int_bytes: int_ws,
+    })
+}
+
+/// Runs the host scheduler into `ws` and returns the plan blob.
+pub(crate) fn plan(
+    op: &'static str,
+    shape: &PagedPrefillShape,
+    qo_indptr_host: &[i32],
+    kv_page_indptr_host: &[i32],
+    ws: PagedPrefillWorkspace<'_>,
+    stream: sys::CUstream,
+) -> Result<CudaPrefillPlan> {
+    let sizes = workspace_size(op, shape, qo_indptr_host, kv_page_indptr_host)?;
+    require_ws(op, ws.device_int.size, sizes.device_int_bytes)?;
+    require_ws(op, ws.device_float.size, sizes.device_float_bytes)?;
+    require_ws(op, ws.host_int.size, sizes.host_int_bytes)?;
+
+    let mut plan_info = [0i64; PLAN_INFO_LEN];
+    let status = unsafe {
+        flashinfer_prefill_plan(
+            addr(ws.device_float.ptr) as *mut c_void,
+            ws.device_float.size,
+            addr(ws.device_int.ptr) as *mut c_void,
+            addr(ws.host_int.ptr) as *mut c_void,
+            ws.device_int.size,
+            qo_indptr_host.as_ptr(),
+            kv_page_indptr_host.as_ptr(),
+            shape.total_qo_rows,
+            shape.batch_size,
+            shape.num_qo_heads,
+            shape.num_kv_heads,
+            shape.head_dim,
+            shape.page_size,
+            stream as *mut c_void,
+            plan_info.as_mut_ptr(),
+        )
+    };
+    check_ffi(op, status)?;
+    let num_pages = kv_page_indptr_host
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .max(0) as u32;
+    Ok(CudaPrefillPlan {
+        plan_info,
+        fingerprint: ShapeFingerprint {
+            total_qo_rows: shape.total_qo_rows,
+            batch_size: shape.batch_size,
+            num_pages,
+        },
+    })
+}
+
+/// Launches the attention kernel for a previously computed `plan`.
+pub(crate) fn run(
+    op: &'static str,
+    plan: &CudaPrefillPlan,
+    shape: &PagedPrefillShape,
+    ragged: &PagedRagged<'_>,
+    data: &PagedPrefillData<'_>,
+    ws: PagedPrefillWorkspace<'_>,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let layout = match ragged.layout {
+        KvLayout::Nhd => 0,
+        KvLayout::Hnd => 1,
+    };
+    let causal = if shape.causal { 1 } else { 0 };
+    let lse = data.lse.map_or(ptr::null_mut(), |p| addr(p) as *mut f32);
+
+    let status = unsafe {
+        flashinfer_prefill_run(
+            addr(ws.device_float.ptr) as *mut c_void,
+            addr(ws.device_int.ptr) as *mut c_void,
+            plan.plan_info.as_ptr(),
+            addr(data.q.ptr) as *const c_void,
+            addr(data.k.ptr) as *const c_void,
+            addr(data.v.ptr) as *const c_void,
+            data.k_strides.as_ptr(),
+            data.v_strides.as_ptr(),
+            addr(ragged.qo_indptr) as *const i32,
+            addr(ragged.page_indptr) as *const i32,
+            addr(ragged.page_indices) as *const i32,
+            addr(ragged.last_page_len) as *const i32,
+            addr(data.out.ptr) as *mut c_void,
+            lse,
+            shape.batch_size,
+            shape.num_qo_heads,
+            shape.num_kv_heads,
+            ragged.page_size,
+            shape.head_dim,
+            data.q_stride_row,
+            data.q_stride_head,
+            layout,
+            data.sm_scale,
+            causal,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, status)
+}
+
+

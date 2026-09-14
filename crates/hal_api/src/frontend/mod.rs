@@ -26,22 +26,27 @@
 //! of launches whose stream and workspace never change within one forward
 //! pass.
 //!
-//! [`Executor`] is where that state lives instead. It is a transient borrow —
-//! built on the stack by a worker at the start of a forward pass, dropped at
-//! the end — binding the ambient facts (kernels, stream, workspace) once, so
-//! steady-state code reads `exec.rms_norm(out, x, w, eps)` instead of
-//! threading a [`LaunchCtx`](crate::stream::LaunchCtx) through every call.
+//! [`Executor`] is where that state lives instead. It is a per-stream binding —
+//! built by a worker after it creates a stream and held for the stream's
+//! lifetime (≈ the process) — holding the ambient facts (context, stream, its
+//! own scratch) once, so steady-state code reads `exec.rms_norm(out, x, w, eps)`
+//! instead of threading a [`LaunchCtx`](crate::stream::LaunchCtx) through every
+//! call. One executor per stream; multiple streams (compute, KV offload) get
+//! one each.
 //!
 //! The rules, in exchange:
 //!
 //! - **No globals, no thread-locals.** An executor is built from explicit
-//!   parts, per worker, per forward pass. A "current stream" ambient would
-//!   reintroduce exactly the hidden state the kernel interface rejects.
+//!   parts, per worker, per stream. A "current stream" ambient would
+//!   reintroduce exactly the hidden state the kernel interface rejects. The
+//!   per-stream single owner is not ambient state — it is explicitly
+//!   constructed and passed — and it makes the executor's internal mutable
+//!   scratch lock-free (`&mut self`, no locking).
 //!   ([`Registry`] is the one deliberate singleton, and it holds no device
 //!   state — only the list of registered plugins. The [`trace`](crate::trace)
 //!   sink is process-wide too, but observes launches without being able to
 //!   change them; see its docs.)
-//! - **One device per executor.** The stream and the workspace must belong to
+//! - **One device per executor.** The stream and the context must belong to
 //!   the same device; violations surface as
 //!   [`KernelError::DeviceMismatch`](crate::KernelError::DeviceMismatch)
 //!   from the underlying operations.
@@ -66,5 +71,5 @@
 mod executor;
 mod registry;
 
-pub use executor::Executor;
+pub use executor::{Executor, PreparedPrefill};
 pub use registry::Registry;

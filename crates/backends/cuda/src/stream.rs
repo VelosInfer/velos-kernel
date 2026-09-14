@@ -243,6 +243,16 @@ impl CudaStreamHandle {
         }
     }
 
+    /// The underlying `CUstream`, for handing to a vendor library (e.g. the
+    /// FlashInfer FFI) that takes a raw stream. Valid for as long as `self` is.
+    #[cfg_attr(
+        not(feature = "flashinfer"),
+        expect(dead_code, reason = "only the flashinfer FFI consumes the raw stream today")
+    )]
+    pub(crate) fn raw(&self) -> sys::CUstream {
+        self.raw
+    }
+
     /// Creates a stream on the calling thread's current context with `priority`
     /// honoured. Bind before calling.
     ///

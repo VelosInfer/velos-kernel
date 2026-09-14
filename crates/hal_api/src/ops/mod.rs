@@ -10,8 +10,10 @@
 //! [`Capabilities::op_groups`](crate::device::Capabilities::op_groups).
 //!
 //! [`norm`] landed first as the end-to-end pathfinder (simplest contract: no
-//! workspace); the five mandatory groups (`Transfer`,
-//! `Shape`, `Elementwise`, `Reduce`, `Matmul`) follow per the roadmap in
-//! `docs/design/kernel-api.md` §10.
+//! workspace); [`attention`] followed as the first stateful group (a host-side
+//! `plan` step and persistent scheduling scratch). The five mandatory groups
+//! (`Transfer`, `Shape`, `Elementwise`, `Reduce`, `Matmul`) follow per the
+//! roadmap in `docs/design/kernel-api.md` §10.
 
+pub mod attention;
 pub mod norm;

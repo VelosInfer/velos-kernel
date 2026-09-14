@@ -7,13 +7,27 @@
 
 > **决策变更（2026-08-27）：`plan` 模块连同 `OpPlan` / `PlanId` / `PlanStore` / `Plans` 已从代码中删除。**
 >
-> 下文 §1、§3.1–3.3、§4.1 以及 §5 示例中涉及 `plan_*` / `OpPlan` / `PlanId` 的部分**不再反映代码现状**，保留为设计论证的历史记录。§3.4（`Executor` 瞬时借用、禁全局/TLS）、§3.6（宽签名 args struct）仍然有效。
+> 下文 §1、§3.1–3.3、§4.1 以及 §5 示例中涉及 `plan_*` / `OpPlan` / `PlanId` 的部分**不再反映代码现状**，保留为设计论证的历史记录。§3.4 的**禁全局 / TLS 红线**与 §3.6（宽签名 args struct）仍然有效；§3.4 的"瞬时借用"生命周期已被 2026-09-14 变更取代（见文首第二个 callout）。
 >
 > **理由**：本项目要在这一层选择的候选是**库级别**的——DeepGEMM、FlashInfer、FlashMLA、手搓 kernel。它们按**能力**划分适用域（arch、dtype、模型是否 MLA、KV 是否 paged），而不是按预测性能排序竞争同一块地。按 `(arch, dtype, 模型架构特征)` 过滤后通常只剩一个候选，没有需要 rank 的东西。更关键的是选择键里**不含 shape 分量**，而 arch / dtype 在进程生命周期内是常量——于是"查询时假设的变体 ≠ launch 时实跑的变体"这个 plan 唯一硬论证要防的漂移状态本身无法构造，§3.5 的 workspace 论证随之失效。
 >
 > 附带两条实证。一，cuBLASLt 式的 tile × stages × split-K 代价模型选型不在本项目路线内，那是 plan 机制真正的适用场景。二，FlashInfer 自身的 `plan()` 是 **per-batch** 的（收 `qo_indptr` / `paged_kv_indptr` / `paged_kv_indices`，batch 布局一变就要重算），与 `OpPlan` 要求的"句柄不可变、生命周期覆盖整个 `DeviceContext`"根本不兼容，即便想包装也做不到。
 >
 > **现行做法**：变体选择走 `hal_api::variant` 的 `VariantSet`——键是每个算子自定义的小 struct，候选按人工优先级 best-first 排列，最后一项 `usable` 恒真作兜底。落地样例见 `backends/cpu/src/ops/norm.rs`（键 `RmsNormKey { dtype, hidden }`）。workspace 预算改由各算子的 shape 函数查询给出，或按 vLLM 的做法给一个足够大的固定预算。
+
+> **决策变更（2026-09-14）：attention 族改两段式 `prepare`/`execute`（能力中立），`Executor` 升级为 per-stream 长生命周期执行器。**
+>
+> 本次变更取代下文 §3.4 的"瞬时借用"生命周期表述、以及 §4.3 attention 的 `paged_attention(args, PlanId)` 形态；§3.4 的"禁全局 / TLS"红线仍然有效。
+>
+> **1. 两段式、能力中立。** 带 per-batch 预备的算子族（attention 首个）对外是 `prepare(shape) -> Prepared` + `execute(data, Option<&Prepared>)`。"有没有 plan"是实现细节：有 plan 的实现 `prepare` 干活（跑调度、填 workspace），无 plan 的实现走**默认空实现**（`prepare` 返回空句柄、size 返回 0）。engine 只看到统一生命周期，不感知 plan 能力的不对称。命名用 `Prepared`/`prepare` 而非 `plan`，与已删除的启动期变体句柄 `OpPlan`/`PlanId`（per-context 不可变、按 arch/dtype 选变体）区分：这里的 `Prepared` 是 **per-batch**、寿命随 batch 形状。
+>
+> **2. `execute` 只接受强制句柄（无 `None` 重算路径）。** 曾计划让 `execute` 收 `Option<&Prepared>`：传 `None` 时 `Executor` 用自有 scratch 现场 `prepare` + 执行一次，对不关心复用的调用方彻底隐藏 plan。**已于 2026-09-14 同日放弃。** 理由：该便利路径是 `Executor` 需要持有 attention scratch（+ allocator）的**唯一**理由，而它零调用方、零测试，还是"每个算子往 `Executor` 挂一个 `Option<XxxScratch>` 字段"这类泛滥的第一块多米诺骨牌。调用方（engine）本就持有 allocator，自己分配 ws、握住 `Prepared` 跨 launch 复用即可——这正是 `Some` 路径要做的事，`None` 只替它省了"持有 ws"这一件它完全有能力做的事，且不省 `prepare` 开销。故最终形态 `execute(data, &Prepared)`：句柄强制，`Executor` 对 attention **无状态**，`execute` 为 `&self`。真出现重算便利需求时再加回，成本即这段被删代码。
+>
+> **3. 句柄是调度的权威来源，`execute` 携带形状用于寻址与 fingerprint 校验。** 旧 args 把 ragged 结构携带了两遍（`prepare` 收 host 数组做调度、`execute` 收 device 指针做寻址），两份不一致 = 无检查的静默错值或非法访存（UB）。改为：调度只从形状（`qo_indptr` / page 表 + shape 标量）派生一次，存进 `Prepared`。`execute` 入参把**形状/ragged**与**数据**（`q/k/v/out/strides/sm_scale`）分开两组：形状/ragged 那组是启动本身所需（后端 FFI 要 device 指针 + shape 标量寻址），且 `execute` 以 O(1) fingerprint（`total_qo_rows`/`batch`/page 数）`debug_assert` 校验传入形状与句柄一致，把"陈旧句柄配错形状"从静默 UB 变成可捕获的断言（release 可关）。
+>
+> **4. `Executor` 生命周期：per-stream 长生命周期。** 从"每次前向栈上现搭、用完即弃"改为"每条 stream 一个、worker 持有、寿命≈stream（≈进程）"。理由：纯透传太薄、价值有限；让它成为持有真实状态的执行上下文——绑定 stream + 自有 per-launch scratch + trace（allocator 经 `ctx` 可得，但去掉 `None` 路径后 attention 已不再用它持有 scratch）。**红线不变**：仍禁全局 / TLS 的隐式 current stream。per-stream 显式持有、single-owner 不是 ambient 状态。多 stream = 多 `Executor`（计算流一个、搬运流一个）。所有权：长命对象持 stream/kernels 需从 `&dyn` 改为 `Arc<dyn Stream>` / `Arc<dyn DeviceContext>`，被借对象须比 `Executor` 活得久。（去掉 `None` 后 attention 路径无自有可变 scratch，`execute` 为 `&self`。）
+>
+> **5. 不变的边界。** plan 复用的粒度（何时重 `prepare`）仍由 engine 掌握——它知道 batch 形状变没变。`Executor` **不做**隐式 keyed plan cache（那会引入每调用 hash + 淘汰策略 + 错误后移，见 §1 三行表"后端隐式缓存"行）。engine 主动放弃复用时，自己每次重 `prepare` 即可，无需 `Executor` 背着它缓存。
 
 ---
 
@@ -122,21 +136,22 @@ pub trait MatmulOps {
 
 代价：跨 store 用错 id 只能运行时 panic（视为 engine bug，等同越界索引）。
 
-### 3.4 `Executor` 是瞬时借用对象，禁止全局 / TLS
+### 3.4 `Executor` 是 per-stream 长生命周期执行器，禁止全局 / TLS
+
+> 生命周期模型于 2026-09-14 变更（见文首第二个 callout）：由"每次前向栈上现搭"改为"每条 stream 一个、worker 持有、寿命≈stream"。下文已反映新模型；"禁全局 / TLS"红线不变。
 
 ```rust
-pub struct Executor<'a> {
-    pub kernels: &'a dyn Kernels,
-    pub stream: &'a dyn Stream,
-    pub workspace: Workspace<'a>,
-    pub plans: &'a Plans,
+pub struct Executor {
+    ctx:     Arc<dyn DeviceContext>,    // kernels() + allocator()，寿命≈进程
+    stream:  Arc<dyn Stream>,           // 绑定的 stream，寿命≈进程
+    scratch: Workspace,                 // 自有 per-launch scratch
 }
 ```
 
-- 每个 worker 在一次前向开始时**栈上构造**，用完即弃，成本是几个指针。
-- 一张卡可以同时存在多个（计算 stream 一个、KV 搬运 stream 一个）；张量并行时 N 个 worker 各建各的，互不共享——延续 `kernel-api.md` §2 "无共享可变状态"的结构。
-- **单设备不变量**：stream、workspace、plans 必须同设备，违反由底层算子以 `DeviceMismatch` 报错。
-- 明确拒绝 PyTorch 式的 "current stream" TLS：隐式环境会让 graph capture、跨流依赖、多线程提交的正确性无法局部推理，也让一致性测试需要枚举状态序列。
+- 每条 stream 一个，由 worker 在建流后构造并持有到进程收尾；构造成本一次性，稳态调用点零上下文参数。
+- 一张卡可以同时存在多个（计算 stream 一个、KV 搬运 stream 一个）；张量并行时 N 个 worker 各建各的，互不共享——延续 `kernel-api.md` §2 "无共享可变状态"的结构。single-owner 让任何未来的内部可变缓存用 `&mut self` 即可、无需锁；attention 去掉 `None` 重算后已无自有可变 scratch，`execute` 为 `&self`。
+- **单设备不变量**：stream、scratch、allocator 必须同设备，违反由底层算子以 `DeviceMismatch` 报错。
+- 明确拒绝 PyTorch 式的 "current stream" TLS：隐式环境会让 graph capture、跨流依赖、多线程提交的正确性无法局部推理，也让一致性测试需要枚举状态序列。per-stream 显式持有**不是** ambient 状态——它是被 worker 显式构造、显式传递的对象，只是寿命拉长到 stream 而非一次前向。
 
 ### 3.5 方法成长规则：与 `Kernels` 一一配对
 
@@ -318,9 +333,52 @@ pub struct AttnOpts<'a> {
 }
 ```
 
----
+### 4.4 带 per-batch 预备的算子族接口（2026-09-14；attention 首个）
 
-## 5. 调用方 demo
+契约（后端实现）与调用面（`Executor`）的目标形态，取代 §4.3 的 `paged_attention(args, PlanId)`。核心是**能力中立**：无 plan 后端用默认体，engine 看到同一套生命周期。
+
+```rust
+// 能力中立的预备句柄。有 plan 的实现装调度元数据 + 持久 workspace；
+// 无 plan 的实现用空实现。fingerprint 让 execute 校验句柄是否配错形状；
+// as_any 让 execute 把它下转回后端自己的具体句柄类型。
+pub trait AttentionPrepared: Send + Sync {
+    fn fingerprint(&self) -> ShapeFingerprint;   // total_qo_rows / batch / page 数
+    fn as_any(&self) -> &dyn Any;
+}
+
+pub trait AttentionOps {
+    fn prepare_paged_prefill_workspace_size(&self, shape: &PagedPrefillShape,
+        ragged: &PagedRagged) -> Result<PagedPrefillWorkspaceSizes>;   // 无 plan 后端返回全 0
+    fn prepare_paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
+                             ws: PagedPrefillWorkspace,
+                             lc: &LaunchCtx) -> Result<Box<dyn AttentionPrepared>>;
+    // 执行：形状/ragged 一组 + 数据一组 + 强制句柄。
+    //   句柄的既定调度即权威来源，debug 下 fingerprint 校验句柄配对的形状。
+    //   （曾设计的 None 现场重算路径已放弃，见文首第二个 callout 第 2 点。）
+    fn paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
+                     data: &PagedPrefillData, prepared: &dyn AttentionPrepared,
+                     ws: PagedPrefillWorkspace, lc: &LaunchCtx) -> Result<LaunchInfo>;
+}
+```
+
+`Executor` 侧镜像（engine 永不写 `plan`；`ws` 折进 `PreparedPrefill` 句柄，调用点不出现）：
+
+```rust
+impl Executor {
+    pub fn prepare_paged_prefill(&self, shape: &PagedPrefillShape,
+                                 ragged: &PagedRagged,
+                                 ws: PagedPrefillWorkspace) -> Result<PreparedPrefill>;
+    pub fn paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
+                         data: &PagedPrefillData,
+                         prepared: &PreparedPrefill) -> Result<LaunchInfo>;
+}
+```
+
+- `PagedRagged`：host `qo_indptr`/`kv_page_indptr` 数组（调度用）+ device `qo_indptr` / page 表（`page_indices`/`page_indptr`/`last_page_len`，KV 寻址用）+ `page_size` + `layout`。FlashInfer 调度器跑在 host 数组上，kernel 解引用 device 指针，而 HAL 无 D2H 拷贝，故两种形式都随 ragged 携带。
+- `PagedPrefillData`：纯数据 —— `q/k/v/out`、strides、`sm_scale`、`lse`。
+- 后端 `paged_prefill` 收**非可选**句柄 + 显式 `ws`（后端无状态、无 allocator）；`ws` 的持有与句柄配对由 `Executor` 的 `PreparedPrefill` 负责，故 `execute` 为 `&self`。
+
+---
 
 算子名与配置类型是规划名（§4.3），随各组落地才会声明；`PlanId`/`PlanStore`/`Plans`/`Executor` 是已落地的真实接口。
 

@@ -72,6 +72,8 @@ mod alloc;
 mod context;
 #[cfg(feature = "cuda")]
 mod error;
+#[cfg(feature = "flashinfer")]
+mod flashinfer;
 #[cfg(feature = "cuda")]
 mod green;
 #[cfg(feature = "cuda")]

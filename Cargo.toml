@@ -6,6 +6,37 @@ members = [
     "crates/backends/cuda",
 ]
 
+# The repo root is also a thin package: it owns nothing but the centralized
+# operator unit tests under `tests/`, which drive the formal call chain
+# (`hal_api::frontend::Executor` -> `Kernels` -> op) rather than poking a backend
+# directly. `src/lib.rs` is empty; the tests are the point.
+[package]
+name = "velos-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hal_api = { path = "crates/hal_api" }
+# The CUDA backend is only needed by the GPU tests and only when they run, so it
+# is an optional dependency pinned to its `flashinfer` feature. With the root
+# `flashinfer` feature off (the default), it is not compiled at all, so a plain
+# `cargo build` never touches nvcc or the prebuilt FlashInfer archive.
+hal_api_cuda = { path = "crates/backends/cuda", optional = true, features = [
+    "flashinfer",
+] }
+
+[dev-dependencies]
+# Builds bf16 operands for the attention correctness tests.
+half = { workspace = true }
+
+[features]
+# Turn on the GPU-backed operator tests. Gated as an optional-dependency toggle
+# because Cargo `[features]` cannot forward into a dev-dependency.
+flashinfer = ["dep:hal_api_cuda"]
+
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
@@ -23,3 +54,6 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
+
+[lints]
+workspace = true

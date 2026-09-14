@@ -1,0 +1,247 @@
+// FlashInfer v0.6.18 FFI wrapper — full_attention (softmax GQA) operator.
+//
+// Scope of this first version (locked to the 10 full_attention layers of
+// Qwen3.5-MoE; the 30 Gated-DeltaNet linear-attention layers are a separate
+// later workstream):
+//
+//   * bf16 core, fp32 accumulation
+//   * head_dim = 256 (qk == vo), GQA (num_qo_heads / num_kv_heads groups)
+//   * causal masking (optionally non-causal)
+//   * PAGED KV cache + RAGGED query  ->  this is the vLLM-usable shape:
+//       - chunked prefill      : each request's query is an arbitrary chunk
+//                                (qo_indptr per-request length), attending to
+//                                all KV already resident in its pages.
+//       - mixed chunk + decode : a decode row is simply qo_len == 1 in the same
+//                                qo_indptr; BatchPrefillWithPagedKVCache handles
+//                                heterogeneous qo lengths in one batch.
+//   * output-gate, M-RoPE and FP8 weight dequant stay OUTSIDE this kernel — the
+//     attention core is plain bf16 softmax attention.
+//
+// This mirrors FlashInfer's own torch binding (csrc/batch_prefill.cu) but with a
+// plain C ABI so the Rust HAL can drive it: a host-side `plan` (scheduler /
+// work-partition) + a device-side `run` (kernel launch), sharing a caller-owned
+// workspace. Because the launcher template is defined header-only in
+// prefill.cuh, compiling this single .cu instantiates the kernel (that is the
+// multi-minute nvcc step scripts/build_flashinfer.sh performs offline).
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+#include <flashinfer/allocator.h>
+#include <flashinfer/fastdiv.cuh>
+#include <flashinfer/layout.cuh>
+#include <flashinfer/page.cuh>
+#include <flashinfer/pos_enc.cuh>
+#include <flashinfer/utils.cuh>
+#include <flashinfer/attention/mask.cuh>
+#include <flashinfer/attention/variants.cuh>
+#include <flashinfer/attention/scheduler.cuh>
+#include <flashinfer/attention/default_prefill_params.cuh>
+#include <flashinfer/attention/prefill.cuh>
+
+namespace {
+
+using DTypeQ = nv_bfloat16;
+using DTypeKV = nv_bfloat16;
+using DTypeO = nv_bfloat16;
+using IdType = int32_t;
+
+using flashinfer::MaskMode;
+using flashinfer::PosEncodingMode;
+using flashinfer::PrefillPlanInfo;
+using flashinfer::QKVLayout;
+
+// Single shipped configuration: head_dim 256, bf16. Kept as a compile-time
+// constant so the (bf16, 256, causal/non-causal) kernel is the only thing nvcc
+// instantiates — matches the default FA2 AOT set (flashinfer/aot.py: (256,256)).
+constexpr uint32_t kHeadDim = 256;
+
+using Params = flashinfer::BatchPrefillPagedParams<DTypeQ, DTypeKV, DTypeO, IdType>;
+
+// No custom mask / sliding window / logits soft-cap / alibi for full_attention.
+using AttentionVariant =
+    flashinfer::DefaultAttention</*use_custom_mask=*/false, /*use_sliding_window=*/false,
+                                 /*use_logits_soft_cap=*/false, /*use_alibi=*/false>;
+
+}  // namespace
+
+extern "C" {
+
+// ---------------------------------------------------------------------------
+// Phase 0: workspace sizing.
+//
+// Computes the float / int scratch the scheduler needs for this batch shape.
+// The caller allocates three buffers before calling `plan`:
+//   * device float workspace  (>= *out_float_ws_bytes; 0 when no split-KV)
+//   * device int   workspace  (>= *out_int_ws_bytes)
+//   * pinned-host int staging buffer (same size as the device int workspace)
+//
+// `qo_indptr_h` / `kv_page_indptr_h` are HOST pointers ([batch_size + 1]).
+// `kv_page_indptr_h` is in units of PAGES (paged_kv_indptr), not tokens — the
+// scheduler reads page counts and multiplies its chunk size by page_size.
+// Returns a cudaError_t as int (0 == cudaSuccess).
+// ---------------------------------------------------------------------------
+int flashinfer_prefill_workspace_size(const int32_t* qo_indptr_h, const int32_t* kv_page_indptr_h,
+                                      uint32_t total_num_rows, uint32_t batch_size,
+                                      uint32_t num_qo_heads, uint32_t num_kv_heads,
+                                      uint32_t head_dim, uint32_t page_size, void* stream,
+                                      size_t* out_float_ws_bytes, size_t* out_int_ws_bytes) {
+  if (head_dim != kHeadDim) return -1;
+  size_t float_ws = 0, int_ws = 0;
+  cudaError_t status = flashinfer::PrefillPlanWorkspaceSize<IdType>(
+      float_ws, int_ws, const_cast<IdType*>(qo_indptr_h), const_cast<IdType*>(kv_page_indptr_h),
+      total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim, head_dim, page_size,
+      /*enable_cuda_graph=*/false, /*sizeof_dtype_o=*/2, /*window_left=*/-1,
+      /*fixed_split_size=*/-1, /*disable_split_kv=*/false, /*num_colocated_ctas=*/0,
+      /*uniform_q_len=*/0, static_cast<cudaStream_t>(stream), /*kv_dtype_bytes=*/2);
+  *out_float_ws_bytes = float_ws;
+  *out_int_ws_bytes = int_ws;
+  return static_cast<int>(status);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: plan (host-side scheduler).
+//
+// Runs FlashInfer's work-partitioning over the batch shape, materialises the
+// scheduling arrays into the pinned-host staging buffer and copies them to the
+// device int workspace (async on `stream`). Serialises PrefillPlanInfo into
+// `plan_info_out` (exactly 15 int64 entries) — an opaque blob the caller keeps
+// and passes back to `run`. Re-run only when the batch shape changes; the int /
+// float workspaces must stay alive across the plan -> run boundary.
+// ---------------------------------------------------------------------------
+int flashinfer_prefill_plan(void* float_ws, size_t float_ws_bytes, void* int_ws,
+                            void* pinned_int_ws, size_t int_ws_bytes, const int32_t* qo_indptr_h,
+                            const int32_t* kv_page_indptr_h, uint32_t total_num_rows,
+                            uint32_t batch_size, uint32_t num_qo_heads, uint32_t num_kv_heads,
+                            uint32_t head_dim, uint32_t page_size, void* stream,
+                            int64_t* plan_info_out) {
+  if (head_dim != kHeadDim) return -1;
+  PrefillPlanInfo plan_info;
+  cudaError_t status = flashinfer::PrefillPlan<IdType>(
+      float_ws, float_ws_bytes, int_ws, pinned_int_ws, int_ws_bytes, plan_info,
+      const_cast<IdType*>(qo_indptr_h), const_cast<IdType*>(kv_page_indptr_h), total_num_rows,
+      batch_size, num_qo_heads, num_kv_heads, head_dim, head_dim, page_size,
+      /*enable_cuda_graph=*/false, /*sizeof_dtype_o=*/2, /*window_left=*/-1,
+      /*fixed_split_size=*/-1, /*disable_split_kv=*/false, /*num_colocated_ctas=*/0,
+      /*uniform_q_len=*/0, static_cast<cudaStream_t>(stream), /*kv_dtype_bytes=*/2);
+  if (status != cudaSuccess) return static_cast<int>(status);
+
+  std::vector<int64_t> serialized = plan_info.ToVector();  // exactly 15 entries
+  for (size_t i = 0; i < serialized.size(); ++i) plan_info_out[i] = serialized[i];
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: run (device-side kernel launch).
+//
+// Tensor layout expectations (raw pointers, elements not bytes for strides):
+//   q                : [total_qo_rows, num_qo_heads, head_dim] bf16, ragged by
+//                      qo_indptr_d; strides q_stride_n (row) / q_stride_h (head).
+//   k_data / v_data  : paged bf16 cache. k_strides / v_strides are the first 3
+//                      dim strides of the cache tensor (page, dim1, dim2); the
+//                      innermost head_dim stride is 1. layout: 0 = NHD
+//                      [pages, page_size, heads, head_dim], 1 = HND
+//                      [pages, heads, page_size, head_dim].
+//   kv_page_indices_d: [nnz_pages] flat page ids (device).
+//   kv_page_indptr_d : [batch_size + 1] page indptr (device).
+//   kv_last_page_len : [batch_size] valid entries in each request's last page.
+//   qo_indptr_d      : [batch_size + 1] query-row offsets (device).
+//   o                : [total_qo_rows, num_qo_heads, head_dim] bf16 output.
+//   lse              : optional [total_qo_rows, num_qo_heads] fp32, or nullptr.
+// sm_scale <= 0 defaults to 1/sqrt(head_dim). Returns cudaError_t as int.
+// ---------------------------------------------------------------------------
+int flashinfer_prefill_run(void* float_ws, void* int_ws, const int64_t* plan_info_vec,
+                           const void* q, const void* k_data, const void* v_data,
+                           const int64_t* k_strides, const int64_t* v_strides,
+                           const int32_t* qo_indptr_d, const int32_t* kv_page_indptr_d,
+                           const int32_t* kv_page_indices_d, const int32_t* kv_last_page_len_d,
+                           void* o, float* lse, uint32_t batch_size, uint32_t num_qo_heads,
+                           uint32_t num_kv_heads, uint32_t page_size, uint32_t head_dim,
+                           int64_t q_stride_n, int64_t q_stride_h, int32_t layout, float sm_scale,
+                           int32_t causal, void* stream) {
+  if (head_dim != kHeadDim) return -1;
+  if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) return -2;
+
+  PrefillPlanInfo plan_info;
+  plan_info.FromVector(std::vector<int64_t>(plan_info_vec, plan_info_vec + 15));
+
+  const QKVLayout kv_layout = static_cast<QKVLayout>(layout);
+  cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
+
+  // Build the paged-KV descriptor with independent K/V strides (cache tensors
+  // need not be contiguous), mirroring csrc/batch_prefill.cu.
+  flashinfer::paged_kv_t<DTypeKV, IdType> paged_kv(
+      num_kv_heads, page_size, kHeadDim, batch_size, kv_layout,
+      const_cast<DTypeKV*>(static_cast<const DTypeKV*>(k_data)),
+      const_cast<DTypeKV*>(static_cast<const DTypeKV*>(v_data)), k_strides, v_strides,
+      const_cast<IdType*>(kv_page_indices_d), const_cast<IdType*>(kv_page_indptr_d),
+      const_cast<IdType*>(kv_last_page_len_d));
+
+  // Default-constructed params zero-init the fields we don't touch (FP4 scale
+  // strides, block_valid_mask, total_num_rows, multi-item scoring pointers).
+  Params params;
+  params.q = const_cast<DTypeQ*>(static_cast<const DTypeQ*>(q));
+  params.paged_kv = paged_kv;
+  params.q_indptr = const_cast<IdType*>(qo_indptr_d);
+  params.o = static_cast<DTypeO*>(o);
+  params.lse = lse;
+  params.num_qo_heads = num_qo_heads;
+  params.group_size = flashinfer::uint_fastdiv(num_qo_heads / paged_kv.num_heads);
+  params.q_stride_n = static_cast<IdType>(q_stride_n);
+  params.q_stride_h = static_cast<IdType>(q_stride_h);
+  params.window_left = -1;  // full causal, no sliding window
+  params.logits_soft_cap = 0.0f;
+  params.sm_scale = sm_scale > 0.0f ? sm_scale : 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+
+  // Scheduling arrays live in the plan-populated int/float workspace, addressed
+  // by the byte offsets PrefillPlanInfo carries.
+  params.request_indices =
+      flashinfer::GetPtrFromBaseOffset<IdType>(int_ws, plan_info.request_indices_offset);
+  params.qo_tile_indices =
+      flashinfer::GetPtrFromBaseOffset<IdType>(int_ws, plan_info.qo_tile_indices_offset);
+  params.kv_tile_indices =
+      flashinfer::GetPtrFromBaseOffset<IdType>(int_ws, plan_info.kv_tile_indices_offset);
+  params.o_indptr = flashinfer::GetPtrFromBaseOffset<IdType>(int_ws, plan_info.o_indptr_offset);
+  params.kv_chunk_size_ptr =
+      flashinfer::GetPtrFromBaseOffset<IdType>(int_ws, plan_info.kv_chunk_size_ptr_offset);
+
+  DTypeO* tmp_v = nullptr;
+  float* tmp_s = nullptr;
+  if (plan_info.split_kv) {
+    params.merge_indptr =
+        flashinfer::GetPtrFromBaseOffset<IdType>(int_ws, plan_info.merge_indptr_offset);
+    tmp_v = flashinfer::GetPtrFromBaseOffset<DTypeO>(float_ws, plan_info.v_offset);
+    tmp_s = flashinfer::GetPtrFromBaseOffset<float>(float_ws, plan_info.s_offset);
+    // enable_cuda_graph is always false here, so block_valid_mask is unused.
+  }
+  params.padded_batch_size = plan_info.padded_batch_size;
+  params.max_total_num_rows = plan_info.total_num_rows;
+  params.partition_kv = false;  // the kernel manages KV partitioning internally
+
+  // cta_tile_q is chosen by the scheduler at plan time (16/32/64/128), so it is
+  // a runtime value dispatched to a compile-time template arg. head_dim and
+  // mask mode are known at compile time. This yields at most 4 (cta_tile_q) x 2
+  // (causal / non-causal) instantiations — the same set the torch binding
+  // compiles for this config.
+  cudaError_t status = cudaSuccess;
+  DISPATCH_CTA_TILE_Q(plan_info.cta_tile_q, CTA_TILE_Q, {
+    if (causal) {
+      status = flashinfer::BatchPrefillWithPagedKVCacheDispatched<
+          CTA_TILE_Q, kHeadDim, kHeadDim, PosEncodingMode::kNone,
+          /*use_fp16_qk_reduction=*/false, MaskMode::kCausal, AttentionVariant, Params>(
+          params, tmp_v, tmp_s, /*enable_pdl=*/false, cu_stream);
+    } else {
+      status = flashinfer::BatchPrefillWithPagedKVCacheDispatched<
+          CTA_TILE_Q, kHeadDim, kHeadDim, PosEncodingMode::kNone,
+          /*use_fp16_qk_reduction=*/false, MaskMode::kNone, AttentionVariant, Params>(
+          params, tmp_v, tmp_s, /*enable_pdl=*/false, cu_stream);
+    }
+  });
+  return static_cast<int>(status);
+}
+
+}  // extern "C"

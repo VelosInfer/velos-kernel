@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, result, sys};
 use hal_api::backend::{DeviceContext, Kernels};
-use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet};
+use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGroup};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::{DeviceAllocator, VirtualMemory};
@@ -65,15 +65,23 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 
 /// Capability report: exactly what `ops/` implements today — and no more.
 ///
-/// `op_groups` is **empty** on purpose: `rms_norm` is still an `Unsupported`
-/// stub, and claiming `Norm` we cannot run would turn a start-up config error
-/// into a mid-inference failure (`Capabilities` docs). It gains `OpGroup::Norm`
-/// in the same change that lands the real kernel.
+/// `Norm` is absent because `rms_norm` is still an `Unsupported` stub, and
+/// claiming a group we cannot run would turn a start-up config error into a
+/// mid-inference failure (`Capabilities` docs). `Attention` appears **only under
+/// the `flashinfer` feature**, which is exactly when the nvcc-compiled kernel is
+/// linked in and `AttentionOps` stops being a stub; the head_dim/dtype limits it
+/// carries are per-launch `UnsupportedConfig` matters, not group absence.
 ///
 /// The two optional-feature flags are passed in rather than hard-coded: both
 /// depend on what this particular device and driver support, probed in
 /// [`CudaCtx::new`].
 fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilities {
+    // `cfg!` keeps both arms compiled, so this stays a plain conditional value.
+    let op_groups = if cfg!(feature = "flashinfer") {
+        vec![OpGroup::Attention]
+    } else {
+        Vec::new()
+    };
     Capabilities {
         storage_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
         compute_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
@@ -81,7 +89,7 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
         max_rank: MAX_RANK as u8,
         strided_operands: false,
         broadcasting: false,
-        op_groups: Vec::new(),
+        op_groups,
         features: FeatureSet {
             concurrent_streams: true,
             pinned_host_memory: true,

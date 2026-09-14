@@ -5,6 +5,7 @@
 //! without the feature nothing does, and the layout — plus the fact that
 //! `Kernels` forces every group to be answered — is still fixed here.
 
+mod attention;
 mod norm;
 
 use hal_api::backend::Kernels;

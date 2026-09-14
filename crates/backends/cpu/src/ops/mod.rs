@@ -11,6 +11,7 @@
 //! the interface crate) and dispatch through it; `norm.rs` is the worked
 //! example.
 
+mod attention;
 mod norm;
 
 use hal_api::backend::Kernels;

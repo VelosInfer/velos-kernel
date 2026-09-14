@@ -81,6 +81,10 @@ pub use crate::memory::{
     Allocation, DeviceAllocator, MemoryInfo, MemoryKind, PhysicalBlock, VirtualMemory,
     VirtualRange, Workspace,
 };
+pub use crate::ops::attention::{
+    AttentionOps, AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape,
+    PagedPrefillWorkspace, PagedPrefillWorkspaceSizes, PagedRagged, ShapeFingerprint,
+};
 pub use crate::ops::norm::NormOps;
 pub use crate::quant::{
     PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef,

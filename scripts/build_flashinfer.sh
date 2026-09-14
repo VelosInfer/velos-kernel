@@ -33,6 +33,33 @@ if [ ! -f "$FI_DIR/include/flashinfer/attention/decode.cuh" ] \
     "third_party/flashinfer"
 fi
 
+# 1b. Locate a CCCL that provides cuda::fast_mod_div.
+#     FlashInfer v0.6.18's fastdiv.cuh wraps cuda::fast_mod_div (<cuda/cmath>),
+#     which ships in a CCCL newer than the one bundled with the CUDA 13.0
+#     toolkit. Prefer the pinned nested submodule; fall back to a pip-installed
+#     flashinfer's version-matched bundle (same standard layout). Both expose
+#     libcudacxx/include + cub + thrust as three include roots.
+find_cccl() {
+  local root
+  for root in \
+      "$FI_DIR/3rdparty/cccl" \
+      "$(python3 -c 'import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), "data", "cccl"))' 2>/dev/null)"; do
+    if [ -n "$root" ] && [ -f "$root/libcudacxx/include/cuda/cmath" ]; then
+      echo "$root"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! CCCL_ROOT="$(find_cccl)"; then
+  echo "!! no CCCL providing cuda::fast_mod_div found." >&2
+  echo "   Populate third_party/flashinfer/3rdparty/cccl (git submodule update" >&2
+  echo "   --init --recursive) or 'pip install flashinfer-python'." >&2
+  exit 1
+fi
+echo ">> using CCCL at $CCCL_ROOT"
+
 # 2. Compute the stamp that identifies this exact build input.
 FI_SHA="$(git -C "$FI_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)"
@@ -54,6 +81,9 @@ mkdir -p "$OUT_DIR"
 #    Only the instantiations our wrapper names are compiled, so this is far
 #    smaller than a full FlashInfer AOT build.
 INCLUDES=(
+  -I "$CCCL_ROOT/libcudacxx/include"
+  -I "$CCCL_ROOT/cub"
+  -I "$CCCL_ROOT/thrust"
   -I "$FI_DIR/include"
   -I "$FI_DIR/3rdparty/cutlass/include"
   -I "$FI_DIR/3rdparty/cutlass/tools/util/include"
