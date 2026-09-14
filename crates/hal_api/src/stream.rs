@@ -23,6 +23,7 @@ use std::sync::Arc;
 use crate::device::DeviceId;
 use crate::error::Result;
 use crate::memory::Workspace;
+use crate::tensor::DevicePtr;
 
 /// Scheduling priority hint for a stream.
 ///
@@ -83,6 +84,35 @@ pub trait Stream: Send + Sync {
     /// stream or block; it exists for releasing engine-side resources (freeing
     /// a KV block, completing a request future), nothing more.
     fn enqueue_host_callback(&self, callback: Box<dyn FnOnce() + Send + 'static>) -> Result<()>;
+
+    /// Enqueues a copy of `len` bytes from host memory `src` into device memory
+    /// `dst`.
+    ///
+    /// The engine never names a vendor copy API, so staging weights and inputs
+    /// onto the device goes through here. Like every other method the copy is
+    /// *stream-ordered*: it is enqueued behind preceding work and returns as
+    /// soon as it is submitted (see the [asynchrony contract](self)), so `src`
+    /// must stay alive and unmodified until a later [`Stream::synchronize`] (or
+    /// an [`Event`] recorded after this call) reports completion.
+    ///
+    /// `src` must address host memory reachable by the device — in practice a
+    /// [`MemoryKind::HostPinned`](crate::memory::MemoryKind::HostPinned)
+    /// allocation; a pageable host pointer may force the backend to block. `dst`
+    /// must address at least `len` bytes of device memory on this stream's
+    /// device, and the two ranges must not overlap.
+    fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
+
+    /// Enqueues a copy of `len` bytes from device memory `src` into host memory
+    /// `dst`.
+    ///
+    /// The device→host counterpart of [`Stream::copy_h2d`], with the same
+    /// stream-ordered semantics: it returns once submitted, so `dst` is only
+    /// guaranteed to hold the copied bytes after a later [`Stream::synchronize`]
+    /// (or a recorded [`Event`]) completes. `dst` should address
+    /// [`MemoryKind::HostPinned`](crate::memory::MemoryKind::HostPinned) memory;
+    /// `src` must address at least `len` bytes on this stream's device, and the
+    /// ranges must not overlap.
+    fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
 
     /// Escape hatch for backend-specific downcasting, e.g. to hand a raw
     /// `cudaStream_t` to a vendor library the kernel layer does not wrap.

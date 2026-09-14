@@ -8,8 +8,8 @@
 
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::attention::{
-    AttentionOps, AttentionPrepared, PagedPrefillData, PagedPrefillShape, PagedPrefillWorkspace,
-    PagedPrefillWorkspaceSizes, PagedRagged,
+    AttentionOps, AttentionPrepared, PagedPrefillData, PagedPrefillShape, PagedAttnWorkspace,
+    PagedAttnWorkspaceSizes, PagedRagged,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 
@@ -21,7 +21,7 @@ impl AttentionOps for CpuKernels {
         &self,
         _shape: &PagedPrefillShape,
         _ragged: &PagedRagged<'_>,
-    ) -> Result<PagedPrefillWorkspaceSizes> {
+    ) -> Result<PagedAttnWorkspaceSizes> {
         Err(KernelError::Unsupported {
             op: "prepare_paged_prefill_workspace_size",
             backend: BACKEND_NAME,
@@ -32,7 +32,7 @@ impl AttentionOps for CpuKernels {
         &self,
         _shape: &PagedPrefillShape,
         _ragged: &PagedRagged<'_>,
-        _ws: PagedPrefillWorkspace<'_>,
+        _ws: PagedAttnWorkspace<'_>,
         _lc: &LaunchCtx<'_>,
     ) -> Result<Box<dyn AttentionPrepared>> {
         Err(KernelError::Unsupported {
@@ -47,7 +47,7 @@ impl AttentionOps for CpuKernels {
         _ragged: &PagedRagged<'_>,
         _data: &PagedPrefillData<'_>,
         _prepared: &dyn AttentionPrepared,
-        _ws: PagedPrefillWorkspace<'_>,
+        _ws: PagedAttnWorkspace<'_>,
         _lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         Err(KernelError::Unsupported {

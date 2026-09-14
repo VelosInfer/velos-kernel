@@ -11,7 +11,8 @@
 //! ```
 //!
 //! Only the traits are here; the top of that chain is concrete machinery and
-//! lives in [`frontend`](crate::frontend).
+//! lives in [`registry`](crate::registry) (with [`executor`](crate::executor)
+//! as its steady-state companion).
 //!
 //! Splitting backend from device context is what makes tensor parallelism
 //! straightforward: one `KernelBackend` hands out N independent
@@ -140,7 +141,7 @@ pub trait BackendPlugin: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// Selection weight for
-    /// [`Registry::select_best`](crate::frontend::Registry::select_best); higher
+    /// [`Registry::select_best`](crate::registry::Registry::select_best); higher
     /// wins. The CPU reference backend sits lowest so it acts as the fallback.
     fn priority(&self) -> i32;
 

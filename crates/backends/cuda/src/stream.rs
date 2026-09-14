@@ -20,9 +20,17 @@ use cudarc::driver::{DriverError, sys};
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
 use hal_api::stream::{Event, Stream, StreamPriority};
+use hal_api::tensor::DevicePtr;
 
 use crate::BACKEND_NAME;
 use crate::error::{check, map_driver};
+
+/// Absolute address behind a [`DevicePtr`]. Valid because this backend stores
+/// raw addresses in `base` (`alloc.rs`), for both device and pinned-host
+/// allocations.
+fn addr(p: DevicePtr) -> u64 {
+    p.base + p.byte_offset as u64
+}
 
 /// Polling gap while waiting on a deadline in [`Stream::synchronize_timeout`].
 const POLL_INTERVAL: Duration = Duration::from_micros(200);
@@ -337,6 +345,37 @@ impl Stream for CudaStreamHandle {
 
     fn enqueue_host_callback(&self, callback: Box<dyn FnOnce() + Send + 'static>) -> Result<()> {
         enqueue_host_callback_on("stream.enqueue_host_callback", self.raw, callback)
+    }
+
+    fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        // CUDA is pointer-addressable, so `base + byte_offset` is the absolute
+        // address of each endpoint (`alloc.rs`). A zero-length copy is a no-op
+        // the driver rejects, so skip the enqueue.
+        if len == 0 {
+            return Ok(());
+        }
+        check("stream.copy_h2d", unsafe {
+            sys::cuMemcpyHtoDAsync_v2(
+                addr(dst),
+                addr(src) as *const c_void,
+                len,
+                self.raw,
+            )
+        })
+    }
+
+    fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        check("stream.copy_d2h", unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                addr(dst) as *mut c_void,
+                addr(src),
+                len,
+                self.raw,
+            )
+        })
     }
 
     fn as_any(&self) -> &dyn Any {

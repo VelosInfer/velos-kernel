@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::frontend::{Executor, Registry};
-use hal_api::memory::{MemoryKind, Workspace};
+use hal_api::{Executor, Registry};
+use hal_api::memory::MemoryKind;
 use hal_api::shape::{Layout, Shape, MAX_RANK};
-use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
+use hal_api::tensor::{TensorDesc, TensorMut, TensorRef};
 use hal_api::trace::{self, OpCall, OpTrace};
 use hal_api_cpu::CpuPlugin;
 
@@ -75,18 +75,7 @@ fn hook_reports_op_shapes_and_selected_variant() -> Result<()> {
     }
 
     let stream = ctx.default_stream();
-    let exec = Executor {
-        kernels: ctx.kernels(),
-        stream: &**stream,
-        workspace: Workspace {
-            ptr: DevicePtr {
-                base: 0,
-                byte_offset: 0,
-            },
-            size: 0,
-            lifetime: PhantomData,
-        },
-    };
+    let exec = Executor::new(Arc::clone(&ctx), Arc::clone(stream));
     let input = TensorRef {
         ptr: in_buf.ptr,
         desc: desc(&[ROWS, HIDDEN]),

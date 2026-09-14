@@ -17,8 +17,8 @@ use core::ptr;
 use cudarc::driver::sys;
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::attention::{
-    AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape, PagedPrefillWorkspace,
-    PagedPrefillWorkspaceSizes, PagedRagged, ShapeFingerprint,
+    AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape, PagedAttnWorkspace,
+    PagedAttnWorkspaceSizes, PagedRagged, ShapeFingerprint,
 };
 use hal_api::tensor::DevicePtr;
 
@@ -168,7 +168,7 @@ pub(crate) fn workspace_size(
     shape: &PagedPrefillShape,
     qo_indptr_host: &[i32],
     kv_page_indptr_host: &[i32],
-) -> Result<PagedPrefillWorkspaceSizes> {
+) -> Result<PagedAttnWorkspaceSizes> {
     check_indptr(op, "qo_indptr_host", qo_indptr_host, shape.batch_size)?;
     check_indptr(op, "kv_page_indptr_host", kv_page_indptr_host, shape.batch_size)?;
 
@@ -190,7 +190,7 @@ pub(crate) fn workspace_size(
         )
     };
     check_ffi(op, status)?;
-    Ok(PagedPrefillWorkspaceSizes {
+    Ok(PagedAttnWorkspaceSizes {
         device_int_bytes: int_ws,
         device_float_bytes: float_ws,
         // The pinned staging buffer mirrors the device int buffer 1:1 (`plan`
@@ -205,7 +205,7 @@ pub(crate) fn plan(
     shape: &PagedPrefillShape,
     qo_indptr_host: &[i32],
     kv_page_indptr_host: &[i32],
-    ws: PagedPrefillWorkspace<'_>,
+    ws: PagedAttnWorkspace<'_>,
     stream: sys::CUstream,
 ) -> Result<CudaPrefillPlan> {
     let sizes = workspace_size(op, shape, qo_indptr_host, kv_page_indptr_host)?;
@@ -256,7 +256,7 @@ pub(crate) fn run(
     shape: &PagedPrefillShape,
     ragged: &PagedRagged<'_>,
     data: &PagedPrefillData<'_>,
-    ws: PagedPrefillWorkspace<'_>,
+    ws: PagedAttnWorkspace<'_>,
     stream: sys::CUstream,
 ) -> Result<()> {
     let layout = match ragged.layout {

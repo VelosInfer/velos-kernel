@@ -8,8 +8,10 @@ members = [
 
 # The repo root is also a thin package: it owns nothing but the centralized
 # operator unit tests under `tests/`, which drive the formal call chain
-# (`hal_api::frontend::Executor` -> `Kernels` -> op) rather than poking a backend
-# directly. `src/lib.rs` is empty; the tests are the point.
+# (`hal_api::Executor` -> `Kernels` -> op) rather than poking a backend
+# directly. It has no library or binary target at all — Cargo builds the
+# integration tests under `tests/` directly, so there is no empty `src/lib.rs`
+# to carry; the tests are the point.
 [package]
 name = "velos-kernel"
 version.workspace = true

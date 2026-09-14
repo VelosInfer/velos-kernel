@@ -10,6 +10,7 @@ use std::time::Duration;
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
 use hal_api::stream::{Event, Stream, StreamPriority};
+use hal_api::tensor::DevicePtr;
 
 use crate::BACKEND_NAME;
 
@@ -84,7 +85,33 @@ impl Stream for CpuStream {
         callback(); // inline semantics: all preceding work already completed
         Ok(())
     }
+    fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        copy(dst, src, len)
+    }
+    fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        copy(dst, src, len)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// Both "device" and "host" memory are ordinary heap here (`alloc.rs` stores
+/// the virtual address in `DevicePtr::base`), so either copy direction is a
+/// plain, immediate `memcpy` — matching this backend's inline-completion model.
+fn copy(dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: the `Stream` copy contract requires each endpoint to address at
+    // least `len` bytes of non-overlapping memory; on this backend both are
+    // host pointers, so a byte-wise copy is exactly the CUDA memcpy's analogue.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (src.base + src.byte_offset as u64) as *const u8,
+            (dst.base + dst.byte_offset as u64) as *mut u8,
+            len,
+        );
+    }
+    Ok(())
 }

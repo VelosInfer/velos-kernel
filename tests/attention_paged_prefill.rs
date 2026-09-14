@@ -1,22 +1,23 @@
 //! GPU correctness tests for the FlashInfer paged-prefill attention op.
 //!
 //! Centralized operator UT: it drives the op through the public call chain the
-//! engine uses — [`hal_api::frontend::Executor`] → `Kernels` → the backend op —
+//! engine uses — [`hal_api::Executor`] → `Kernels` → the backend op —
 //! rather than calling the backend surface directly. Lives at the workspace root
 //! (`tests/`) so every operator's tests sit together, behind the root crate's
 //! `flashinfer` feature.
 //!
 //! # Why this shape
 //!
-//! The HAL has no host<->device copy primitive (`DeviceAllocator` only
-//! allocates and frees), so the test cannot stage operands into `Device`
-//! memory the usual way. Instead every operand is allocated as
-//! [`MemoryKind::HostPinned`]: under CUDA unified addressing a page-locked host
-//! pointer is dereferenceable from the device (zero-copy), so the host fills
-//! Q/K/V/indptr directly, launches, synchronises, and reads the output back
-//! through the same pointer. Slow (PCIe-speed loads), but exact and
-//! dependency-free — which is all a correctness test needs. Only the scheduler
-//! scratch that the kernel itself writes stays in `Device` memory.
+//! This test is written to mirror how the engine actually moves data, so it can
+//! serve as a reference. Every operand lives in `Device` memory, exactly where a
+//! real launch expects it. The host stages each input into a
+//! [`MemoryKind::HostPinned`] buffer and copies it up with
+//! [`Stream::copy_h2d`]; after the launch the output is copied back down with
+//! [`Stream::copy_d2h`] into a pinned buffer and read once the stream has
+//! synchronised. Both copies are stream-ordered, so they serialise with the
+//! kernel on the same stream — no extra events needed. Pinned staging buffers
+//! (and the device buffers) stay alive in the [`Arena`] until after the sync, as
+//! the asynchrony contract requires.
 //!
 //! The reference is a naive f32 attention. Inputs are rounded f32 -> bf16
 //! before the kernel sees them and the oracle reads the *same* bf16 back, so
@@ -36,12 +37,13 @@ use half::bf16;
 use hal_api::backend::{DeviceContext, KernelBackend};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::frontend::Executor;
+use hal_api::Executor;
 use hal_api::memory::{Allocation, DeviceAllocator, MemoryKind, Workspace};
 use hal_api::ops::attention::{
-    KvLayout, PagedPrefillData, PagedPrefillShape, PagedPrefillWorkspace, PagedRagged,
+    KvLayout, PagedPrefillData, PagedPrefillShape, PagedAttnWorkspace, PagedRagged,
 };
 use hal_api::shape::{Layout, Shape, MAX_RANK};
+use hal_api::stream::Stream;
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 use hal_api_cuda::CudaBackend;
 
@@ -104,38 +106,50 @@ impl<'a> Arena<'a> {
         self.live.push(a);
         Ok(ptr)
     }
-    /// Pinned host buffer holding `data` cast to bf16; device-readable via UVA.
-    fn bf16(&mut self, data: &[f32]) -> Result<DevicePtr> {
-        let ptr = self.alloc(data.len() * size_of::<bf16>(), MemoryKind::HostPinned)?;
+
+    /// Stages `data` (cast to bf16) into a pinned host buffer and copies it up to
+    /// a fresh `Device` buffer on `stream`, returning the device pointer. The
+    /// staging buffer stays alive in the arena until the caller synchronises, as
+    /// the async copy requires.
+    fn upload_bf16(&mut self, stream: &dyn Stream, data: &[f32]) -> Result<DevicePtr> {
+        let bytes = data.len() * size_of::<bf16>();
+        let stage = self.alloc(bytes, MemoryKind::HostPinned)?;
         // SAFETY: just-allocated pinned buffer of exactly `data.len()` bf16s.
         unsafe {
-            let dst = ptr.base as *mut bf16;
+            let dst = stage.base as *mut bf16;
             for (i, &v) in data.iter().enumerate() {
                 *dst.add(i) = bf16::from_f32(v);
             }
         }
-        Ok(ptr)
+        let dev = self.alloc(bytes, MemoryKind::Device)?;
+        stream.copy_h2d(dev, stage, bytes)?;
+        Ok(dev)
     }
 
-    /// Pinned host buffer holding an i32 array (indptr / page table).
-    fn i32s(&mut self, data: &[i32]) -> Result<DevicePtr> {
-        let ptr = self.alloc(data.len() * size_of::<i32>(), MemoryKind::HostPinned)?;
+    /// Like [`Arena::upload_bf16`] but for an i32 array (indptr / page table).
+    fn upload_i32(&mut self, stream: &dyn Stream, data: &[i32]) -> Result<DevicePtr> {
+        let bytes = data.len() * size_of::<i32>();
+        let stage = self.alloc(bytes, MemoryKind::HostPinned)?;
         // SAFETY: just-allocated pinned buffer of exactly `data.len()` i32s.
         unsafe {
-            let dst = ptr.base as *mut i32;
+            let dst = stage.base as *mut i32;
             for (i, &v) in data.iter().enumerate() {
                 *dst.add(i) = v;
             }
         }
-        Ok(ptr)
+        let dev = self.alloc(bytes, MemoryKind::Device)?;
+        stream.copy_h2d(dev, stage, bytes)?;
+        Ok(dev)
     }
 
-    /// Zeroed pinned bf16 output buffer of `n` elements.
-    fn zeros_bf16(&mut self, n: usize) -> Result<DevicePtr> {
-        let ptr = self.alloc(n * size_of::<bf16>(), MemoryKind::HostPinned)?;
-        // SAFETY: just-allocated pinned buffer of n*2 bytes.
-        unsafe { std::ptr::write_bytes(ptr.base as *mut u8, 0, n * size_of::<bf16>()) };
-        Ok(ptr)
+    /// A fresh `Device` buffer of `n` bf16 elements for a kernel to write into.
+    fn device_bf16(&mut self, n: usize) -> Result<DevicePtr> {
+        self.alloc(n * size_of::<bf16>(), MemoryKind::Device)
+    }
+
+    /// A pinned host buffer of `n` bf16 elements to receive a device→host copy.
+    fn pinned_bf16(&mut self, n: usize) -> Result<DevicePtr> {
+        self.alloc(n * size_of::<bf16>(), MemoryKind::HostPinned)
     }
 }
 
@@ -302,18 +316,21 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
     let stream = Arc::clone(ctx.default_stream());
     let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
 
-    // All operands live in pinned host memory (UVA-addressable from the device);
-    // only the scheduler's own scratch stays in Device memory. The arena frees
-    // everything on drop, even if an assertion below unwinds.
+    // Every operand lives in `Device` memory, exactly as a real launch expects.
+    // Inputs are staged through pinned host buffers and copied up with
+    // `copy_h2d`; the output stays on device until copied back below. The arena
+    // frees everything (staging buffers included) on drop, even if an assertion
+    // below unwinds.
     let mut arena = Arena::new(&*ctx);
-    let q_ptr = arena.bf16(&q)?;
-    let k_ptr = arena.bf16(&k)?;
-    let v_ptr = arena.bf16(&v)?;
-    let out_ptr = arena.zeros_bf16(total_rows * sc.num_qo_heads * HEAD_DIM)?;
-    let qo_indptr_ptr = arena.i32s(&qo_indptr_host)?;
-    let page_indptr_ptr = arena.i32s(&page_indptr_host)?;
-    let page_indices_ptr = arena.i32s(&page_indices_host)?;
-    let last_page_len_ptr = arena.i32s(&last_page_len_host)?;
+    let out_elems = total_rows * sc.num_qo_heads * HEAD_DIM;
+    let q_ptr = arena.upload_bf16(&*stream, &q)?;
+    let k_ptr = arena.upload_bf16(&*stream, &k)?;
+    let v_ptr = arena.upload_bf16(&*stream, &v)?;
+    let out_ptr = arena.device_bf16(out_elems)?;
+    let qo_indptr_ptr = arena.upload_i32(&*stream, &qo_indptr_host)?;
+    let page_indptr_ptr = arena.upload_i32(&*stream, &page_indptr_host)?;
+    let page_indices_ptr = arena.upload_i32(&*stream, &page_indices_host)?;
+    let last_page_len_ptr = arena.upload_i32(&*stream, &last_page_len_host)?;
 
     // NHD strides in elements: (page, page_size, num_kv_heads); head_dim is unit.
     let kv_strides: [i64; 3] = [
@@ -340,7 +357,7 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
     let device_int = arena.alloc(sizes.device_int_bytes, MemoryKind::Device)?;
     let device_float = arena.alloc(sizes.device_float_bytes, MemoryKind::Device)?;
     let host_int = arena.alloc(sizes.host_int_bytes, MemoryKind::HostPinned)?;
-    let ws = PagedPrefillWorkspace {
+    let ws = PagedAttnWorkspace {
         device_int: Workspace {
             ptr: device_int,
             size: sizes.device_int_bytes,
@@ -394,11 +411,17 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
 
     let prepared = exec.prepare_paged_prefill(&shape, &ragged, ws)?;
     exec.paged_prefill(&shape, &ragged, &data, &prepared)?;
+
+    // Copy the device output back into a pinned host buffer. The copy is
+    // stream-ordered behind the launch, so the single synchronise below covers
+    // the kernel and the copy together.
+    let out_host = arena.pinned_bf16(out_elems)?;
+    stream.copy_d2h(out_host, out_ptr, out_elems * size_of::<bf16>())?;
     stream.synchronize()?;
 
-    // Output is only valid after the sync above; the arena (and its pinned
-    // buffers) is still alive here, so the read-back is safe.
-    let got = read_bf16(out_ptr, total_rows * sc.num_qo_heads * HEAD_DIM);
+    // Valid only after the sync above; the arena (and its pinned buffer) is
+    // still alive here, so the read-back is safe.
+    let got = read_bf16(out_host, out_elems);
     let want = oracle(sc, &q, &k, &v);
     let mut max_err = 0.0f32;
     for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {

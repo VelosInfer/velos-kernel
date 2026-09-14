@@ -11,8 +11,8 @@
 
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::attention::{
-    AttentionOps, AttentionPrepared, PagedPrefillData, PagedPrefillShape, PagedPrefillWorkspace,
-    PagedPrefillWorkspaceSizes, PagedRagged,
+    AttentionOps, AttentionPrepared, PagedPrefillData, PagedPrefillShape, PagedAttnWorkspace,
+    PagedAttnWorkspaceSizes, PagedRagged,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 
@@ -41,7 +41,7 @@ impl AttentionOps for CudaKernels {
         &self,
         shape: &PagedPrefillShape,
         ragged: &PagedRagged<'_>,
-    ) -> Result<PagedPrefillWorkspaceSizes> {
+    ) -> Result<PagedAttnWorkspaceSizes> {
         const OP: &str = "prepare_paged_prefill_workspace_size";
         #[cfg(feature = "flashinfer")]
         {
@@ -66,7 +66,7 @@ impl AttentionOps for CudaKernels {
         &self,
         shape: &PagedPrefillShape,
         ragged: &PagedRagged<'_>,
-        ws: PagedPrefillWorkspace<'_>,
+        ws: PagedAttnWorkspace<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<Box<dyn AttentionPrepared>> {
         const OP: &str = "prepare_paged_prefill";
@@ -99,7 +99,7 @@ impl AttentionOps for CudaKernels {
         ragged: &PagedRagged<'_>,
         data: &PagedPrefillData<'_>,
         prepared: &dyn AttentionPrepared,
-        ws: PagedPrefillWorkspace<'_>,
+        ws: PagedAttnWorkspace<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         const OP: &str = "paged_prefill";

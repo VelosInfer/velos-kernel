@@ -2,10 +2,10 @@
 //! variant, without touching a single call site.
 //!
 //! The equivalent of hooking PyTorch's dispatcher, and the reason it sits in
-//! `base/` rather than under `frontend/` or beside the backend contract: both
-//! sides feed it.
+//! `base/` rather than beside either the caller-facing executor or the backend
+//! contract: both sides feed it.
 //!
-//! - [`Executor`](crate::frontend::Executor) describes the launch it forwards —
+//! - [`Executor`](crate::executor::Executor) describes the launch it forwards —
 //!   op name, backend, device, operand dtypes and extents. That is everything
 //!   knowable *above* the interface seam.
 //! - The operation's own
@@ -21,8 +21,9 @@
 //!
 //! # Why the sink is a global
 //!
-//! The no-globals rule in [`frontend`](crate::frontend) is about state that
-//! changes *what a launch does* — an ambient "current stream" would make a call
+//! The no-globals rule on the [`Executor`](crate::executor::Executor) is about
+//! state that changes *what a launch does* — an ambient "current stream" would
+//! make a call
 //! site's meaning depend on invisible context. An [`OpTrace`] observes arguments
 //! the caller already passed and cannot alter them, so making it a global is
 //! what buys the property that rule is not about: no signature and no call site
@@ -134,7 +135,7 @@ impl fmt::Display for Described<'_> {
 /// operands' memory — the work has been submitted, not completed.
 pub trait OpTrace: Send + Sync {
     /// Called once per launch forwarded by
-    /// [`Executor`](crate::frontend::Executor).
+    /// [`Executor`](crate::executor::Executor).
     fn on_launch(&self, call: &OpCall<'_>);
 }
 

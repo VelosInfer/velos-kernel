@@ -22,7 +22,7 @@
 //!   operands and launches the kernel. It may run many times against one handle
 //!   as long as the shape is unchanged (only the pointers/values move).
 //!
-//! The caller drives this through [`Executor`](crate::frontend::Executor),
+//! The caller drives this through [`Executor`](crate::executor::Executor),
 //! which additionally offers a *handle-less* path: when no prepared handle is
 //! supplied it prepares on the fly into its own persistent scratch. The engine
 //! never names a workspace or a raw plan handle.
@@ -45,7 +45,7 @@
 //! single launch**: prepare writes CTA work-assignment arrays that the launch
 //! reads back. The single per-launch [`LaunchCtx::workspace`](crate::stream::LaunchCtx)
 //! cannot express that, so the persistent buffers are passed explicitly as a
-//! [`PagedPrefillWorkspace`], sized up front by
+//! [`PagedAttnWorkspace`], sized up front by
 //! [`AttentionOps::prepare_paged_prefill_workspace_size`]. Whoever prepares
 //! allocates them, keeps them alive across the prepare → launch boundary, and
 //! must hand the *same* buffers to both calls.
@@ -135,11 +135,17 @@ impl ShapeFingerprint {
 /// Byte sizes of the three persistent scratch buffers a prepare / launch pair
 /// share, as reported by [`AttentionOps::prepare_paged_prefill_workspace_size`].
 ///
+/// The three-buffer split (device int, device float, pinned host int) is the
+/// shape FlashInfer uses for *every* paged-attention entry point, prefill and
+/// decode alike — which is why this type and [`PagedAttnWorkspace`] are named for
+/// the family, not for `paged_prefill` specifically: a second paged variant
+/// reuses them unchanged.
+///
 /// Any of these may be zero — a no-op (schedulerless) backend reports all zeros,
 /// and even FlashInfer reports `device_float_bytes == 0` when the scheduler
 /// decides no split-KV reduction is needed for this shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PagedPrefillWorkspaceSizes {
+pub struct PagedAttnWorkspaceSizes {
     /// Device buffer holding the scheduler's CTA work-assignment arrays.
     pub device_int_bytes: usize,
     /// Device buffer for split-KV partial outputs and their scales.
@@ -155,10 +161,10 @@ pub struct PagedPrefillWorkspaceSizes {
 /// `device_int` and `device_float` carry state from prepare to launch and must
 /// be the *same* allocations across both calls; `host_int` is prepare-time-only
 /// staging and is ignored at launch. Sizes come from
-/// [`PagedPrefillWorkspaceSizes`]; a buffer shorter than reported yields
+/// [`PagedAttnWorkspaceSizes`]; a buffer shorter than reported yields
 /// [`KernelError::WorkspaceTooSmall`](crate::KernelError::WorkspaceTooSmall).
 #[derive(Clone, Copy)]
-pub struct PagedPrefillWorkspace<'a> {
+pub struct PagedAttnWorkspace<'a> {
     /// Device scratch for the scheduler's work-assignment arrays.
     pub device_int: Workspace<'a>,
     /// Device scratch for split-KV partials; may be zero-sized.
@@ -273,7 +279,7 @@ pub trait AttentionOps {
         &self,
         shape: &PagedPrefillShape,
         ragged: &PagedRagged<'_>,
-    ) -> Result<PagedPrefillWorkspaceSizes>;
+    ) -> Result<PagedAttnWorkspaceSizes>;
 
     /// Runs the scheduler for `shape` and returns a handle bound to `ws`.
     ///
@@ -288,7 +294,7 @@ pub trait AttentionOps {
         &self,
         shape: &PagedPrefillShape,
         ragged: &PagedRagged<'_>,
-        ws: PagedPrefillWorkspace<'_>,
+        ws: PagedAttnWorkspace<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<Box<dyn AttentionPrepared>>;
 
@@ -300,7 +306,7 @@ pub trait AttentionOps {
     /// once submitted — completion is observed through stream synchronisation.
     /// Argument-validation errors are reported eagerly.
     ///
-    /// Unlike the caller-facing [`Executor`](crate::frontend::Executor) surface,
+    /// Unlike the caller-facing [`Executor`](crate::executor::Executor) surface,
     /// this takes an explicit, non-optional handle and workspace: the backend is
     /// stateless and holds no allocator, so resolving the handle-less path and
     /// owning the scratch are the executor's job.
@@ -313,7 +319,7 @@ pub trait AttentionOps {
         ragged: &PagedRagged<'_>,
         data: &PagedPrefillData<'_>,
         prepared: &dyn AttentionPrepared,
-        ws: PagedPrefillWorkspace<'_>,
+        ws: PagedAttnWorkspace<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
 }

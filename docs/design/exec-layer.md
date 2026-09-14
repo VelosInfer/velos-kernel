@@ -348,35 +348,35 @@ pub trait AttentionPrepared: Send + Sync {
 
 pub trait AttentionOps {
     fn prepare_paged_prefill_workspace_size(&self, shape: &PagedPrefillShape,
-        ragged: &PagedRagged) -> Result<PagedPrefillWorkspaceSizes>;   // 无 plan 后端返回全 0
+        ragged: &PagedRagged) -> Result<PagedAttnWorkspaceSizes>;   // 无 plan 后端返回全 0
     fn prepare_paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
-                             ws: PagedPrefillWorkspace,
+                             ws: PagedAttnWorkspace,
                              lc: &LaunchCtx) -> Result<Box<dyn AttentionPrepared>>;
     // 执行：形状/ragged 一组 + 数据一组 + 强制句柄。
     //   句柄的既定调度即权威来源，debug 下 fingerprint 校验句柄配对的形状。
     //   （曾设计的 None 现场重算路径已放弃，见文首第二个 callout 第 2 点。）
     fn paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
                      data: &PagedPrefillData, prepared: &dyn AttentionPrepared,
-                     ws: PagedPrefillWorkspace, lc: &LaunchCtx) -> Result<LaunchInfo>;
+                     ws: PagedAttnWorkspace, lc: &LaunchCtx) -> Result<LaunchInfo>;
 }
 ```
 
-`Executor` 侧镜像（engine 永不写 `plan`；`ws` 折进 `PreparedPrefill` 句柄，调用点不出现）：
+`Executor` 侧镜像（engine 永不写 `plan`；`ws` 折进 `PreparedAttn` 句柄，调用点不出现）：
 
 ```rust
 impl Executor {
     pub fn prepare_paged_prefill(&self, shape: &PagedPrefillShape,
                                  ragged: &PagedRagged,
-                                 ws: PagedPrefillWorkspace) -> Result<PreparedPrefill>;
+                                 ws: PagedAttnWorkspace) -> Result<PreparedAttn>;
     pub fn paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
                          data: &PagedPrefillData,
-                         prepared: &PreparedPrefill) -> Result<LaunchInfo>;
+                         prepared: &PreparedAttn) -> Result<LaunchInfo>;
 }
 ```
 
 - `PagedRagged`：host `qo_indptr`/`kv_page_indptr` 数组（调度用）+ device `qo_indptr` / page 表（`page_indices`/`page_indptr`/`last_page_len`，KV 寻址用）+ `page_size` + `layout`。FlashInfer 调度器跑在 host 数组上，kernel 解引用 device 指针，而 HAL 无 D2H 拷贝，故两种形式都随 ragged 携带。
 - `PagedPrefillData`：纯数据 —— `q/k/v/out`、strides、`sm_scale`、`lse`。
-- 后端 `paged_prefill` 收**非可选**句柄 + 显式 `ws`（后端无状态、无 allocator）；`ws` 的持有与句柄配对由 `Executor` 的 `PreparedPrefill` 负责，故 `execute` 为 `&self`。
+- 后端 `paged_prefill` 收**非可选**句柄 + 显式 `ws`（后端无状态、无 allocator）；`ws` 的持有与句柄配对由 `Executor` 的 `PreparedAttn` 负责，故 `execute` 为 `&self`。
 
 ---
 

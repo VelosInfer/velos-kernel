@@ -1,10 +1,10 @@
 //! Backend discovery: the process-wide directory of [`BackendPlugin`]s.
 //!
 //! This is the top of the handle chain and the caller's entry point into the
-//! interface, which is why it sits beside [`Executor`](super::Executor) rather
-//! than with the backend contract in [`backend`](crate::backend): that module
-//! holds only traits a backend must implement, whereas *choosing* a backend is
-//! something the caller does.
+//! interface, which is why it sits beside [`Executor`](crate::executor::Executor)
+//! rather than with the backend contract in [`backend`](crate::backend): that
+//! module holds only traits a backend must implement, whereas *choosing* a
+//! backend is something the caller does.
 
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 

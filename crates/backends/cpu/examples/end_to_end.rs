@@ -8,7 +8,7 @@
 //!   ctx.capabilities()                启动期能力检查
 //!   ctx.allocator().allocate()        裸分配（内存归 engine 管）
 //!   TensorRef / TensorMut             描述视图（不搬数据）
-//!   Executor { .. }                   绑定 kernels/stream/workspace
+//!   Executor::new(ctx, stream)         绑定 ctx（kernels/allocator）与 stream
 //!   exec.rms_norm(out, x, w, eps)     ← 调用点：只有操作数
 //!     └ Kernels::rms_norm(.., &lc)    Executor 纯转发，补上 LaunchCtx
 //!         └ backends/cpu/src/ops/norm.rs   厂商代码：校验 → 类型键查表 → 计算
@@ -27,10 +27,10 @@ use std::sync::Arc;
 use hal_api::device::OpGroup;
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::frontend::{Executor, Registry};
-use hal_api::memory::{MemoryKind, Workspace};
+use hal_api::{Executor, Registry};
+use hal_api::memory::MemoryKind;
 use hal_api::shape::{Layout, Shape, MAX_RANK};
-use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
+use hal_api::tensor::{TensorDesc, TensorMut, TensorRef};
 use hal_api_cpu::CpuPlugin;
 
 fn shape_of(dims: &[usize]) -> Shape {
@@ -101,18 +101,10 @@ fn main() -> Result<()> {
         lifetime: PhantomData,
     };
 
-    // 5. 绑定 Executor：Norm 组不需要 workspace，给零尺寸即可
+    // 5. 绑定 Executor：Norm 组不需要 workspace，Executor 自带零尺寸的每次启动 scratch
     //    （变体选择在后端 launch 期按 (dtype, hidden) 键查表，见 ops/norm.rs）
     let stream = ctx.default_stream();
-    let exec = Executor {
-        kernels: ctx.kernels(),
-        stream: &**stream,
-        workspace: Workspace {
-            ptr: DevicePtr { base: 0, byte_offset: 0 },
-            size: 0,
-            lifetime: PhantomData,
-        },
-    };
+    let exec = Executor::new(Arc::clone(&ctx), Arc::clone(stream));
 
     // 6. 调用点：只有操作数 —— 上下文全部隐身于 exec
     exec.rms_norm(out, input, weight, EPS)?;

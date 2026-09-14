@@ -1,10 +1,10 @@
 //! Variant registration and launch-time dispatch, for backends.
 //!
-//! The backend-side counterpart of [`frontend`](crate::frontend): where
-//! `frontend` is shared caller-facing glue, this is shared *backend*-facing
-//! glue — a zero-policy data structure every backend may use to host multiple
-//! same-semantics implementations of one operation without inventing its own
-//! dispatch plumbing.
+//! The backend-side counterpart of the caller-facing [`executor`](crate::executor)
+//! and [`registry`](crate::registry): where those are shared caller-facing glue,
+//! this is shared *backend*-facing glue — a zero-policy data structure every
+//! backend may use to host multiple same-semantics implementations of one
+//! operation without inventing its own dispatch plumbing.
 //!
 //! An operation with several implementations declares one [`VariantSet`]: a
 //! static, best-first candidate table. Its entry point makes exactly one

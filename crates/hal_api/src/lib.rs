@@ -33,26 +33,28 @@
 //! src/base/       shared vocabulary types + provided utilities
 //!                 (device, dtype, shape, tensor, quant, error, variant,
 //!                 element, trace)
-//! src/frontend/   the caller's side, `backend`'s counterpart:
-//!                 Registry + Executor. Backends never reference this folder.
+//! src/registry.rs } the caller's side, `backend`'s counterpart: backend
+//! src/executor/   } discovery + per-stream launch. Backends never reference
+//!                   these two.
 //! ```
 //!
 //! # Where to start
 //!
-//! - [`frontend`] — the caller's side, and where a session starts: `Registry`
-//!   (which backends exist) then `Executor` (how operations are issued).
-//!   Callers only: backends implement the other modules' traits and never
-//!   reference this one.
+//! - [`registry`] and [`executor`] — the caller's side, and where a session
+//!   starts: [`Registry`] (which backends exist) then [`Executor`] (how
+//!   operations are issued). Callers only: backends implement the other modules'
+//!   traits and never reference these two.
 //! - [`backend`] — the handle chain the engine holds once a backend is picked,
 //!   and the traits a vendor implements.
 //! - [`tensor`] — how memory is described to a kernel.
 //! - [`stream`] — the asynchrony contract, which governs every operation.
 //! - [`device`] — capability reporting, i.e. how the engine learns what a
 //!   backend can do before it tries.
-//! - [`variant`] — the backend-facing counterpart of `frontend`: an optional
-//!   utility for registering and dispatching same-operation implementation
-//!   variants. Variant selection is a launch-time lookup on a cheap key
-//!   struct; there is no start-up planning step.
+//! - [`variant`] — the backend-facing counterpart of the caller-facing
+//!   [`executor`]/[`registry`] layer: an optional utility for registering and
+//!   dispatching same-operation implementation variants. Variant selection is a
+//!   launch-time lookup on a cheap key struct; there is no start-up planning
+//!   step.
 //! - [`element`] — typed element access for host-computing backends: one
 //!   generic kernel per op instead of one per dtype.
 //! - [`trace`] — optional launch tracing: op name, operand shapes and the
@@ -64,9 +66,10 @@
 
 mod base;
 pub mod backend;
-pub mod frontend;
+pub mod executor;
 pub mod memory;
 pub mod ops;
+pub mod registry;
 pub mod stream;
 
 pub use crate::base::{device, dtype, element, error, quant, shape, tensor, trace, variant};
@@ -76,19 +79,20 @@ pub use crate::device::{Capabilities, DeviceId, DeviceKind, DeviceProperties, Fe
 pub use crate::dtype::{AccumDType, DType, DTypeClass};
 pub use crate::element::Element;
 pub use crate::error::{KernelError, Result};
-pub use crate::frontend::{Executor, Registry};
+pub use crate::executor::{Executor, PreparedAttn};
 pub use crate::memory::{
     Allocation, DeviceAllocator, MemoryInfo, MemoryKind, PhysicalBlock, VirtualMemory,
     VirtualRange, Workspace,
 };
 pub use crate::ops::attention::{
     AttentionOps, AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape,
-    PagedPrefillWorkspace, PagedPrefillWorkspaceSizes, PagedRagged, ShapeFingerprint,
+    PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedRagged, ShapeFingerprint,
 };
 pub use crate::ops::norm::NormOps;
 pub use crate::quant::{
     PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef,
 };
+pub use crate::registry::Registry;
 pub use crate::shape::{DimRange, Layout, LayoutRequirement, Shape, Strides, MAX_RANK};
 pub use crate::stream::{
     ComputePartition, Event, ExecutableGraph, GraphCapture, LaunchCtx, LaunchInfo, Stream,
