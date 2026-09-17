@@ -61,17 +61,19 @@
 //!
 //! The struct, its constructor, and the three private helpers every launch
 //! shares (`kernels`, `launch_ctx`, `traced`) live here. The forwarding methods
-//! themselves are split by operation group into sibling modules (`norm`,
-//! `attention`, …), one `impl Executor` block each — mirroring how the backend
-//! side splits [`Kernels`] into per-group traits under
-//! `ops/`. A new group adds a module here and one line of `mod`; nothing in this
-//! file changes. Child modules reach the private helpers because Rust visibility
-//! extends to descendant modules.
+//! themselves are split by operation group into sibling modules
+//! (`norm_wrapper`, `attention_wrapper`, …), one `impl Executor` block each —
+//! named with a `_wrapper` suffix so a file is never confused with its
+//! same-named backend-contract counterpart under `ops/` (`ops/norm.rs` defines
+//! the trait, `executor/norm_wrapper.rs` forwards to it). A new group adds a
+//! module here and one line of `mod`; nothing in this file changes. Child
+//! modules reach the private helpers because Rust visibility extends to
+//! descendant modules.
 
-mod attention;
-mod norm;
+mod attention_wrapper;
+mod norm_wrapper;
 
-pub use attention::PreparedAttn;
+pub use attention_wrapper::PreparedAttn;
 
 use std::sync::Arc;
 
