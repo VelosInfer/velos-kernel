@@ -70,6 +70,8 @@ mod ops;
 mod alloc;
 #[cfg(feature = "cuda")]
 mod context;
+#[cfg(feature = "deepgemm")]
+mod deepgemm;
 #[cfg(feature = "cuda")]
 mod error;
 #[cfg(feature = "flashinfer")]

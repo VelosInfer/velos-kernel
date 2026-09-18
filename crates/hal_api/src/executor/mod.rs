@@ -71,6 +71,7 @@
 //! descendant modules.
 
 mod attention_wrapper;
+mod matmul_wrapper;
 mod norm_wrapper;
 
 pub use attention_wrapper::PreparedAttn;

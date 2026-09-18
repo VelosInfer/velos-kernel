@@ -125,7 +125,11 @@ pub trait DeviceContext: Send + Sync {
 /// expected to have ruled that out via [`DeviceContext::capabilities`] long
 /// before it issues a launch.
 pub trait Kernels:
-    crate::ops::norm::NormOps + crate::ops::attention::AttentionOps + Send + Sync
+    crate::ops::norm::NormOps
+    + crate::ops::attention::AttentionOps
+    + crate::ops::matmul::MatmulOps
+    + Send
+    + Sync
 {
     /// Name of the backend implementing these kernels, for error attribution.
     fn backend_name(&self) -> &'static str;

@@ -20,10 +20,14 @@ SM="${ARCH#sm}"                                  # sm90 -> 90
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CRATE_DIR="$REPO_ROOT/crates/backends/cuda"
 FI_DIR="$REPO_ROOT/third_party/flashinfer"
+# cutlass now lives as a top-level shared submodule (pinned to the v4.6.0 release
+# tag, commit e6233cb), referenced by BOTH this script and build_deepgemm.sh
+# instead of flashinfer's nested 3rdparty/cutlass — one cutlass for the repo.
+CUT_DIR="$REPO_ROOT/third_party/cutlass"
 CSRC="$CRATE_DIR/csrc/flashinfer_ffi.cu"
 OUT_DIR="$CRATE_DIR/prebuilt/$ARCH"
 LIB="$OUT_DIR/libflashinfer_ffi.a"
-STAMP="$OUT_DIR/stamp.txt"
+STAMP="$OUT_DIR/stamp.flashinfer.txt"
 
 # 1. Make sure the submodule (and its nested submodules, e.g. cutlass) is present.
 if [ ! -f "$FI_DIR/include/flashinfer/attention/decode.cuh" ] \
@@ -31,6 +35,13 @@ if [ ! -f "$FI_DIR/include/flashinfer/attention/decode.cuh" ] \
   echo ">> flashinfer submodule looks empty, initialising..."
   git -C "$REPO_ROOT" submodule update --init --recursive -- \
     "third_party/flashinfer"
+fi
+
+# 1a. Make sure the shared cutlass submodule is present (its include tree is the
+#     cutlass both build chains compile against now).
+if [ ! -d "$CUT_DIR/include/cutlass" ]; then
+  echo ">> cutlass submodule looks empty, initialising..."
+  git -C "$REPO_ROOT" submodule update --init third_party/cutlass
 fi
 
 # 1b. Locate a CCCL that provides cuda::fast_mod_div.
@@ -62,8 +73,9 @@ echo ">> using CCCL at $CCCL_ROOT"
 
 # 2. Compute the stamp that identifies this exact build input.
 FI_SHA="$(git -C "$FI_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+CUT_SHA="$(git -C "$CUT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)"
-WANT="flashinfer=$FI_SHA arch=$ARCH cuda=$CUDA_VER"
+WANT="flashinfer=$FI_SHA cutlass=$CUT_SHA arch=$ARCH cuda=$CUDA_VER"
 
 # 3. Skip if the cached artifact already matches.
 if [ -f "$LIB" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ]; then
@@ -85,8 +97,8 @@ INCLUDES=(
   -I "$CCCL_ROOT/cub"
   -I "$CCCL_ROOT/thrust"
   -I "$FI_DIR/include"
-  -I "$FI_DIR/3rdparty/cutlass/include"
-  -I "$FI_DIR/3rdparty/cutlass/tools/util/include"
+  -I "$CUT_DIR/include"
+  -I "$CUT_DIR/tools/util/include"
 )
 
 OBJ="$OUT_DIR/flashinfer_ffi.o"

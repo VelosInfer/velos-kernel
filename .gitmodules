@@ -3,3 +3,13 @@
 	url = https://github.com/flashinfer-ai/flashinfer.git
 	shallow = true
 	branch = v0.6.18
+[submodule "third_party/DeepGEMM"]
+	path = third_party/DeepGEMM
+	url = https://github.com/deepseek-ai/DeepGEMM.git
+	branch = v2.1.1.post3
+	shallow = true
+[submodule "third_party/cutlass"]
+	path = third_party/cutlass
+	url = https://github.com/NVIDIA/cutlass.git
+	shallow = true
+	branch = v4.6.0

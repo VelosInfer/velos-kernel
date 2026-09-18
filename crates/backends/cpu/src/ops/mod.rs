@@ -12,6 +12,7 @@
 //! example.
 
 mod attention;
+mod matmul;
 mod norm;
 
 use hal_api::backend::Kernels;

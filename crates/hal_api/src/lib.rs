@@ -88,6 +88,7 @@ pub use crate::ops::attention::{
     AttentionOps, AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape,
     PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedRagged, ShapeFingerprint,
 };
+pub use crate::ops::matmul::{GroupedForm, MatmulOps};
 pub use crate::ops::norm::NormOps;
 pub use crate::quant::{
     PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef,

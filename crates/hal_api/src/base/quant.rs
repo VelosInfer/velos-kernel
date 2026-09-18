@@ -23,6 +23,16 @@ pub enum QuantGranularity {
         /// Number of elements sharing a scale. Typically 32, 64 or 128.
         size: usize,
     },
+    /// One per two-dimensional `rows × cols` tile — a block scale. The FP8
+    /// block-scale schemes use this in two shapes: `rows == 1` for a per-token
+    /// activation scale that still spans `cols` reduction elements (the "1×128"
+    /// recipe), and a square weight tile (the "128×128" recipe).
+    Block {
+        /// Elements sharing a scale along the outer (row / token) axis.
+        rows: usize,
+        /// Elements sharing a scale along the reduction (column) axis.
+        cols: usize,
+    },
 }
 
 /// A concrete quantization format.

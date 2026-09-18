@@ -23,12 +23,12 @@ repository.workspace = true
 [dependencies]
 hal_api = { path = "crates/hal_api" }
 # The CUDA backend is only needed by the GPU tests and only when they run, so it
-# is an optional dependency pinned to its `flashinfer` feature. With the root
-# `flashinfer` feature off (the default), it is not compiled at all, so a plain
-# `cargo build` never touches nvcc or the prebuilt FlashInfer archive.
-hal_api_cuda = { path = "crates/backends/cuda", optional = true, features = [
-    "flashinfer",
-] }
+# is an optional dependency. Which kernel archive it links is chosen per root
+# feature below (flashinfer / deepgemm forward into the matching backend
+# feature) rather than pinned here, so enabling one never drags in the other's
+# offline archive. With every such feature off (the default), it is not compiled
+# at all, so a plain `cargo build` never touches nvcc or a prebuilt archive.
+hal_api_cuda = { path = "crates/backends/cuda", optional = true }
 
 [dev-dependencies]
 # Builds bf16 operands for the attention correctness tests.
@@ -36,8 +36,10 @@ half = { workspace = true }
 
 [features]
 # Turn on the GPU-backed operator tests. Gated as an optional-dependency toggle
-# because Cargo `[features]` cannot forward into a dev-dependency.
-flashinfer = ["dep:hal_api_cuda"]
+# because Cargo `[features]` cannot forward into a dev-dependency; each forwards
+# into the backend feature that links its offline archive.
+flashinfer = ["dep:hal_api_cuda", "hal_api_cuda/flashinfer"]
+deepgemm = ["dep:hal_api_cuda", "hal_api_cuda/deepgemm"]
 
 [workspace.package]
 version = "0.0.1"

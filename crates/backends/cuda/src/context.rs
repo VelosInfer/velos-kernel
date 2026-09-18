@@ -13,7 +13,8 @@ use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGr
 use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::{DeviceAllocator, VirtualMemory};
-use hal_api::shape::MAX_RANK;
+use hal_api::quant::{QuantGranularity, QuantScheme};
+use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 use crate::BACKEND_NAME;
@@ -68,24 +69,51 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 /// `Norm` is absent because `rms_norm` is still an `Unsupported` stub, and
 /// claiming a group we cannot run would turn a start-up config error into a
 /// mid-inference failure (`Capabilities` docs). `Attention` appears **only under
-/// the `flashinfer` feature**, which is exactly when the nvcc-compiled kernel is
-/// linked in and `AttentionOps` stops being a stub; the head_dim/dtype limits it
-/// carries are per-launch `UnsupportedConfig` matters, not group absence.
+/// the `flashinfer` feature** and `Matmul` **only under the `deepgemm`
+/// feature** — each is exactly when the nvcc-compiled kernel is linked in and
+/// the group stops being a stub. The per-launch dtype/head_dim/shape limits
+/// those kernels carry are `UnsupportedConfig` matters, not group absence.
+///
+/// Under `deepgemm` the report also grows the FP8 e4m3 storage/compute dtype and
+/// the `128×128` block-scale quant scheme the grouped GEMM consumes, and a
+/// `Matmul` → contiguous (K-major) layout requirement so the engine normalises
+/// operands up front rather than hitting a per-launch rejection.
 ///
 /// The two optional-feature flags are passed in rather than hard-coded: both
 /// depend on what this particular device and driver support, probed in
 /// [`CudaCtx::new`].
 fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilities {
-    // `cfg!` keeps both arms compiled, so this stays a plain conditional value.
-    let op_groups = if cfg!(feature = "flashinfer") {
-        vec![OpGroup::Attention]
-    } else {
-        Vec::new()
-    };
+    // `cfg!` keeps both arms compiled, so these stay plain conditional values.
+    let mut op_groups = Vec::new();
+    if cfg!(feature = "flashinfer") {
+        op_groups.push(OpGroup::Attention);
+    }
+    if cfg!(feature = "deepgemm") {
+        op_groups.push(OpGroup::Matmul);
+    }
+
+    let mut storage_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
+    let mut compute_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
+    let mut quant_schemes = Vec::new();
+    let mut layout_requirements = Vec::new();
+    if cfg!(feature = "deepgemm") {
+        storage_dtypes.push(DType::F8E4M3);
+        compute_dtypes.push(DType::F8E4M3);
+        quant_schemes.push(QuantScheme::Fp8E4M3 {
+            granularity: QuantGranularity::Block {
+                rows: 128,
+                cols: 128,
+            },
+        });
+        // K-major operands; the engine copies to contiguous where a caller's
+        // layout differs rather than the kernel rejecting it per launch.
+        layout_requirements.push((OpGroup::Matmul, LayoutRequirement::Contiguous));
+    }
+
     Capabilities {
-        storage_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
-        compute_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
-        quant_schemes: Vec::new(),
+        storage_dtypes,
+        compute_dtypes,
+        quant_schemes,
         max_rank: MAX_RANK as u8,
         strided_operands: false,
         broadcasting: false,
@@ -99,7 +127,7 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
             // them.
             ..FeatureSet::default()
         },
-        layout_requirements: Vec::new(),
+        layout_requirements,
     }
 }
 

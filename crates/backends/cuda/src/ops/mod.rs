@@ -6,6 +6,7 @@
 //! `Kernels` forces every group to be answered — is still fixed here.
 
 mod attention;
+mod matmul;
 mod norm;
 
 use hal_api::backend::Kernels;

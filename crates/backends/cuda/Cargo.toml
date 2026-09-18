@@ -44,6 +44,13 @@ cuda = ["dep:cudarc"]
 # it pulls in cudart + libstdc++. Default builds never touch nvcc.
 flashinfer = ["cuda"]
 
+# Link the DeepGEMM SM90 grouped FP8 GEMM kernels via our FFI wrapper. Same
+# offline-AOT model as `flashinfer`: scripts/build_deepgemm.sh drives DeepGEMM's
+# own JIT at build time to enumerate + compile the per-config kernel variants
+# into a static archive, which this feature links (pulling in cudart +
+# libstdc++). Default builds never touch nvcc or the DeepGEMM toolchain.
+deepgemm = ["cuda"]
+
 # Plumbing smoke test — runs on a real GPU host, compiles anywhere with the
 # feature. Harmless (prints "no device") when no CUDA device is present.
 [[example]]
