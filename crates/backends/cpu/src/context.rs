@@ -8,6 +8,7 @@ use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGr
 use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::{DeviceAllocator, VirtualMemory};
+use hal_api::quant::{QuantGranularity, QuantScheme};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
@@ -35,17 +36,28 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 
 /// Capability report: exactly what `ops/` implements today, nothing more.
 /// Every group added under `ops/` must be added here in the same change.
+/// `Norm`, `Matmul` and `Attention` are all scalar reference implementations
+/// (see their `ops/*.rs` module docs) — correct, not fast, usable on any host.
 fn capabilities() -> Capabilities {
     Capabilities {
-        storage_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
+        // F8E4M3 is the packed storage of the `Matmul` group's FP8 operands.
+        storage_dtypes: vec![DType::F32, DType::F16, DType::Bf16, DType::F8E4M3],
         compute_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
-        quant_schemes: Vec::new(),
+        // The grouped GEMM decodes FP8 e4m3 with block scales; advertise that
+        // scheme so an engine routing on it reaches this backend.
+        quant_schemes: vec![QuantScheme::Fp8E4M3 {
+            granularity: QuantGranularity::Block { rows: 1, cols: 128 },
+        }],
         max_rank: MAX_RANK as u8,
         strided_operands: false,
         broadcasting: false,
-        op_groups: vec![OpGroup::Norm],
+        op_groups: vec![OpGroup::Norm, OpGroup::Matmul, OpGroup::Attention],
         features: FeatureSet::default(), // inline execution: no concurrency features
-        layout_requirements: vec![(OpGroup::Norm, LayoutRequirement::Contiguous)],
+        layout_requirements: vec![
+            (OpGroup::Norm, LayoutRequirement::Contiguous),
+            (OpGroup::Matmul, LayoutRequirement::Contiguous),
+            (OpGroup::Attention, LayoutRequirement::Contiguous),
+        ],
     }
 }
 

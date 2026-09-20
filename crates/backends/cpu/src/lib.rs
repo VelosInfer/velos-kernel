@@ -26,8 +26,10 @@
 //! ├── stream.rs   CpuStream / CpuEvent: inline-completion stream
 //! ├── alloc.rs    CpuAllocator: heap allocation behind DevicePtr
 //! └── ops/        operator implementations, one file per group
-//!     └── norm.rs   NormOps: rms_norm (scalar oracle + NEON variant,
-//!                   dispatched through hal_api::variant::VariantSet)
+//!     ├── norm.rs       NormOps: rms_norm (scalar oracle + NEON variant,
+//!     │                 dispatched through hal_api::variant::VariantSet)
+//!     ├── matmul.rs     MatmulOps: scalar FP8 grouped GEMM reference
+//!     └── attention.rs  AttentionOps: scalar paged-prefill reference
 //! ```
 //!
 //! Only [`CpuBackend`] and [`CpuPlugin`] are public: the engine drives

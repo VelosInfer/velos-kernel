@@ -9,7 +9,7 @@
 //! Ops with multiple same-semantics implementations register them in a
 //! [`VariantSet`](hal_api::variant::VariantSet) (shared machinery from
 //! the interface crate) and dispatch through it; `norm.rs` is the worked
-//! example.
+//! example. `matmul.rs` and `attention.rs` are single scalar references.
 
 mod attention;
 mod matmul;

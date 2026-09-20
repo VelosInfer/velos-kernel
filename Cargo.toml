@@ -33,6 +33,9 @@ hal_api_cuda = { path = "crates/backends/cuda", optional = true }
 [dev-dependencies]
 # Builds bf16 operands for the attention correctness tests.
 half = { workspace = true }
+# The reference CPU backend is the oracle the centralized operator tests run
+# against (always available); the CUDA backend, when present, is compared to it.
+hal_api_cpu = { path = "crates/backends/cpu" }
 
 [features]
 # Turn on the GPU-backed operator tests. Gated as an optional-dependency toggle

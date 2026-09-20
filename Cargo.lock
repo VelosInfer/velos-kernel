@@ -138,6 +138,7 @@ name = "velos-kernel"
 version = "0.0.1"
 dependencies = [
  "hal_api",
+ "hal_api_cpu",
  "hal_api_cuda",
  "half",
 ]

@@ -1,34 +1,30 @@
-//! GPU correctness tests for the FlashInfer paged-prefill attention op.
+//! Centralized operator tests for paged-prefill attention, comparing backends.
 //!
-//! Centralized operator UT: it drives the op through the public call chain the
-//! engine uses — [`hal_api::Executor`] → `Kernels` → the backend op —
-//! rather than calling the backend surface directly. Lives at the workspace root
-//! (`tests/`) so every operator's tests sit together, behind the root crate's
-//! `flashinfer` feature.
+//! Drives the op through the public call chain the engine uses
+//! ([`hal_api::Executor`] → `Kernels` → the backend op), staging every operand
+//! through `Device` memory exactly as a real launch does. Lives at the
+//! workspace root (`tests/`) so every operator's tests sit together.
 //!
 //! # Why this shape
 //!
-//! This test is written to mirror how the engine actually moves data, so it can
-//! serve as a reference. Every operand lives in `Device` memory, exactly where a
-//! real launch expects it. The host stages each input into a
-//! [`MemoryKind::HostPinned`] buffer and copies it up with
-//! [`Stream::copy_h2d`]; after the launch the output is copied back down with
-//! [`Stream::copy_d2h`] into a pinned buffer and read once the stream has
+//! The same harness runs on any backend. Every operand lives in `Device`
+//! memory: the host stages each input into a [`MemoryKind::HostPinned`] buffer
+//! and copies it up with [`Stream::copy_h2d`]; after the launch the output is
+//! copied back with [`Stream::copy_d2h`] and read once the stream has
 //! synchronised. Both copies are stream-ordered, so they serialise with the
-//! kernel on the same stream — no extra events needed. Pinned staging buffers
-//! (and the device buffers) stay alive in the [`Arena`] until after the sync, as
-//! the asynchrony contract requires.
+//! kernel on the same stream. Staging and device buffers stay alive in the
+//! [`Arena`] until after the sync, as the asynchrony contract requires.
 //!
-//! The reference is a naive f32 attention. Inputs are rounded f32 -> bf16
-//! before the kernel sees them and the oracle reads the *same* bf16 back, so
-//! the only divergence is the kernel's internal f32 accumulation plus the final
-//! bf16 store — comfortably inside a ~2e-2 tolerance.
+//! The **CPU reference backend runs on every host** and produces the reference
+//! output; its own correctness is guaranteed by the unit tests in `hal_api_cpu`
+//! (`ops/attention.rs`). With the `flashinfer` feature and a visible GPU the
+//! **CUDA backend** runs the same operands and must match the CPU output. This
+//! file makes no independent numeric claim: it is a pure CPU-vs-CUDA cross-check
+//! (inputs rounded f32 → bf16; both accumulate in f32, so agreement is within a
+//! ~2e-2 tolerance).
 //!
-//! The whole file is `#![cfg(feature = "flashinfer")]`: without the feature
-//! there is no kernel to test. With it but no GPU visible, each test prints a
-//! line and passes.
-
-#![cfg(feature = "flashinfer")]
+//! Because the CPU leg needs no GPU, this file is not feature-gated; the CUDA
+//! leg is `#[cfg(feature = "flashinfer")]` and skipped when no device is present.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -45,7 +41,7 @@ use hal_api::ops::attention::{
 use hal_api::shape::{Layout, Shape, MAX_RANK};
 use hal_api::stream::Stream;
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
-use hal_api_cuda::CudaBackend;
+use hal_api_cpu::CpuBackend;
 
 /// The FFI wrapper is compiled only for this head dimension (returns -1 for
 /// anything else); every scenario must use it.
@@ -53,7 +49,8 @@ const HEAD_DIM: usize = 256;
 /// Tokens per KV page. Scenarios keep each request's `kv_len <= PAGE_SIZE` so
 /// one request maps to exactly one page and the block table stays trivial.
 const PAGE_SIZE: usize = 16;
-/// Absolute+relative tolerance for the bf16 output vs the f32 oracle.
+/// Absolute+relative tolerance for the CUDA bf16 output vs the CPU reference.
+#[cfg_attr(not(feature = "flashinfer"), allow(dead_code))]
 const TOL: f32 = 2e-2;
 
 /// Deterministic pseudo-random value in roughly [-0.5, 0.5] from an integer
@@ -193,70 +190,113 @@ struct Scenario {
     causal: bool,
 }
 
-/// Flat index into a `[rows, num_qo_heads, HEAD_DIM]` query/output tensor.
-fn q_idx(row: usize, h: usize, d: usize, num_qo_heads: usize) -> usize {
-    (row * num_qo_heads + h) * HEAD_DIM + d
+/// Runs plan → launch for one scenario on `ctx` and returns the output as f32.
+/// Backend-agnostic: the CPU reference uses heap "device" memory and memcpy
+/// copies, the CUDA backend real device memory and DMA. The arena frees every
+/// allocation (staging buffers included) on drop, even if an assertion unwinds.
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    ctx: &Arc<dyn DeviceContext>,
+    sc: &Scenario,
+    shape: &PagedPrefillShape,
+    qo_indptr_host: &[i32],
+    page_indptr_host: &[i32],
+    page_indices_host: &[i32],
+    last_page_len_host: &[i32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+) -> Result<Vec<f32>> {
+    let device = ctx.device();
+    let total_rows = shape.total_qo_rows as usize;
+    let num_pages = page_indices_host.len();
+
+    let stream = Arc::clone(ctx.default_stream());
+    let exec = Executor::new(Arc::clone(ctx), Arc::clone(&stream));
+
+    let mut arena = Arena::new(&**ctx);
+    let out_elems = total_rows * sc.num_qo_heads * HEAD_DIM;
+    let q_ptr = arena.upload_bf16(&*stream, q)?;
+    let k_ptr = arena.upload_bf16(&*stream, k)?;
+    let v_ptr = arena.upload_bf16(&*stream, v)?;
+    let out_ptr = arena.device_bf16(out_elems)?;
+    let qo_indptr_ptr = arena.upload_i32(&*stream, qo_indptr_host)?;
+    let page_indptr_ptr = arena.upload_i32(&*stream, page_indptr_host)?;
+    let page_indices_ptr = arena.upload_i32(&*stream, page_indices_host)?;
+    let last_page_len_ptr = arena.upload_i32(&*stream, last_page_len_host)?;
+
+    // NHD strides in elements: (page, page_size, num_kv_heads); head_dim is unit.
+    let kv_strides: [i64; 3] = [
+        (PAGE_SIZE * sc.num_kv_heads * HEAD_DIM) as i64,
+        (sc.num_kv_heads * HEAD_DIM) as i64,
+        HEAD_DIM as i64,
+    ];
+
+    let ragged = PagedRagged {
+        qo_indptr_host,
+        kv_page_indptr_host: page_indptr_host,
+        qo_indptr: qo_indptr_ptr,
+        page_indptr: page_indptr_ptr,
+        page_indices: page_indices_ptr,
+        last_page_len: last_page_len_ptr,
+        page_size: PAGE_SIZE as u32,
+        layout: KvLayout::Nhd,
+    };
+    // EXECUTE_TAIL_PLACEHOLDER
+    let sizes = exec.prepare_paged_prefill_workspace_size(shape, &ragged)?;
+    let device_int = arena.alloc(sizes.device_int_bytes, MemoryKind::Device)?;
+    let device_float = arena.alloc(sizes.device_float_bytes, MemoryKind::Device)?;
+    let host_int = arena.alloc(sizes.host_int_bytes, MemoryKind::HostPinned)?;
+    let ws = PagedAttnWorkspace {
+        device_int: Workspace { ptr: device_int, size: sizes.device_int_bytes, lifetime: PhantomData },
+        device_float: Workspace { ptr: device_float, size: sizes.device_float_bytes, lifetime: PhantomData },
+        host_int: Workspace { ptr: host_int, size: sizes.host_int_bytes, lifetime: PhantomData },
+    };
+
+    let data = PagedPrefillData {
+        q: TensorRef { ptr: q_ptr, desc: desc(&[total_rows, sc.num_qo_heads, HEAD_DIM]), device, lifetime: PhantomData },
+        q_stride_row: (sc.num_qo_heads * HEAD_DIM) as i64,
+        q_stride_head: HEAD_DIM as i64,
+        k: TensorRef { ptr: k_ptr, desc: desc(&[num_pages, PAGE_SIZE, sc.num_kv_heads, HEAD_DIM]), device, lifetime: PhantomData },
+        v: TensorRef { ptr: v_ptr, desc: desc(&[num_pages, PAGE_SIZE, sc.num_kv_heads, HEAD_DIM]), device, lifetime: PhantomData },
+        k_strides: kv_strides,
+        v_strides: kv_strides,
+        out: TensorMut { ptr: out_ptr, desc: desc(&[total_rows, sc.num_qo_heads, HEAD_DIM]), device, lifetime: PhantomData },
+        lse: None,
+        sm_scale: 1.0f32 / (HEAD_DIM as f32).sqrt(),
+    };
+
+    let prepared = exec.prepare_paged_prefill(shape, &ragged, ws)?;
+    exec.paged_prefill(shape, &ragged, &data, &prepared)?;
+
+    let out_host = arena.pinned_bf16(out_elems)?;
+    stream.copy_d2h(out_host, out_ptr, out_elems * size_of::<bf16>())?;
+    stream.synchronize()?;
+    Ok(read_bf16(out_host, out_elems))
 }
 
-/// Flat index into the NHD KV cache `[num_pages, PAGE_SIZE, num_kv_heads, HEAD_DIM]`.
-fn kv_idx(page: usize, slot: usize, kvh: usize, d: usize, num_kv_heads: usize) -> usize {
-    ((page * PAGE_SIZE + slot) * num_kv_heads + kvh) * HEAD_DIM + d
-}
-
-/// Naive f32 reference: for every (row, head), softmax(scale · q·kᵀ) over the
-/// allowed KV positions, then the weighted sum of V. Reads the already
-/// bf16-rounded operands, matching what the kernel consumes.
-fn oracle(sc: &Scenario, q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
-    let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
-    let group = sc.num_qo_heads / sc.num_kv_heads;
-    let total_rows: usize = sc.requests.iter().map(|r| r.qo_len).sum();
-    let mut out = vec![0.0f32; total_rows * sc.num_qo_heads * HEAD_DIM];
-
-    let mut row0 = 0;
-    for (page, req) in sc.requests.iter().enumerate() {
-        for p in 0..req.qo_len {
-            let row = row0 + p;
-            for h in 0..sc.num_qo_heads {
-                let kvh = h / group;
-                // Causal aligns the qo_len queries to the tail of the sequence:
-                // query p attends to kv j where j <= kv_len - qo_len + p.
-                let limit = if sc.causal {
-                    req.kv_len - req.qo_len + p
-                } else {
-                    req.kv_len - 1
-                };
-                let mut scores = Vec::with_capacity(limit + 1);
-                for j in 0..=limit {
-                    let mut dot = 0.0f32;
-                    for d in 0..HEAD_DIM {
-                        dot += q[q_idx(row, h, d, sc.num_qo_heads)]
-                            * k[kv_idx(page, j, kvh, d, sc.num_kv_heads)];
-                    }
-                    scores.push(dot * scale);
-                }
-                let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut denom = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - m).exp();
-                    denom += *s;
-                }
-                for d in 0..HEAD_DIM {
-                    let mut acc = 0.0f32;
-                    for (j, &w) in scores.iter().enumerate() {
-                        acc += w * v[kv_idx(page, j, kvh, d, sc.num_kv_heads)];
-                    }
-                    out[q_idx(row, h, d, sc.num_qo_heads)] = acc / denom;
-                }
-            }
-        }
-        row0 += req.qo_len;
+/// Asserts `got` matches `want` within `tol` (absolute + relative), returning
+/// the max absolute error for a status line. Only used under the CUDA leg.
+#[cfg_attr(not(feature = "flashinfer"), allow(dead_code))]
+fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) -> f32 {
+    assert_eq!(got.len(), want.len(), "[{label}] length mismatch");
+    let mut max_err = 0.0f32;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let err = (g - w).abs();
+        max_err = max_err.max(err);
+        assert!(
+            err <= tol + tol * w.abs(),
+            "[{label}] mismatch at flat index {i}: got {g}, want {w} (|err| {err})",
+        );
     }
-    out
+    max_err
 }
 
-/// Builds every operand for `sc`, runs plan+run on the first CUDA device, and
-/// checks the output against [`oracle`]. Passes (with a printed note) when no
-/// GPU is visible, so the suite is harmless on non-GPU hosts.
+/// Builds operands for `sc`, runs the op on the CPU reference backend (always)
+/// and — with the `flashinfer` feature and a visible GPU — on the CUDA backend,
+/// asserting CUDA matches the CPU reference. On a non-GPU host only the CPU leg
+/// runs (a plumbing smoke test); CPU numeric correctness is covered by the
+/// `hal_api_cpu` unit tests, not here.
 fn run_scenario(sc: &Scenario) -> Result<()> {
     assert_eq!(
         sc.num_qo_heads % sc.num_kv_heads,
@@ -270,18 +310,10 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
         );
     }
 
-    let backend = CudaBackend;
-    let Some(&device) = backend.devices()?.first() else {
-        eprintln!("[{}] no CUDA device visible — skipping", sc.name);
-        return Ok(());
-    };
-    let ctx = backend.open(device)?;
-
     let batch = sc.requests.len();
     let total_rows: usize = sc.requests.iter().map(|r| r.qo_len).sum();
     let num_pages = batch; // one page per request (kv_len <= PAGE_SIZE)
 
-    // Host-side ragged offsets: qo rows and (page-unit) KV offsets.
     let mut qo_indptr_host = vec![0i32];
     let mut page_indptr_host = vec![0i32];
     for (i, r) in sc.requests.iter().enumerate() {
@@ -291,7 +323,6 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
     let page_indices_host: Vec<i32> = (0..num_pages as i32).collect();
     let last_page_len_host: Vec<i32> = sc.requests.iter().map(|r| r.kv_len as i32).collect();
 
-    // Operands, generated in f32 then pinned to the exact bf16 the kernel reads.
     let round = |x: f32| bf16::from_f32(x).to_f32();
     let q: Vec<f32> = (0..total_rows * sc.num_qo_heads * HEAD_DIM)
         .map(|i| round(sample(i)))
@@ -309,134 +340,38 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
         page_size: PAGE_SIZE as u32,
         causal: sc.causal,
     };
-    // Drive the op through the same seam the engine uses: a per-stream `Executor`
-    // binds the context and stream, owns its (here unused) per-launch scratch, and
-    // forwards to the kernel. Attention scheduling carries its own workspace, so the
-    // executor's per-launch scratch stays zero-sized.
-    let stream = Arc::clone(ctx.default_stream());
-    let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
+    // The CPU reference backend is the trusted reference here; its own
+    // correctness is covered by the unit tests in `hal_api_cpu`. It runs on
+    // every host and produces the values CUDA is checked against.
+    let cpu = CpuBackend;
+    let device = *cpu.devices()?.first().expect("cpu backend always has a device");
+    let cpu_ctx = cpu.open(device)?;
+    let cpu_out = execute(
+        &cpu_ctx, sc, &shape, &qo_indptr_host, &page_indptr_host, &page_indices_host,
+        &last_page_len_host, &q, &k, &v,
+    )?;
+    eprintln!("[cpu:{}] produced {total_rows} rows x {} heads", sc.name, sc.num_qo_heads);
 
-    // Every operand lives in `Device` memory, exactly as a real launch expects.
-    // Inputs are staged through pinned host buffers and copied up with
-    // `copy_h2d`; the output stays on device until copied back below. The arena
-    // frees everything (staging buffers included) on drop, even if an assertion
-    // below unwinds.
-    let mut arena = Arena::new(&*ctx);
-    let out_elems = total_rows * sc.num_qo_heads * HEAD_DIM;
-    let q_ptr = arena.upload_bf16(&*stream, &q)?;
-    let k_ptr = arena.upload_bf16(&*stream, &k)?;
-    let v_ptr = arena.upload_bf16(&*stream, &v)?;
-    let out_ptr = arena.device_bf16(out_elems)?;
-    let qo_indptr_ptr = arena.upload_i32(&*stream, &qo_indptr_host)?;
-    let page_indptr_ptr = arena.upload_i32(&*stream, &page_indptr_host)?;
-    let page_indices_ptr = arena.upload_i32(&*stream, &page_indices_host)?;
-    let last_page_len_ptr = arena.upload_i32(&*stream, &last_page_len_host)?;
-
-    // NHD strides in elements: (page, page_size, num_kv_heads); head_dim is unit.
-    let kv_strides: [i64; 3] = [
-        (PAGE_SIZE * sc.num_kv_heads * HEAD_DIM) as i64,
-        (sc.num_kv_heads * HEAD_DIM) as i64,
-        HEAD_DIM as i64,
-    ];
-
-    // Ragged/structural half of the operands: host indptr slices for the scheduler
-    // plus the device pointers the kernel dereferences.
-    let ragged = PagedRagged {
-        qo_indptr_host: &qo_indptr_host,
-        kv_page_indptr_host: &page_indptr_host,
-        qo_indptr: qo_indptr_ptr,
-        page_indptr: page_indptr_ptr,
-        page_indices: page_indices_ptr,
-        last_page_len: last_page_len_ptr,
-        page_size: PAGE_SIZE as u32,
-        layout: KvLayout::Nhd,
-    };
-
-    let sizes = exec.prepare_paged_prefill_workspace_size(&shape, &ragged)?;
-
-    let device_int = arena.alloc(sizes.device_int_bytes, MemoryKind::Device)?;
-    let device_float = arena.alloc(sizes.device_float_bytes, MemoryKind::Device)?;
-    let host_int = arena.alloc(sizes.host_int_bytes, MemoryKind::HostPinned)?;
-    let ws = PagedAttnWorkspace {
-        device_int: Workspace {
-            ptr: device_int,
-            size: sizes.device_int_bytes,
-            lifetime: PhantomData,
-        },
-        device_float: Workspace {
-            ptr: device_float,
-            size: sizes.device_float_bytes,
-            lifetime: PhantomData,
-        },
-        host_int: Workspace {
-            ptr: host_int,
-            size: sizes.host_int_bytes,
-            lifetime: PhantomData,
-        },
-    };
-
-    // Pure-data half: Q, the paged K/V with their strides, and the output.
-    let data = PagedPrefillData {
-        q: TensorRef {
-            ptr: q_ptr,
-            desc: desc(&[total_rows, sc.num_qo_heads, HEAD_DIM]),
-            device,
-            lifetime: PhantomData,
-        },
-        q_stride_row: (sc.num_qo_heads * HEAD_DIM) as i64,
-        q_stride_head: HEAD_DIM as i64,
-        k: TensorRef {
-            ptr: k_ptr,
-            desc: desc(&[num_pages, PAGE_SIZE, sc.num_kv_heads, HEAD_DIM]),
-            device,
-            lifetime: PhantomData,
-        },
-        v: TensorRef {
-            ptr: v_ptr,
-            desc: desc(&[num_pages, PAGE_SIZE, sc.num_kv_heads, HEAD_DIM]),
-            device,
-            lifetime: PhantomData,
-        },
-        k_strides: kv_strides,
-        v_strides: kv_strides,
-        out: TensorMut {
-            ptr: out_ptr,
-            desc: desc(&[total_rows, sc.num_qo_heads, HEAD_DIM]),
-            device,
-            lifetime: PhantomData,
-        },
-        lse: None,
-        sm_scale: 1.0f32 / (HEAD_DIM as f32).sqrt(),
-    };
-
-    let prepared = exec.prepare_paged_prefill(&shape, &ragged, ws)?;
-    exec.paged_prefill(&shape, &ragged, &data, &prepared)?;
-
-    // Copy the device output back into a pinned host buffer. The copy is
-    // stream-ordered behind the launch, so the single synchronise below covers
-    // the kernel and the copy together.
-    let out_host = arena.pinned_bf16(out_elems)?;
-    stream.copy_d2h(out_host, out_ptr, out_elems * size_of::<bf16>())?;
-    stream.synchronize()?;
-
-    // Valid only after the sync above; the arena (and its pinned buffer) is
-    // still alive here, so the read-back is safe.
-    let got = read_bf16(out_host, out_elems);
-    let want = oracle(sc, &q, &k, &v);
-    let mut max_err = 0.0f32;
-    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
-        let err = (g - w).abs();
-        max_err = max_err.max(err);
-        assert!(
-            err <= TOL + TOL * w.abs(),
-            "[{}] mismatch at flat index {i}: got {g}, want {w} (|err| {err})",
-            sc.name,
-        );
+    // CUDA backend: only under the feature and only if a device is present.
+    // This is the actual comparison — CUDA must match the CPU reference.
+    #[cfg(feature = "flashinfer")]
+    {
+        use hal_api_cuda::CudaBackend;
+        let backend = CudaBackend;
+        if let Some(&device) = backend.devices()?.first() {
+            let cuda_ctx = backend.open(device)?;
+            let cuda_out = execute(
+                &cuda_ctx, sc, &shape, &qo_indptr_host, &page_indptr_host,
+                &page_indices_host, &last_page_len_host, &q, &k, &v,
+            )?;
+            let err = assert_close(&format!("cuda-vs-cpu:{}", sc.name), &cuda_out, &cpu_out, TOL);
+            eprintln!("[cuda:{}] ok — matches cpu within {err:.2e}", sc.name);
+        } else {
+            eprintln!("[cuda:{}] no CUDA device visible — skipping", sc.name);
+        }
     }
-    eprintln!(
-        "[{}] ok — {total_rows} rows x {} heads, max |err| {max_err:.2e}",
-        sc.name, sc.num_qo_heads,
-    );
+    #[cfg(not(feature = "flashinfer"))]
+    let _ = &cpu_out; // reference computed; nothing to compare against without CUDA
     Ok(())
 }
 
