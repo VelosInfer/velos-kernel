@@ -17,15 +17,14 @@ impl Executor {
         eps: f32,
     ) -> Result<LaunchInfo> {
         // Descriptors are copied out before the operands move into the launch:
-        // `Operand`/`DeviceId` are `Copy`, so this borrows nothing from the
-        // tensors, which the closure below is then free to consume.
+        // `Operand` is `Copy`, so this borrows nothing from the tensors, which
+        // the closure below is then free to consume.
         let operands = [
             Operand { name: "out", desc: out.desc },
             Operand { name: "input", desc: input.desc },
             Operand { name: "weight", desc: weight.desc },
         ];
-        let device = out.device;
-        self.traced("rms_norm", device, &operands, || {
+        self.intercept("rms_norm", &operands, || {
             self.kernels()
                 .rms_norm(out, input, weight, eps, &self.launch_ctx())
         })

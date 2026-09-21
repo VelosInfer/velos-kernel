@@ -68,7 +68,7 @@ impl AttentionOps for CudaKernels {
         ragged: &PagedRagged<'_>,
         ws: PagedAttnWorkspace<'_>,
         lc: &LaunchCtx<'_>,
-    ) -> Result<Box<dyn AttentionPrepared>> {
+    ) -> Result<(Box<dyn AttentionPrepared>, LaunchInfo)> {
         const OP: &str = "prepare_paged_prefill";
         #[cfg(feature = "flashinfer")]
         {
@@ -81,7 +81,7 @@ impl AttentionOps for CudaKernels {
                 ws,
                 stream,
             )?;
-            Ok(Box::new(plan))
+            Ok((Box::new(plan), LaunchInfo::default()))
         }
         #[cfg(not(feature = "flashinfer"))]
         {

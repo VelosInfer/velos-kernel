@@ -351,7 +351,7 @@ pub trait AttentionOps {
         ragged: &PagedRagged) -> Result<PagedAttnWorkspaceSizes>;   // 无 plan 后端返回全 0
     fn prepare_paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
                              ws: PagedAttnWorkspace,
-                             lc: &LaunchCtx) -> Result<Box<dyn AttentionPrepared>>;
+                             lc: &LaunchCtx) -> Result<(Box<dyn AttentionPrepared>, LaunchInfo)>;
     // 执行：形状/ragged 一组 + 数据一组 + 强制句柄。
     //   句柄的既定调度即权威来源，debug 下 fingerprint 校验句柄配对的形状。
     //   （曾设计的 None 现场重算路径已放弃，见文首第二个 callout 第 2 点。）
@@ -367,7 +367,7 @@ pub trait AttentionOps {
 impl Executor {
     pub fn prepare_paged_prefill(&self, shape: &PagedPrefillShape,
                                  ragged: &PagedRagged,
-                                 ws: PagedAttnWorkspace) -> Result<PreparedAttn>;
+                                 ws: PagedAttnWorkspace) -> Result<(PreparedAttn, LaunchInfo)>;
     pub fn paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
                          data: &PagedPrefillData,
                          prepared: &PreparedAttn) -> Result<LaunchInfo>;

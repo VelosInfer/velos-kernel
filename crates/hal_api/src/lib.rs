@@ -79,7 +79,7 @@ pub use crate::device::{Capabilities, DeviceId, DeviceKind, DeviceProperties, Fe
 pub use crate::dtype::{AccumDType, DType, DTypeClass};
 pub use crate::element::Element;
 pub use crate::error::{KernelError, Result};
-pub use crate::executor::{Executor, PreparedAttn};
+pub use crate::executor::{DryRun, Executor, HookGate, PreHook, PreparedAttn};
 pub use crate::memory::{
     Allocation, DeviceAllocator, MemoryInfo, MemoryKind, PhysicalBlock, VirtualMemory,
     VirtualRange, Workspace,

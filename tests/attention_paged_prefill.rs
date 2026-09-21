@@ -266,7 +266,7 @@ fn execute(
         sm_scale: 1.0f32 / (HEAD_DIM as f32).sqrt(),
     };
 
-    let prepared = exec.prepare_paged_prefill(shape, &ragged, ws)?;
+    let (prepared, _) = exec.prepare_paged_prefill(shape, &ragged, ws)?;
     exec.paged_prefill(shape, &ragged, &data, &prepared)?;
 
     let out_host = arena.pinned_bf16(out_elems)?;

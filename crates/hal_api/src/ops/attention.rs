@@ -281,7 +281,10 @@ pub trait AttentionOps {
         ragged: &PagedRagged<'_>,
     ) -> Result<PagedAttnWorkspaceSizes>;
 
-    /// Runs the scheduler for `shape` and returns a handle bound to `ws`.
+    /// Runs the scheduler for `shape` and returns a handle bound to `ws`, plus a
+    /// [`LaunchInfo`] describing the plan (e.g. the scheduling variant chosen) —
+    /// so the prepare phase reports through the executor's trace/variant path
+    /// exactly like a launch does.
     ///
     /// Partitions the batch on the host from `ragged`'s host `indptr` arrays,
     /// writes the work-assignment arrays into `ws.device_int` (staged through
@@ -296,7 +299,7 @@ pub trait AttentionOps {
         ragged: &PagedRagged<'_>,
         ws: PagedAttnWorkspace<'_>,
         lc: &LaunchCtx<'_>,
-    ) -> Result<Box<dyn AttentionPrepared>>;
+    ) -> Result<(Box<dyn AttentionPrepared>, LaunchInfo)>;
 
     /// Launches the attention kernel for `prepared` over `data`.
     ///

@@ -1,6 +1,8 @@
 //! `Attention` group forwarding methods on [`Executor`], plus the caller-facing
 //! [`PreparedAttn`] handle they produce and consume.
 
+use core::any::Any;
+
 use super::Executor;
 use crate::error::Result;
 use crate::ops::attention::{
@@ -11,7 +13,6 @@ use crate::stream::LaunchInfo;
 use crate::trace::Operand;
 
 
-// TODO 三阶段算子怎么把变体功能加进去
 impl Executor {
     /// Forwards to
     /// [`AttentionOps::prepare_paged_prefill_workspace_size`](crate::ops::attention::AttentionOps::prepare_paged_prefill_workspace_size).
@@ -36,17 +37,47 @@ impl Executor {
     /// holding the returned [`PreparedAttn`]; from then on the launch site
     /// never names a workspace or a raw handle again.
     ///
-    /// Rebuild only when the batch shape changes.
+    /// Like every other op it funnels through the executor's hook chains: post
+    /// hooks (and the trace sink) observe it as `prepare_paged_prefill` with no
+    /// tensor operands but a real [`LaunchInfo`] variant, and a pre hook in
+    /// dry-run (sizing) mode skips the real prepare — no scheduling, no H2D copy
+    /// — for a null handle that carries only the shape fingerprint so the
+    /// launch-time check still passes.
+    ///
+    /// Returns the handle **and** the plan's [`LaunchInfo`], mirroring
+    /// [`Self::paged_prefill`] so both phases flow through `dispatch` the same
+    /// way. Rebuild only when the batch shape changes.
     pub fn prepare_paged_prefill<'w>(
         &self,
         shape: &PagedPrefillShape,
         ragged: &PagedRagged<'_>,
         ws: PagedAttnWorkspace<'w>,
-    ) -> Result<PreparedAttn<'w>> {
-        let inner = self
-            .kernels()
-            .prepare_paged_prefill(shape, ragged, ws, &self.launch_ctx())?;
-        Ok(PreparedAttn { inner, ws })
+    ) -> Result<(PreparedAttn<'w>, LaunchInfo)> {
+        // Dry-run (sizing) stand-in: a null handle carrying only the shape
+        // fingerprint, behind the same workspace, plus an empty `LaunchInfo`
+        // (nothing ran, so no variant).
+        let stand_in = || {
+            let handle = PreparedAttn {
+                inner: Box::new(NullPrepared {
+                    fingerprint: ShapeFingerprint::of(shape, ragged),
+                }),
+                ws,
+            };
+            (handle, LaunchInfo::default())
+        };
+
+        // The real prepare: run the scheduler on the bound stream, then bundle
+        // the backend handle with its workspace and the plan's `LaunchInfo`.
+        let run_prepare = || {
+            let (inner, info) =
+                self.kernels()
+                    .prepare_paged_prefill(shape, ragged, ws, &self.launch_ctx())?;
+            Ok((PreparedAttn { inner, ws }, info))
+        };
+
+        // Same interceptor path as a launch; the variant is read off the
+        // `LaunchInfo` inside `intercept_prepared`.
+        self.intercept_prepared("prepare_paged_prefill", &[], stand_in, run_prepare)
     }
 
     /// Launches paged-prefill attention against a prepared handle.
@@ -92,8 +123,7 @@ impl Executor {
             Operand { name: "v", desc: data.v.desc },
             Operand { name: "out", desc: data.out.desc },
         ];
-        let device = data.out.device;
-        self.traced("paged_prefill", device, &operands, || {
+        self.intercept("paged_prefill", &operands, || {
             self.kernels()
                 .paged_prefill(shape, ragged, data, prepared, ws, &self.launch_ctx())
         })
@@ -121,4 +151,20 @@ pub struct PreparedAttn<'a> {
     inner: Box<dyn AttentionPrepared>,
     /// The scratch prepare populated and the launch reads back.
     ws: PagedAttnWorkspace<'a>,
+}
+
+/// Null preparation handle used in dry-run (sizing) mode: carries only the shape
+/// fingerprint, with no scheduling state behind it.
+#[derive(Debug)]
+struct NullPrepared {
+    fingerprint: ShapeFingerprint,
+}
+
+impl AttentionPrepared for NullPrepared {
+    fn fingerprint(&self) -> ShapeFingerprint {
+        self.fingerprint
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }

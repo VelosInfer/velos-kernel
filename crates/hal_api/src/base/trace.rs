@@ -12,29 +12,31 @@
 //!   [`LaunchInfo`](crate::stream::LaunchInfo) return value carries what only
 //!   the backend knows, starting with the variant that ran. The executor folds
 //!   it into the same line, so one launch stays one line.
-//! - [`OpTrace`] is where that line goes: one process-wide slot, installed with
-//!   [`set`], or left alone and driven by `VELOS_KERNEL_TRACE=1`.
+//! - [`OpTrace`] is where that line goes: register a sink on an
+//!   [`Executor`](crate::executor::Executor) with
+//!   [`add_post_hook`](crate::executor::Executor::add_post_hook), or set
+//!   `VELOS_KERNEL_TRACE=1` and the executor auto-registers a [`PrintTrace`] at
+//!   construction (see [`env_enabled`]).
 //!
 //! ```text
 //! [velos-kernel      0] rms_norm cpu:0 out=F32[4,8] input=F32[4,8] weight=F32[8] variant=neon_f32x4
 //! ```
 //!
-//! # Why the sink is a global
+//! # A registered post hook, not a global slot
 //!
-//! The no-globals rule on the [`Executor`](crate::executor::Executor) is about
-//! state that changes *what a launch does* — an ambient "current stream" would
-//! make a call
-//! site's meaning depend on invisible context. An [`OpTrace`] observes arguments
-//! the caller already passed and cannot alter them, so making it a global is
-//! what buys the property that rule is not about: no signature and no call site
-//! has to mention it. Note what is deliberately *not* global: the per-launch
-//! facts themselves travel as data, in and out of the operation.
+//! Tracing is one of the executor's 后项 (post) hooks: an [`OpTrace`] observes
+//! arguments the caller already passed and cannot alter them, and it is attached
+//! per [`Executor`](crate::executor::Executor) rather than living in a
+//! process-wide slot. Each registration hands back a
+//! [`HookGate`](crate::executor::HookGate) to mute/re-arm it at runtime without
+//! removing it. The per-launch facts themselves travel as data, in and out of
+//! the operation.
 //!
 //! # Cost
 //!
-//! With no hook installed, one relaxed atomic load per launch in the executor.
-//! The [`OpCall`] payload is built only inside the `if let Some(..)`; nothing is
-//! allocated on the launch path either way.
+//! With no post hook enabled, [`dispatch`](crate::executor::Executor) builds no
+//! [`OpCall`] and does one relaxed atomic load per registered hook to see it is
+//! muted; nothing is allocated on the launch path.
 //!
 //! # What it does not see
 //!
@@ -50,8 +52,7 @@
 //! - **Values.** Only descriptors are read; no operand memory is touched.
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::DeviceId;
 use crate::shape::Layout;
@@ -139,52 +140,18 @@ pub trait OpTrace: Send + Sync {
     fn on_launch(&self, call: &OpCall<'_>);
 }
 
-/// Fast gate, so the disabled path never takes the lock.
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static HOOK: RwLock<Option<Arc<dyn OpTrace>>> = RwLock::new(None);
-/// Guards the one-shot [`TRACE_ENV`] lookup. An explicit [`set`] marks it done,
-/// so an installed hook is never overwritten by the environment.
-static BOOTSTRAPPED: OnceLock<()> = OnceLock::new();
-
-/// Installs `hook`, replacing any previous one, for the rest of the process
-/// unless [`clear`]ed. Takes effect on the next launch.
-pub fn set(hook: Arc<dyn OpTrace>) {
-    let _ = BOOTSTRAPPED.set(());
-    *HOOK.write().unwrap_or_else(PoisonError::into_inner) = Some(hook);
-    ENABLED.store(true, Ordering::Release);
-}
-
-/// Removes the installed hook. Launches stop being traced.
-pub fn clear() {
-    let _ = BOOTSTRAPPED.set(());
-    ENABLED.store(false, Ordering::Release);
-    *HOOK.write().unwrap_or_else(PoisonError::into_inner) = None;
-}
-
-/// Whether a hook is installed.
-pub fn is_enabled() -> bool {
-    BOOTSTRAPPED.get_or_init(install_from_env);
-    ENABLED.load(Ordering::Acquire)
-}
-
-/// The installed hook, if any. The executor calls this once per launch and
-/// builds its [`OpCall`] only when it returns `Some`.
-#[inline]
-pub fn active() -> Option<Arc<dyn OpTrace>> {
-    if !is_enabled() {
-        return None;
-    }
-    HOOK.read().unwrap_or_else(PoisonError::into_inner).clone()
-}
-
-/// One-shot [`TRACE_ENV`] lookup, so tracing needs no code at all to turn on.
-fn install_from_env() {
-    let enable = std::env::var_os(TRACE_ENV)
-        .is_some_and(|v| !matches!(v.to_str(), None | Some("") | Some("0")));
-    if enable {
-        *HOOK.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(PrintTrace::new()));
-        ENABLED.store(true, Ordering::Release);
-    }
+/// Whether tracing is requested via the environment: [`TRACE_ENV`] set to
+/// anything other than `0` or empty.
+///
+/// [`Executor`](crate::executor::Executor) checks this once at construction and,
+/// if set, registers a [`PrintTrace`] as an ordinary post hook — so
+/// `VELOS_KERNEL_TRACE=1` needs no code to turn on. Set it before building the
+/// executor: unlike the old process-wide slot it is read at construction, not
+/// re-checked per launch, and does not retroactively affect executors already
+/// built.
+pub fn env_enabled() -> bool {
+    std::env::var_os(TRACE_ENV)
+        .is_some_and(|v| !matches!(v.to_str(), None | Some("") | Some("0")))
 }
 
 // ── the default sink ────────────────────────────────────────────────────────
@@ -293,45 +260,6 @@ mod tests {
         assert_eq!(
             call(&operands, None).to_string(),
             "rms_norm cpu:0 input=F32[4,8][16, 1]"
-        );
-    }
-
-    /// Records what it is given, so the slot can be checked without a backend.
-    /// The end-to-end path over a real backend, variant name included, is
-    /// covered by `crates/backends/cpu/tests/trace_hook.rs`.
-    #[derive(Default)]
-    struct Recorder(std::sync::Mutex<Vec<String>>);
-
-    impl OpTrace for Recorder {
-        fn on_launch(&self, call: &OpCall<'_>) {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(call.to_string());
-        }
-    }
-
-    /// One test: the hook slot is process-wide, so `set`/`clear` cannot be
-    /// exercised from two tests at once.
-    #[test]
-    fn set_then_clear_turns_the_hook_on_and_off() {
-        let recorder = Arc::new(Recorder::default());
-        let operands = [Operand {
-            name: "out",
-            desc: desc(&[2], Layout::Contiguous),
-        }];
-
-        set(recorder.clone());
-        assert!(is_enabled());
-        active().unwrap().on_launch(&call(&operands, Some("scalar_f32")));
-
-        clear();
-        assert!(!is_enabled());
-        assert!(active().is_none());
-
-        assert_eq!(
-            *recorder.0.lock().unwrap(),
-            ["rms_norm cpu:0 out=F32[2] variant=scalar_f32".to_owned()]
         );
     }
 }

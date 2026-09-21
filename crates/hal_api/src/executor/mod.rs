@@ -59,8 +59,9 @@
 //!
 //! # Source layout
 //!
-//! The struct, its constructor, and the three private helpers every launch
-//! shares (`kernels`, `launch_ctx`, `traced`) live here. The forwarding methods
+//! The struct, its constructor, and the private helpers every op shares
+//! (`kernels`, `launch_ctx`, `dispatch`, and its launch shorthand `intercept`)
+//! live here. The forwarding methods
 //! themselves are split by operation group into sibling modules
 //! (`norm_wrapper`, `attention_wrapper`, …), one `impl Executor` block each —
 //! named with a `_wrapper` suffix so a file is never confused with its
@@ -77,14 +78,14 @@ mod norm_wrapper;
 pub use attention_wrapper::PreparedAttn;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backend::{DeviceContext, Kernels};
-use crate::device::DeviceId;
 use crate::error::Result;
 use crate::memory::Workspace;
 use crate::stream::{LaunchCtx, LaunchInfo, Stream};
 use crate::tensor::DevicePtr;
-use crate::trace::{self, OpCall, Operand};
+use crate::trace::{self, OpCall, OpTrace, Operand};
 
 /// A per-stream execution context: everything a launch needs besides its
 /// operands, bound once and held for the stream's lifetime.
@@ -108,6 +109,17 @@ pub struct Executor {
     /// `*_workspace_size` query asks for more; every group that has landed so
     /// far needs none.
     launch_scratch: Workspace<'static>,
+    /// 前向拦截 (pre) hooks, consulted before each op. Any *enabled* one that
+    /// returns `false` skips the op, handing back its dry-run stand-in — this is
+    /// how sizing mode (a built-in [`DryRun`]) is expressed, with no bespoke
+    /// branch in [`dispatch`](Executor::dispatch).
+    pre: Vec<Gated<dyn PreHook>>,
+    /// 后项统计 (post) hooks, notified after each submitted op — launches and
+    /// prepares alike. Launch tracing lands here too (auto-registered from the
+    /// environment by [`bound`](Executor::bound)); more are added with
+    /// [`add_post_hook`](Executor::add_post_hook). Each hook carries a runtime
+    /// [`HookGate`], so it can be muted and re-armed without being removed.
+    post: Vec<Gated<dyn OpTrace>>,
 }
 
 impl Executor {
@@ -117,7 +129,19 @@ impl Executor {
     /// [`KernelError::DeviceMismatch`](crate::KernelError::DeviceMismatch) from
     /// the underlying operations, not here.
     pub fn new(ctx: Arc<dyn DeviceContext>, stream: Arc<dyn Stream>) -> Self {
-        Self {
+        Self::bound(ctx, stream, false)
+    }
+
+    /// A dry-run executor for memory sizing: every op is skipped (no compute, no
+    /// prepare), but `*_workspace_size` queries still forward to the backend. Run
+    /// a forward on it against a counting allocator to measure peak memory,
+    /// without a per-op no-op backend.
+    pub fn sizing(ctx: Arc<dyn DeviceContext>, stream: Arc<dyn Stream>) -> Self {
+        Self::bound(ctx, stream, true)
+    }
+
+    fn bound(ctx: Arc<dyn DeviceContext>, stream: Arc<dyn Stream>, dry_run: bool) -> Self {
+        let mut exec = Self {
             ctx,
             stream,
             launch_scratch: Workspace {
@@ -128,7 +152,43 @@ impl Executor {
                 size: 0,
                 lifetime: core::marker::PhantomData,
             },
+            pre: Vec::new(),
+            post: Vec::new(),
+        };
+        // Sizing mode is just a built-in pre hook that vetoes every op — no
+        // dedicated field or branch in `dispatch`.
+        if dry_run {
+            exec.add_pre_hook(Arc::new(DryRun));
         }
+        // Zero-config tracing: `VELOS_KERNEL_TRACE=1` installs the default sink
+        // as an ordinary post hook. Set the env before building the executor.
+        if trace::env_enabled() {
+            exec.add_post_hook(Arc::new(trace::PrintTrace::new()));
+        }
+        exec
+    }
+
+    /// Registers a 前向拦截 (pre) hook and returns its runtime [`HookGate`].
+    ///
+    /// From the next op on, each enabled pre hook is consulted before the work;
+    /// any that returns `false` skips the op (its dry-run stand-in is returned).
+    /// Keep the returned gate to mute/re-arm the hook at runtime without
+    /// removing it.
+    pub fn add_pre_hook(&mut self, hook: Arc<dyn PreHook>) -> HookGate {
+        let gate = HookGate::on();
+        self.pre.push(Gated { gate: gate.clone(), hook });
+        gate
+    }
+
+    /// Registers a 后项统计 (post) hook and returns its runtime [`HookGate`].
+    ///
+    /// From the next op on, each enabled post hook observes every launch and
+    /// every `prepare` this executor issues, in registration order. Keep the
+    /// returned gate to mute/re-arm the hook at runtime without removing it.
+    pub fn add_post_hook(&mut self, hook: Arc<dyn OpTrace>) -> HookGate {
+        let gate = HookGate::on();
+        self.post.push(Gated { gate: gate.clone(), hook });
+        gate
     }
 
     /// Operation surface of the bound device.
@@ -144,34 +204,149 @@ impl Executor {
         }
     }
 
-    /// Runs `launch` and, when a trace hook is installed, reports the call to it.
+    /// The **hook funnel** every op passes through: the 前向 (pre) and 后项
+    /// (post) hook chains live here, once, instead of being re-spelled per op.
+    /// An op-issuing method's only per-operation code is its operand list and
+    /// the work closure. No concern is special-cased — sizing/dry-run is a pre
+    /// hook, tracing is a post hook, both go through the same two loops.
     ///
-    /// Every forwarding method funnels through here, so the only per-operation
-    /// code each one carries is its operand list and the launch closure. The
-    /// hook handshake — skip the payload entirely when nothing is listening, and
-    /// read the chosen variant back out of the returned [`LaunchInfo`] — lives in
-    /// this one place rather than being re-spelled per method.
-    fn traced(
+    /// Rule: every method that issues an op MUST go through `dispatch` (launches
+    /// via the [`intercept`](Executor::intercept) shorthand; the two-phase
+    /// `prepare_paged_prefill` calls this directly, since it hands back a handle
+    /// rather than a [`LaunchInfo`]).
+    ///
+    /// - `skip` produces the caller's stand-in when a pre hook vetoes the op.
+    /// - `run` does the work and is the only thing called when nothing observes.
+    /// - `variant` pulls the chosen implementation out of a successful result
+    ///   for the report; it is consulted only when a post hook is enabled.
+    fn dispatch<T>(
         &self,
         op: &'static str,
-        device: DeviceId,
+        operands: &[Operand],
+        skip: impl FnOnce() -> T,
+        run: impl FnOnce() -> Result<T>,
+        variant: impl FnOnce(&T) -> Option<&'static str>,
+    ) -> Result<T> {
+        // 前向: an enabled pre hook may veto the op, handing back the stand-in
+        // (this is how sizing/dry-run skips the work — no bespoke branch).
+        for g in &self.pre {
+            if !g.hook.proceed(op, operands) {
+                return Ok(skip());
+            }
+        }
+        let result = run();
+        // 后项: describe the op once, only if some post hook is enabled — a
+        // muted or empty chain builds no `OpCall` and keeps the launch cost nil.
+        if self.post.iter().any(|g| g.gate.is_enabled()) {
+            let call = OpCall {
+                op,
+                backend: self.kernels().backend_name(),
+                device: self.ctx.device(),
+                operands,
+                variant: result.as_ref().ok().and_then(|value| variant(value)),
+            };
+            for g in &self.post {
+                if g.gate.is_enabled() {
+                    g.hook.on_launch(&call);
+                }
+            }
+        }
+        result
+    }
+
+    /// Shorthand over [`dispatch`](Executor::dispatch) for the common case: a
+    /// launch, whose dry-run stand-in is an empty [`LaunchInfo`] and whose
+    /// reported variant is the one the backend recorded in its result.
+    fn intercept(
+        &self,
+        op: &'static str,
         operands: &[Operand],
         launch: impl FnOnce() -> Result<LaunchInfo>,
     ) -> Result<LaunchInfo> {
-        let Some(hook) = trace::active() else {
-            return launch();
-        };
-        // The backend name is stable; the variant is only known once the launch
-        // returns, so the line is emitted after the call, not before.
-        let backend = self.kernels().backend_name();
-        let launched = launch();
-        hook.on_launch(&OpCall {
-            op,
-            backend,
-            device,
-            operands,
-            variant: launched.as_ref().ok().and_then(|info| info.variant),
-        });
-        launched
+        self.dispatch(op, operands, LaunchInfo::default, launch, |info| {
+            info.variant
+        })
+    }
+
+    /// Sibling of [`intercept`](Executor::intercept) for two-phase ops that hand
+    /// back a product besides the [`LaunchInfo`] — e.g. `prepare_paged_prefill`
+    /// returning its `(handle, LaunchInfo)`. The variant is always read off the
+    /// `LaunchInfo` (the tuple's second element), so both shorthands report
+    /// identically; only the dry-run stand-in for the extra product `T` is
+    /// caller-supplied, since it is op-specific.
+    fn intercept_prepared<T>(
+        &self,
+        op: &'static str,
+        operands: &[Operand],
+        skip: impl FnOnce() -> (T, LaunchInfo),
+        run: impl FnOnce() -> Result<(T, LaunchInfo)>,
+    ) -> Result<(T, LaunchInfo)> {
+        self.dispatch(op, operands, skip, run, |(_, info)| info.variant)
+    }
+}
+
+/// A cheap, cloneable runtime on/off switch for a registered hook.
+///
+/// [`Executor::add_pre_hook`] / [`Executor::add_post_hook`] hand one back when
+/// you register a hook: keep it to mute (`disable`) or re-arm (`enable`) that
+/// hook at any time, from any thread, without unregistering it. A muted hook is
+/// simply skipped by [`dispatch`](Executor::dispatch) — it runs no logic and
+/// costs one relaxed atomic load.
+#[derive(Clone)]
+pub struct HookGate(Arc<AtomicBool>);
+
+impl HookGate {
+    /// A gate that starts enabled.
+    fn on() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Arms the hook: it runs again from the next op on.
+    pub fn enable(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Mutes the hook: it is skipped from the next op on.
+    pub fn disable(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    /// Sets the hook on or off.
+    pub fn set_enabled(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the hook currently runs.
+    pub fn is_enabled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// A registered hook paired with its runtime [`HookGate`].
+struct Gated<H: ?Sized> {
+    gate: HookGate,
+    hook: Arc<H>,
+}
+
+/// A 前向拦截 (pre) hook: consulted before an op runs, and able to skip it.
+///
+/// Attached with [`Executor::add_pre_hook`]. Returning `false` from an enabled
+/// pre hook skips the op — the caller gets the op's dry-run stand-in instead of
+/// a real launch. Sizing mode is exactly this (see [`DryRun`]). Runs
+/// synchronously on the issuing thread, so it must be cheap.
+pub trait PreHook: Send + Sync {
+    /// Return `false` to skip this op, `true` to let it (and the remaining pre
+    /// hooks) proceed.
+    fn proceed(&self, op: &'static str, operands: &[Operand]) -> bool;
+}
+
+/// The built-in [`PreHook`] behind [`Executor::sizing`]: vetoes every op, so a
+/// forward can be walked for memory sizing without executing anything.
+/// `*_workspace_size` queries do not go through `dispatch`, so they still run.
+pub struct DryRun;
+
+impl PreHook for DryRun {
+    fn proceed(&self, _op: &'static str, _operands: &[Operand]) -> bool {
+        false
     }
 }

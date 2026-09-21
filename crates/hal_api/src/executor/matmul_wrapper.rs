@@ -38,8 +38,7 @@ impl Executor {
             Operand { name: "b", desc: b.packed.desc },
             grouping,
         ];
-        let device = out.device;
-        self.traced(op, device, &operands, || {
+        self.intercept(op, &operands, || {
             self.kernels()
                 .grouped_gemm(out, a, b, form, &self.launch_ctx())
         })

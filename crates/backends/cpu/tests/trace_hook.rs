@@ -15,7 +15,7 @@ use hal_api::{Executor, Registry};
 use hal_api::memory::MemoryKind;
 use hal_api::shape::{Layout, Shape, MAX_RANK};
 use hal_api::tensor::{TensorDesc, TensorMut, TensorRef};
-use hal_api::trace::{self, OpCall, OpTrace};
+use hal_api::trace::{OpCall, OpTrace};
 use hal_api_cpu::CpuPlugin;
 
 /// Keeps every reported line, so the test can assert on names and shapes.
@@ -44,8 +44,8 @@ fn desc(dims: &[usize]) -> TensorDesc {
     }
 }
 
-/// One test, not several: the hook slot is process-wide, so concurrent tests
-/// installing and clearing it would race.
+/// Registers the sink as a post hook on its own executor, then mutes it with
+/// the returned [`HookGate`](hal_api::HookGate) to check reporting stops.
 #[test]
 fn hook_reports_op_shapes_and_selected_variant() -> Result<()> {
     const ROWS: usize = 2;
@@ -75,7 +75,7 @@ fn hook_reports_op_shapes_and_selected_variant() -> Result<()> {
     }
 
     let stream = ctx.default_stream();
-    let exec = Executor::new(Arc::clone(&ctx), Arc::clone(stream));
+    let mut exec = Executor::new(Arc::clone(&ctx), Arc::clone(stream));
     let input = TensorRef {
         ptr: in_buf.ptr,
         desc: desc(&[ROWS, HIDDEN]),
@@ -103,7 +103,7 @@ fn hook_reports_op_shapes_and_selected_variant() -> Result<()> {
     };
 
     let recorder = Arc::new(Recorder::default());
-    trace::set(recorder.clone());
+    let gate = exec.add_post_hook(recorder.clone());
     // The name reaches the caller directly, hook or no hook; the hook just
     // means it also reaches the line.
     let launched = exec.rms_norm(out(), input, weight, EPS)?;
@@ -137,8 +137,8 @@ fn hook_reports_op_shapes_and_selected_variant() -> Result<()> {
         "rms_norm cpu:0 out=F32[2,4] input=F32[2,4] weight=F32[2,2]"
     );
 
-    // Clearing the hook stops the reporting.
-    trace::clear();
+    // Muting the hook via its gate stops the reporting, without removing it.
+    gate.disable();
     exec.rms_norm(out(), input, weight, EPS)?;
     stream.synchronize()?;
     assert_eq!(recorder.0.lock().unwrap().len(), 2);

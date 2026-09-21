@@ -70,10 +70,15 @@ impl AttentionOps for CpuKernels {
         ragged: &PagedRagged<'_>,
         _ws: PagedAttnWorkspace<'_>,
         _lc: &LaunchCtx<'_>,
-    ) -> Result<Box<dyn AttentionPrepared>> {
-        Ok(Box::new(PreparedShape {
-            fingerprint: ShapeFingerprint::of(shape, ragged),
-        }))
+    ) -> Result<(Box<dyn AttentionPrepared>, LaunchInfo)> {
+        // Schedulerless: the handle carries only the fingerprint; the reference
+        // has a single implementation, reported to match the launch.
+        Ok((
+            Box::new(PreparedShape {
+                fingerprint: ShapeFingerprint::of(shape, ragged),
+            }),
+            LaunchInfo::with_variant("scalar"),
+        ))
     }
 
     fn paged_prefill(
