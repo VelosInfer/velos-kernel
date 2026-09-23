@@ -6,11 +6,10 @@
 //!   generic over [`Element`], accumulating in f32 per the op contract.
 //!   Each supported dtype registers one monomorphisation — adding a dtype
 //!   is one `scalar_variant::<T>()` line plus a capability entry.
-//! - **`VariantSet` (dispatch)**: the selection key is `(dtype, hidden)`,
-//!   pure table lookup at launch time (never heuristics, never
-//!   measurement). Fast paths gate on both fields (NEON: f32 and at least
-//!   one vector width); an unsupported dtype matches no candidate and
-//!   surfaces as `UnsupportedConfig`.
+//! - **`VariantSet` (dispatch)**: the selection key is `dtype`, a pure
+//!   table lookup at launch time (never heuristics, never measurement).
+//!   An unsupported dtype matches no candidate and surfaces as
+//!   `UnsupportedConfig`.
 //!
 //! Every variant must satisfy the *same contract* (`NormOps::rms_norm` docs:
 //! f32 accumulation, exact-aliasing allowed). A "variant" that changes
@@ -28,10 +27,9 @@ use hal_api::variant::{Variant, VariantSet};
 
 use super::{check_operands, host_ptr, CpuKernels, Operand};
 
-/// Selection key: element type plus innermost extent.
+/// Selection key: element type.
 struct RmsNormKey {
     dtype: DType,
-    hidden: usize,
 }
 
 /// Type-erased signature shared by every `rms_norm` variant. Pointers are
@@ -40,18 +38,9 @@ struct RmsNormKey {
 /// and honour the same aliasing rules as the public entry point.
 type RmsNormFn = unsafe fn(y: *mut u8, x: *const u8, w: *const u8, rows: usize, hidden: usize, eps: f32);
 
-/// Registration point. Best first: fast paths above, one generic-scalar
-/// monomorphisation per supported dtype closing the table.
+/// Registration point: one generic-scalar monomorphisation per supported dtype.
 static RMS_NORM: VariantSet<RmsNormKey, RmsNormFn> = VariantSet {
     op: "rms_norm",
-    #[cfg(target_arch = "aarch64")]
-    candidates: &[
-        NEON_F32,
-        scalar_variant::<f32>("scalar_f32"),
-        scalar_variant::<hal_api::element::f16>("scalar_f16"),
-        scalar_variant::<hal_api::element::bf16>("scalar_bf16"),
-    ],
-    #[cfg(not(target_arch = "aarch64"))]
     candidates: &[
         scalar_variant::<f32>("scalar_f32"),
         scalar_variant::<hal_api::element::f16>("scalar_f16"),
@@ -71,16 +60,8 @@ const fn scalar_variant<E: Element>(name: &'static str) -> Variant<RmsNormKey, R
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-const NEON_F32: Variant<RmsNormKey, RmsNormFn> = Variant {
-    name: "neon_f32x4",
-    // f32 only; below one vector width the strip-mined loop is pure overhead.
-    usable: |k| k.dtype == DType::F32 && k.hidden >= 4,
-    kernel: rms_norm_neon,
-};
-
-/// Gemma-style variants: same key and signature, scalar-only (the CPU backend
-/// is the reference oracle, so the fast NEON path is not duplicated here).
+/// Gemma-style variants: same key and signature, one generic-scalar
+/// monomorphisation per supported dtype (the CPU backend is the reference oracle).
 static GEMMA_RMS_NORM: VariantSet<RmsNormKey, RmsNormFn> = VariantSet {
     op: "gemma_rms_norm",
     candidates: &[
@@ -166,7 +147,6 @@ impl NormOps for CpuKernels {
         // (dtype, hidden)-keyed table lookup; the winner runs immediately.
         let key = RmsNormKey {
             dtype: input.desc.dtype,
-            hidden,
         };
         let variant = RMS_NORM.select(&key)?;
         unsafe {
@@ -195,7 +175,6 @@ impl NormOps for CpuKernels {
         let (rows, hidden) = validate_norm(OP, self.device, &out, &input, &weight)?;
         let key = RmsNormKey {
             dtype: input.desc.dtype,
-            hidden,
         };
         let variant = GEMMA_RMS_NORM.select(&key)?;
         unsafe {
@@ -268,77 +247,25 @@ unsafe fn gemma_rms_norm_scalar<E: Element>(y: *mut u8, x: *const u8, w: *const 
     }
 }
 
-/// NEON f32 variant: 4-lane strips with a scalar tail. Same contract as the
-/// scalar oracle — f32 accumulation (lane sums are still f32), aliasing-safe
-/// for the exact-overlap case.
-#[cfg(target_arch = "aarch64")]
-unsafe fn rms_norm_neon(y: *mut u8, x: *const u8, w: *const u8, rows: usize, hidden: usize, eps: f32) {
-    use core::arch::aarch64::*;
-    unsafe {
-        let x = x as *const f32;
-        let w = w as *const f32;
-        let y = y as *mut f32;
-        for r in 0..rows {
-            let row_in = x.add(r * hidden);
-            let row_out = y.add(r * hidden);
-
-            let mut acc = vdupq_n_f32(0.0);
-            let mut i = 0;
-            while i + 4 <= hidden {
-                let v = vld1q_f32(row_in.add(i));
-                acc = vfmaq_f32(acc, v, v);
-                i += 4;
-            }
-            let mut sum_sq = vaddvq_f32(acc);
-            while i < hidden {
-                let v = *row_in.add(i);
-                sum_sq += v * v;
-                i += 1;
-            }
-
-            let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
-            let v_inv = vdupq_n_f32(inv_rms);
-            let mut i = 0;
-            while i + 4 <= hidden {
-                let v = vld1q_f32(row_in.add(i));
-                let wv = vld1q_f32(w.add(i));
-                vst1q_f32(row_out.add(i), vmulq_f32(vmulq_f32(v, v_inv), wv));
-                i += 4;
-            }
-            while i < hidden {
-                *row_out.add(i) = *row_in.add(i) * inv_rms * *w.add(i);
-                i += 1;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use hal_api::element::{bf16, f16};
 
     use super::*;
 
-    fn select_name(dtype: DType, hidden: usize) -> Result<&'static str> {
-        RMS_NORM.select(&RmsNormKey { dtype, hidden }).map(|v| v.name)
+    fn select_name(dtype: DType) -> Result<&'static str> {
+        RMS_NORM.select(&RmsNormKey { dtype }).map(|v| v.name)
     }
 
     #[test]
-    fn dispatch_is_keyed_by_dtype_and_shape() {
-        if cfg!(target_arch = "aarch64") {
-            assert_eq!(select_name(DType::F32, 64).unwrap(), "neon_f32x4");
-            assert_eq!(select_name(DType::F32, 7).unwrap(), "neon_f32x4"); // strip + tail
-        } else {
-            assert_eq!(select_name(DType::F32, 64).unwrap(), "scalar_f32");
-        }
-        // Below every fast variant's precondition, the fallback catches it.
-        assert_eq!(select_name(DType::F32, 3).unwrap(), "scalar_f32");
+    fn dispatch_is_keyed_by_dtype() {
+        assert_eq!(select_name(DType::F32).unwrap(), "scalar_f32");
         // Non-f32 dtypes go to their generic-scalar monomorphisation.
-        assert_eq!(select_name(DType::F16, 64).unwrap(), "scalar_f16");
-        assert_eq!(select_name(DType::Bf16, 64).unwrap(), "scalar_bf16");
+        assert_eq!(select_name(DType::F16).unwrap(), "scalar_f16");
+        assert_eq!(select_name(DType::Bf16).unwrap(), "scalar_bf16");
         // Unsupported dtype: no candidate matches, uniform error.
         assert!(matches!(
-            RMS_NORM.select(&RmsNormKey { dtype: DType::F64, hidden: 64 }),
+            RMS_NORM.select(&RmsNormKey { dtype: DType::F64 }),
             Err(KernelError::UnsupportedConfig { .. })
         ));
     }
@@ -373,7 +300,7 @@ mod tests {
                 .collect();
             let expected = reference::<E>(&x, &w, ROWS, hidden, 1e-6);
 
-            let key = RmsNormKey { dtype: E::DTYPE, hidden };
+            let key = RmsNormKey { dtype: E::DTYPE };
             for v in RMS_NORM.candidates.iter().filter(|v| (v.usable)(&key)) {
                 let mut got = vec![E::from_f32(0.0); ROWS * hidden];
                 unsafe {
@@ -432,7 +359,7 @@ mod tests {
                 .collect();
             let expected = gemma_reference::<E>(&x, &w, ROWS, hidden, 1e-6);
 
-            let key = RmsNormKey { dtype: E::DTYPE, hidden };
+            let key = RmsNormKey { dtype: E::DTYPE };
             for v in GEMMA_RMS_NORM.candidates.iter().filter(|v| (v.usable)(&key)) {
                 let mut got = vec![E::from_f32(0.0); ROWS * hidden];
                 unsafe {
