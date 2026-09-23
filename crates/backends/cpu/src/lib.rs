@@ -49,7 +49,15 @@ use hal_api::error::{KernelError, Result};
 
 pub(crate) const BACKEND_NAME: &str = "cpu";
 
-/// The reference CPU backend. Always reports exactly one device: `cpu:0`.
+/// Number of logical CPU "devices". Fixed at 4 for now, so a device-per-rank
+/// tensor-parallel run — one rank bound to one device, exactly as on GPUs —
+/// has several devices to bind to on a host with no GPU.
+fn device_count() -> u32 {
+    4
+}
+
+/// The reference CPU backend. Reports four logical devices (`cpu:0`..`cpu:3`)
+/// so tensor-parallel code that binds one rank per device runs here.
 #[derive(Debug, Default)]
 pub struct CpuBackend;
 
@@ -59,10 +67,12 @@ impl KernelBackend for CpuBackend {
     }
 
     fn devices(&self) -> Result<Vec<DeviceId>> {
-        Ok(vec![DeviceId {
-            kind: DeviceKind::Cpu,
-            index: 0,
-        }])
+        Ok((0..device_count())
+            .map(|index| DeviceId {
+                kind: DeviceKind::Cpu,
+                index,
+            })
+            .collect())
     }
 
     fn device_properties(&self, device: DeviceId) -> Result<DeviceProperties> {
@@ -70,7 +80,7 @@ impl KernelBackend for CpuBackend {
     }
 
     fn open(&self, device: DeviceId) -> Result<Arc<dyn DeviceContext>> {
-        if device.kind != DeviceKind::Cpu || device.index != 0 {
+        if device.kind != DeviceKind::Cpu || device.index >= device_count() {
             return Err(KernelError::DeviceUnavailable(device));
         }
         Ok(Arc::new(context::CpuContext::new(device)?))

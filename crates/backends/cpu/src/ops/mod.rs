@@ -17,6 +17,8 @@ mod elementwise;
 mod matmul;
 mod norm;
 
+pub(crate) use collective::CpuCommProvider;
+
 use hal_api::backend::Kernels;
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};

@@ -8,12 +8,13 @@ use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGr
 use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::{DeviceAllocator, VirtualMemory};
+use hal_api::ops::collective::CommProvider;
 use hal_api::quant::{QuantGranularity, QuantScheme};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 use crate::alloc::CpuAllocator;
-use crate::ops::CpuKernels;
+use crate::ops::{CpuCommProvider, CpuKernels};
 use crate::stream::CpuStream;
 use crate::BACKEND_NAME;
 
@@ -36,10 +37,11 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 
 /// Capability report: exactly what `ops/` implements today, nothing more.
 /// Every group added under `ops/` must be added here in the same change.
-/// `Norm`, `Matmul`, `Attention` and `Elementwise` are all scalar reference
-/// implementations (see their `ops/*.rs` module docs) — correct, not fast,
-/// usable on any host. `Collective` is deliberately absent: the CPU reference
-/// is single-device, so `ops/collective.rs` returns `Unsupported`.
+/// `Norm`, `Matmul`, `Attention` and `Elementwise` are scalar reference
+/// implementations (see their `ops/*.rs` module docs). `Collective` is a real
+/// in-process implementation (`ops/collective.rs`): ranks are threads sharing a
+/// `CommId`, so an engine's tensor-parallel path runs and reduces correctly on a
+/// host with no GPU.
 fn capabilities() -> Capabilities {
     Capabilities {
         // F8E4M3 is the packed storage of the `Matmul` group's FP8 operands.
@@ -58,6 +60,7 @@ fn capabilities() -> Capabilities {
             OpGroup::Matmul,
             OpGroup::Attention,
             OpGroup::Elementwise,
+            OpGroup::Collective,
         ],
         features: FeatureSet::default(), // inline execution: no concurrency features
         layout_requirements: vec![
@@ -65,6 +68,7 @@ fn capabilities() -> Capabilities {
             (OpGroup::Matmul, LayoutRequirement::Contiguous),
             (OpGroup::Attention, LayoutRequirement::Contiguous),
             (OpGroup::Elementwise, LayoutRequirement::Contiguous),
+            (OpGroup::Collective, LayoutRequirement::Contiguous),
         ],
     }
 }
@@ -75,6 +79,7 @@ pub(crate) struct CpuContext {
     caps: Capabilities,
     allocator: CpuAllocator,
     kernels: CpuKernels,
+    comm: CpuCommProvider,
     default_stream: Arc<dyn Stream>,
 }
 
@@ -86,6 +91,7 @@ impl CpuContext {
             caps: capabilities(),
             allocator: CpuAllocator::new(device),
             kernels: CpuKernels::new(device),
+            comm: CpuCommProvider::new(device),
             default_stream: Arc::new(CpuStream::new(device, StreamPriority::Normal)),
         })
     }
@@ -126,6 +132,12 @@ impl DeviceContext for CpuContext {
     }
     fn kernels(&self) -> &dyn Kernels {
         &self.kernels
+    }
+    fn comm_provider(&self) -> Option<&dyn CommProvider> {
+        // Real in-process collective: threads sharing a CommId reduce for real,
+        // so the tensor-parallel path runs on a host with no GPU/NCCL. See
+        // `ops/collective.rs`.
+        Some(&self.comm)
     }
     fn as_any(&self) -> &dyn Any {
         self
