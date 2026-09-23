@@ -16,7 +16,7 @@
 //! untouched.
 
 use hal_api::error::Result;
-use hal_api::ops::collective::{CollectiveOps, Communicator, ReduceOp};
+use hal_api::ops::collective::{CollectiveOps, CollectiveBatch, Communicator, ReduceOp};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 
@@ -32,6 +32,19 @@ impl CollectiveOps for CpuKernels {
         _lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         // Single rank: the reduction is the identity, so this is a no-op.
+        Ok(LaunchInfo::default())
+    }
+
+    fn submit_group(
+        &self,
+        _comm: &dyn Communicator,
+        _batch: &CollectiveBatch<'_>,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        // Single rank: an all-reduce is the identity and there is no peer to
+        // send to or receive from, so the whole group is a no-op — same spirit
+        // as `all_reduce` above, and never reached by a capability-checking
+        // engine (the CPU reference does not report `OpGroup::Collective`).
         Ok(LaunchInfo::default())
     }
 }

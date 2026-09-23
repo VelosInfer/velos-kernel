@@ -93,6 +93,105 @@ pub trait CommProvider: Send + Sync {
     ) -> Result<Arc<dyn Communicator>>;
 }
 
+/// One operation queued inside a [`CollectiveBatch`].
+///
+/// A batch records *intent*: nothing launches until the whole batch is handed to
+/// [`CollectiveOps::submit_group`], which brackets every call in one group so the
+/// backend library (NCCL: `ncclGroupStart` / `ncclGroupEnd`) fuses them into a
+/// single submission and — the part that matters for correctness — schedules a
+/// paired [`Send`](Self::Send) / [`Recv`](Self::Recv) *together* instead of
+/// letting each block waiting for the other.
+pub enum GroupCall<'a> {
+    /// An [`all_reduce`](CollectiveOps::all_reduce) across the whole group.
+    AllReduce {
+        /// Reduced result, identical on every rank. May alias `input` exactly.
+        out: TensorMut<'a>,
+        /// This rank's contribution.
+        input: TensorRef<'a>,
+        /// Reduction combiner.
+        op: ReduceOp,
+    },
+    /// Point-to-point send of `buf` to rank `peer` (in `[0, world_size)`).
+    ///
+    /// Well-defined only inside a group that also posts the matching
+    /// [`Recv`](Self::Recv) on `peer`; a lone send blocks waiting for its
+    /// partner, which is the deadlock grouping exists to prevent.
+    Send {
+        /// Bytes to send.
+        buf: TensorRef<'a>,
+        /// Destination rank.
+        peer: i32,
+    },
+    /// Point-to-point receive of `buf` from rank `peer`, filled by `peer`'s
+    /// matching [`Send`](Self::Send).
+    Recv {
+        /// Destination buffer.
+        buf: TensorMut<'a>,
+        /// Source rank.
+        peer: i32,
+    },
+}
+
+/// A set of collectives to submit together as one group.
+///
+/// Built with [`all_reduce`](Self::all_reduce), [`send`](Self::send) and
+/// [`recv`](Self::recv), then handed to
+/// [`Executor::submit_group`](crate::Executor::submit_group) (or straight to
+/// [`CollectiveOps::submit_group`]). The whole batch enqueues at once, which is
+/// why the single-op [`all_reduce`](CollectiveOps::all_reduce) is just this at
+/// size one: a `submit_group` of a batch holding one [`GroupCall::AllReduce`].
+///
+/// # Cross-rank contract
+///
+/// As with any collective, every rank must submit a group whose calls agree in
+/// kind, order, shape and dtype, and every [`Send`](GroupCall::Send) must have
+/// its mirror [`Recv`](GroupCall::Recv) posted by the peer in the same group;
+/// the group deadlocks otherwise, exactly as the underlying library specifies.
+#[derive(Default)]
+pub struct CollectiveBatch<'a> {
+    calls: Vec<GroupCall<'a>>,
+}
+
+impl<'a> CollectiveBatch<'a> {
+    /// An empty batch.
+    pub fn new() -> Self {
+        Self { calls: Vec::new() }
+    }
+
+    /// Queues an all-reduce of `input` into `out` with `op`.
+    pub fn all_reduce(
+        &mut self,
+        out: TensorMut<'a>,
+        input: TensorRef<'a>,
+        op: ReduceOp,
+    ) -> &mut Self {
+        self.calls.push(GroupCall::AllReduce { out, input, op });
+        self
+    }
+
+    /// Queues a send of `buf` to rank `peer`.
+    pub fn send(&mut self, buf: TensorRef<'a>, peer: i32) -> &mut Self {
+        self.calls.push(GroupCall::Send { buf, peer });
+        self
+    }
+
+    /// Queues a receive of `buf` from rank `peer`.
+    pub fn recv(&mut self, buf: TensorMut<'a>, peer: i32) -> &mut Self {
+        self.calls.push(GroupCall::Recv { buf, peer });
+        self
+    }
+
+    /// The queued calls, in submission order.
+    pub fn calls(&self) -> &[GroupCall<'a>] {
+        &self.calls
+    }
+
+    /// Whether the batch holds no calls — submitting it is then a no-op.
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+}
+
 /// Collective operations across a tensor-parallel group.
 ///
 /// Backends that do not implement the group still implement these methods and
@@ -125,6 +224,29 @@ pub trait CollectiveOps {
         out: TensorMut<'_>,
         input: TensorRef<'_>,
         op: ReduceOp,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Submits `batch` as one group: every queued call is bracketed together so
+    /// the backend library fuses them into a single enqueue and schedules paired
+    /// sends/receives concurrently.
+    ///
+    /// This is the general form of [`all_reduce`](Self::all_reduce) (that method
+    /// is the size-one case) and the only way to express point-to-point
+    /// [`Send`](GroupCall::Send) / [`Recv`](GroupCall::Recv) safely, since an
+    /// ungrouped send blocks on its matching receive.
+    ///
+    /// # Semantics
+    ///
+    /// Argument validation across *every* call is eager — a bad call is reported
+    /// before any of the group is opened, so a launch never leaves the library in
+    /// a half-open group. On success the whole group is enqueued on `lc.stream`
+    /// and completes asynchronously. An empty batch is a no-op. Every rank must
+    /// submit a matching group (see [`CollectiveBatch`]); a mismatch deadlocks.
+    fn submit_group(
+        &self,
+        comm: &dyn Communicator,
+        batch: &CollectiveBatch<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
 }

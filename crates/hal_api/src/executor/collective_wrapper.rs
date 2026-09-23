@@ -6,7 +6,7 @@
 
 use super::Executor;
 use crate::error::Result;
-use crate::ops::collective::{Communicator, ReduceOp};
+use crate::ops::collective::{CollectiveBatch, Communicator, GroupCall, ReduceOp};
 use crate::stream::LaunchInfo;
 use crate::tensor::{TensorMut, TensorRef};
 use crate::trace::Operand;
@@ -29,6 +29,38 @@ impl Executor {
         self.intercept("all_reduce", &operands, || {
             self.kernels()
                 .all_reduce(comm, out, input, op, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`CollectiveOps::submit_group`](crate::ops::collective::CollectiveOps::submit_group)
+    /// on the bound stream, submitting `batch` as one group across `comm`.
+    ///
+    /// Traces as a single `submit_group` op whose operands are every queued
+    /// call's tensors, flattened in submission order — consistent with the
+    /// one-op-per-launch model, since the group *is* the launch.
+    pub fn submit_group(
+        &self,
+        comm: &dyn Communicator,
+        batch: &CollectiveBatch<'_>,
+    ) -> Result<LaunchInfo> {
+        let mut operands = Vec::with_capacity(batch.calls().len() * 2);
+        for call in batch.calls() {
+            match call {
+                GroupCall::AllReduce { out, input, .. } => {
+                    operands.push(Operand { name: "group.out", desc: out.desc });
+                    operands.push(Operand { name: "group.in", desc: input.desc });
+                }
+                GroupCall::Send { buf, .. } => {
+                    operands.push(Operand { name: "group.send", desc: buf.desc });
+                }
+                GroupCall::Recv { buf, .. } => {
+                    operands.push(Operand { name: "group.recv", desc: buf.desc });
+                }
+            }
+        }
+        self.intercept("submit_group", &operands, || {
+            self.kernels().submit_group(comm, batch, &self.launch_ctx())
         })
     }
 }

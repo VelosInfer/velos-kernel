@@ -51,6 +51,24 @@ unsafe extern "C" {
         comm: NcclComm,
         stream: *mut c_void,
     ) -> i32;
+    fn ncclSend(
+        sendbuff: *const c_void,
+        count: usize,
+        datatype: i32,
+        peer: i32,
+        comm: NcclComm,
+        stream: *mut c_void,
+    ) -> i32;
+    fn ncclRecv(
+        recvbuff: *mut c_void,
+        count: usize,
+        datatype: i32,
+        peer: i32,
+        comm: NcclComm,
+        stream: *mut c_void,
+    ) -> i32;
+    fn ncclGroupStart() -> i32;
+    fn ncclGroupEnd() -> i32;
     fn ncclCommDestroy(comm: NcclComm) -> i32;
     fn ncclGetErrorString(result: i32) -> *const c_char;
 }
@@ -89,6 +107,12 @@ fn dtype_code(dtype: DType) -> Option<i32> {
         DType::F64 => Some(8),  // ncclFloat64
         _ => None,
     }
+}
+
+/// Whether NCCL can carry `dtype`, so a launch site can reject it *before*
+/// opening a group rather than mid-group (see [`crate::ffi::nccl::group_start`]).
+pub(crate) fn supported_dtype(dtype: DType) -> bool {
+    dtype_code(dtype).is_some()
 }
 
 /// Maps [`ReduceOp`] onto NCCL's `ncclRedOp_t`.
@@ -232,6 +256,76 @@ pub(crate) fn all_reduce(
             comm.comm,
             stream as *mut c_void,
         )
+    };
+    check_nccl(op, status)
+}
+
+/// Opens a group: every NCCL call between this and [`group_end`] is aggregated
+/// into a single submission at `group_end`, and paired [`send`]/[`recv`] are
+/// scheduled together instead of each blocking on the other. Group state is
+/// thread-local, so this must be balanced by a [`group_end`] on the same thread.
+pub(crate) fn group_start(op: &'static str) -> Result<()> {
+    // SAFETY: no arguments; only toggles NCCL's thread-local group state.
+    check_nccl(op, unsafe { ncclGroupStart() })
+}
+
+/// Closes the group opened by [`group_start`], enqueuing everything issued in
+/// between as one fused operation. This is where a grouped collective actually
+/// launches, and where an error in any grouped call surfaces.
+pub(crate) fn group_end(op: &'static str) -> Result<()> {
+    // SAFETY: balanced with a preceding `group_start` on this thread.
+    check_nccl(op, unsafe { ncclGroupEnd() })
+}
+
+/// Enqueues a point-to-point send of `count` elements of `dtype` from `buf` to
+/// `peer`. Only well-defined inside a group that also posts `peer`'s matching
+/// [`recv`]; issue it between [`group_start`] and [`group_end`].
+pub(crate) fn send(
+    op: &'static str,
+    comm: &CudaCommunicator,
+    buf: DevicePtr,
+    count: usize,
+    dtype: DType,
+    peer: i32,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{dtype:?} is not a dtype NCCL can send (f16/bf16/f32/f64)"),
+        });
+    };
+    // SAFETY: `buf` is a valid device address for `count` elements of `dtype`;
+    // `comm.comm` is a live communicator; `stream` is this backend's raw stream.
+    let status = unsafe {
+        ncclSend(addr(buf) as *const c_void, count, code, peer, comm.comm, stream as *mut c_void)
+    };
+    check_nccl(op, status)
+}
+
+/// Enqueues a point-to-point receive of `count` elements of `dtype` into `buf`
+/// from `peer`, the mirror of [`send`]. Issue it inside the same group as the
+/// peer's send.
+pub(crate) fn recv(
+    op: &'static str,
+    comm: &CudaCommunicator,
+    buf: DevicePtr,
+    count: usize,
+    dtype: DType,
+    peer: i32,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{dtype:?} is not a dtype NCCL can receive (f16/bf16/f32/f64)"),
+        });
+    };
+    // SAFETY: `buf` is a valid writable device address for `count` elements of
+    // `dtype`; `comm.comm` is a live communicator; `stream` is this backend's raw
+    // stream.
+    let status = unsafe {
+        ncclRecv(addr(buf) as *mut c_void, count, code, peer, comm.comm, stream as *mut c_void)
     };
     check_nccl(op, status)
 }
