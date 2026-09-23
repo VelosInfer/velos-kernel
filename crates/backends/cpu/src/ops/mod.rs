@@ -12,6 +12,8 @@
 //! example. `matmul.rs` and `attention.rs` are single scalar references.
 
 mod attention;
+mod collective;
+mod elementwise;
 mod matmul;
 mod norm;
 

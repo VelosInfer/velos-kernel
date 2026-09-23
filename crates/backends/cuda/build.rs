@@ -10,7 +10,9 @@ use std::path::PathBuf;
 
 fn main() {
     link_flashinfer();
+    link_velos_kernels();
     link_deepgemm();
+    link_nccl();
 }
 
 /// Links the offline-compiled FlashInfer attention archive under the
@@ -59,6 +61,55 @@ fn link_flashinfer() {
     // The wrapper is CUDA C++: it needs the C++ runtime and the CUDA runtime.
     // This is why the dependency is quarantined behind the `flashinfer` feature —
     // the default `cuda` build stays dlopen-only / zero-toolkit.
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    link_cuda_runtime_dir();
+}
+
+/// Links the offline-compiled Velos hand-written kernels archive under the
+/// `velos_kernels` feature.
+///
+/// Same offline-AOT model as flashinfer, but our own kernels
+/// (`csrc/velos_kernels.cu`, currently the vectorised elementwise add). It needs
+/// none of FlashInfer's include tree, so its build is a plain seconds-long nvcc
+/// compile — kept independent of the `flashinfer` feature on purpose.
+fn link_velos_kernels() {
+    if std::env::var_os("CARGO_FEATURE_VELOS_KERNELS").is_none() {
+        return;
+    }
+
+    let arch = std::env::var("VELOS_KERNELS_ARCH").unwrap_or_else(|_| "sm90".to_string());
+
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let prebuilt_dir = std::env::var_os("VELOS_KERNELS_PREBUILT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("prebuilt").join(&arch));
+
+    let lib = prebuilt_dir.join("libvelos_kernels.a");
+    // Per-feature stamp (see link_flashinfer): its own file so alternating builds
+    // between features don't thrash each other's cache.
+    let stamp = prebuilt_dir.join("stamp.velos_kernels.txt");
+
+    println!("cargo:rerun-if-changed={}", stamp.display());
+    println!("cargo:rerun-if-env-changed=VELOS_KERNELS_PREBUILT_DIR");
+    println!("cargo:rerun-if-env-changed=VELOS_KERNELS_ARCH");
+
+    if !lib.exists() {
+        panic!(
+            "\n\
+             velos_kernels feature is on but the prebuilt library is missing:\n  \
+             {}\n\n\
+             Build it once (needs the CUDA toolkit only — no submodules):\n  \
+             ./scripts/build_velos_kernels.sh {arch}\n\n\
+             It caches the result under prebuilt/{arch}/ and is skipped on later\n\
+             builds. `cargo clean` does not remove it.\n",
+            lib.display()
+        );
+    }
+
+    println!("cargo:rustc-link-search=native={}", prebuilt_dir.display());
+    println!("cargo:rustc-link-lib=static=velos_kernels");
+    // CUDA C++: needs the C++ runtime and the CUDA runtime, same as flashinfer.
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=cudart");
     link_cuda_runtime_dir();
@@ -122,6 +173,67 @@ fn link_deepgemm() {
     // not cudart — so the driver library must be linked too.
     println!("cargo:rustc-link-lib=dylib=cuda");
     link_cuda_runtime_dir();
+}
+
+/// Links NCCL for the `nccl` (Collective) feature.
+///
+/// Unlike flashinfer / deepgemm there is no offline nvcc archive: NCCL ships a
+/// plain C ABI in `libnccl.so.2`, so this just points the linker at it. Two
+/// paths:
+///
+/// * **default — the system package** (`libnccl2` + `libnccl-dev`, e.g. from
+///   NVIDIA's CUDA apt repo). It installs into the linker's standard search
+///   path, registers with ldconfig, and ships a bare `libnccl.so` symlink, so a
+///   plain `-lnccl` resolves at link time and the loader finds the runtime on
+///   its own — no search path, no rpath.
+/// * **override — `NCCL_LIB_DIR` / `NCCL_HOME`** for a pip wheel or a custom
+///   prefix. Those layouts ship only the versioned SONAME `libnccl.so.2` (no
+///   bare `.so`) and sit outside the default search path, so it is linked
+///   verbatim and its directory is baked into the rpath so it loads without
+///   `LD_LIBRARY_PATH`.
+fn link_nccl() {
+    if std::env::var_os("CARGO_FEATURE_NCCL").is_none() {
+        return;
+    }
+
+    println!("cargo:rerun-if-env-changed=NCCL_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=NCCL_HOME");
+
+    // Explicit override: a pip wheel or a non-standard prefix. `NCCL_HOME`
+    // points at a prefix with `lib/` under it.
+    let override_dir = std::env::var_os("NCCL_LIB_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("NCCL_HOME").map(|h| PathBuf::from(h).join("lib")));
+
+    let Some(lib_dir) = override_dir else {
+        // Default: the system package, on the standard search path and in
+        // ldconfig, with a bare `libnccl.so`. Plain link, nothing to bake.
+        println!("cargo:rustc-link-lib=dylib=nccl");
+        return;
+    };
+
+    let lib = lib_dir.join("libnccl.so.2");
+    if !lib.exists() {
+        panic!(
+            "\n\
+             nccl feature is on and NCCL_LIB_DIR/NCCL_HOME is set, but\n  \
+             {}\n\
+             does not exist.\n\n\
+             Point the build at your NCCL install:\n  \
+             NCCL_LIB_DIR=/path/to/nccl/lib   (dir containing libnccl.so.2), or\n  \
+             NCCL_HOME=/path/to/nccl          (prefix with lib/ under it)\n\n\
+             Or unset both to link the system package (libnccl2 + libnccl-dev).\n",
+            lib.display()
+        );
+    }
+
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    // Verbatim: the wheel ships only the SONAME `libnccl.so.2`, so the usual
+    // `-lnccl` (which looks for `libnccl.so`) would not resolve.
+    println!("cargo:rustc-link-lib=dylib:+verbatim=libnccl.so.2");
+    // Bake the directory into the rpath so the versioned .so.2 loads at run time
+    // without the caller setting LD_LIBRARY_PATH.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }
 
 /// Adds the CUDA runtime library directory to the link search path, from

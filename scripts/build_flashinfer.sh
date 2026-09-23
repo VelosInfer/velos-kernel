@@ -5,9 +5,13 @@
 #   * no artifact  -> compile from scratch, then cache it
 #   * artifact up to date -> skip entirely and reuse
 #
-# "Up to date" = the cached stamp matches (flashinfer commit, arch, cuda version).
-# Bump the submodule, change arch, or change CUDA and it recompiles; otherwise
-# it is a no-op. Kept out of build.rs on purpose: nvcc here can take minutes and
+# "Up to date" = the cached stamp matches (flashinfer commit, cutlass commit,
+# arch, cuda version, and a hash of the shim source itself). Bump the submodule,
+# change arch, change CUDA, or edit the .cu shim and it recompiles; otherwise it
+# is a no-op. Hashing the shim matters because adding a symbol to it (e.g. the
+# norm/add wrappers alongside the attention one) changes neither submodule SHA,
+# so without the source hash a stale archive would silently miss the new symbols
+# at link time. Kept out of build.rs on purpose: nvcc here can take minutes and
 # needs the toolkit, so it must be an explicit step, not a side effect of
 # `cargo build`.
 #
@@ -71,11 +75,15 @@ if ! CCCL_ROOT="$(find_cccl)"; then
 fi
 echo ">> using CCCL at $CCCL_ROOT"
 
-# 2. Compute the stamp that identifies this exact build input.
+# 2. Compute the stamp that identifies this exact build input. The shim source
+#    is hashed alongside the submodule SHAs so that editing the .cu (adding the
+#    norm/add symbols, say) invalidates the cache even though no submodule moved
+#    — mirrors build_deepgemm.sh's `src=` component.
 FI_SHA="$(git -C "$FI_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUT_SHA="$(git -C "$CUT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)"
-WANT="flashinfer=$FI_SHA cutlass=$CUT_SHA arch=$ARCH cuda=$CUDA_VER"
+SRC_HASH="$(sha1sum "$CSRC" | cut -c1-12)"
+WANT="flashinfer=$FI_SHA cutlass=$CUT_SHA arch=$ARCH cuda=$CUDA_VER src=$SRC_HASH"
 
 # 3. Skip if the cached artifact already matches.
 if [ -f "$LIB" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ]; then

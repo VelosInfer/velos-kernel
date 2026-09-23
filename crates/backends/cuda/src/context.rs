@@ -66,18 +66,28 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 
 /// Capability report: exactly what `ops/` implements today — and no more.
 ///
-/// `Norm` is absent because `rms_norm` is still an `Unsupported` stub, and
-/// claiming a group we cannot run would turn a start-up config error into a
-/// mid-inference failure (`Capabilities` docs). `Attention` appears **only under
-/// the `flashinfer` feature** and `Matmul` **only under the `deepgemm`
-/// feature** — each is exactly when the nvcc-compiled kernel is linked in and
-/// the group stops being a stub. The per-launch dtype/head_dim/shape limits
-/// those kernels carry are `UnsupportedConfig` matters, not group absence.
+/// Each group appears **only under the feature that links its kernel in**, which
+/// is exactly when the group stops being an `Unsupported` stub — claiming a
+/// group we cannot run would turn a start-up config error into a mid-inference
+/// failure (`Capabilities` docs):
+///
+/// - `Attention` under `flashinfer` (paged-prefill full-attention);
+/// - `Norm` under `flashinfer` (RMSNorm / GemmaRMSNorm wrap FlashInfer's norm);
+/// - `Elementwise` under `velos_kernels` — our own hand-written vectorised add,
+///   which lives in its own archive rather than FlashInfer's;
+/// - `Matmul` under `deepgemm` (m-grouped FP8 GEMM);
+/// - `Collective` under `nccl` (`all_reduce`), which is also the only build that
+///   returns a [`CommProvider`](hal_api::ops::collective::CommProvider) from
+///   [`comm_provider`](DeviceContext::comm_provider).
+///
+/// The per-launch dtype/head_dim/shape limits those kernels carry are
+/// `UnsupportedConfig` matters, not group absence.
 ///
 /// Under `deepgemm` the report also grows the FP8 e4m3 storage/compute dtype and
-/// the `128×128` block-scale quant scheme the grouped GEMM consumes, and a
-/// `Matmul` → contiguous (K-major) layout requirement so the engine normalises
-/// operands up front rather than hitting a per-launch rejection.
+/// the `128×128` block-scale quant scheme the grouped GEMM consumes, and the
+/// contiguous-layout requirements (Matmul K-major; norm/elementwise contiguous
+/// rows) so the engine normalises operands up front rather than hitting a
+/// per-launch rejection.
 ///
 /// The two optional-feature flags are passed in rather than hard-coded: both
 /// depend on what this particular device and driver support, probed in
@@ -85,17 +95,29 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilities {
     // `cfg!` keeps both arms compiled, so these stay plain conditional values.
     let mut op_groups = Vec::new();
+    let mut layout_requirements = Vec::new();
     if cfg!(feature = "flashinfer") {
         op_groups.push(OpGroup::Attention);
+        op_groups.push(OpGroup::Norm);
+        // FlashInfer's norm assumes contiguous rows.
+        layout_requirements.push((OpGroup::Norm, LayoutRequirement::Contiguous));
+    }
+    if cfg!(feature = "velos_kernels") {
+        // Our own hand-written vectorised add (its own archive, independent of
+        // flashinfer); it assumes contiguous rows.
+        op_groups.push(OpGroup::Elementwise);
+        layout_requirements.push((OpGroup::Elementwise, LayoutRequirement::Contiguous));
     }
     if cfg!(feature = "deepgemm") {
         op_groups.push(OpGroup::Matmul);
+    }
+    if cfg!(feature = "nccl") {
+        op_groups.push(OpGroup::Collective);
     }
 
     let mut storage_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
     let mut compute_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
     let mut quant_schemes = Vec::new();
-    let mut layout_requirements = Vec::new();
     if cfg!(feature = "deepgemm") {
         storage_dtypes.push(DType::F8E4M3);
         compute_dtypes.push(DType::F8E4M3);
@@ -177,6 +199,9 @@ pub(crate) struct CudaCtx {
     vmem: Option<CudaVirtualMemory>,
     /// `None` when the driver predates green contexts.
     partitioning: Option<CudaRootPartition>,
+    /// Communicator bootstrap for collectives; present only under `nccl`.
+    #[cfg(feature = "nccl")]
+    comm_provider: crate::ffi::nccl::CudaCommProvider,
 }
 
 impl CudaCtx {
@@ -227,6 +252,8 @@ impl CudaCtx {
             priorities,
             vmem,
             partitioning,
+            #[cfg(feature = "nccl")]
+            comm_provider: crate::ffi::nccl::CudaCommProvider::new(ctx.clone()),
             ctx,
         })
     }
@@ -269,6 +296,16 @@ impl DeviceContext for CudaCtx {
     }
     fn kernels(&self) -> &dyn Kernels {
         &self.kernels
+    }
+    fn comm_provider(&self) -> Option<&dyn hal_api::ops::collective::CommProvider> {
+        #[cfg(feature = "nccl")]
+        {
+            Some(&self.comm_provider)
+        }
+        #[cfg(not(feature = "nccl"))]
+        {
+            None
+        }
     }
     fn as_any(&self) -> &dyn Any {
         self

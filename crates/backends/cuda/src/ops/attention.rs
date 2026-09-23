@@ -1,6 +1,6 @@
 //! `Attention` group: CUDA launch sites.
 //!
-//! Wired to the FlashInfer FFI (`crate::flashinfer`) under the `flashinfer`
+//! Wired to the FlashInfer FFI (`crate::ffi::flashinfer`) under the `flashinfer`
 //! feature — the paged-prefill full-attention path: bf16, `head_dim == 256`,
 //! GQA, causal or non-causal, chunked prefill + paged KV + mixed prefill/decode
 //! in one batch. Without the feature (so without the nvcc-compiled artifact
@@ -20,21 +20,7 @@ use super::CudaKernels;
 use crate::BACKEND_NAME;
 
 #[cfg(feature = "flashinfer")]
-use crate::stream::CudaStreamHandle;
-
-/// Recovers this backend's raw `CUstream` from the launch context, so it can be
-/// handed to the FlashInfer FFI.
-#[cfg(feature = "flashinfer")]
-fn raw_stream(op: &'static str, lc: &LaunchCtx<'_>) -> Result<cudarc::driver::sys::CUstream> {
-    lc.stream
-        .as_any()
-        .downcast_ref::<CudaStreamHandle>()
-        .map(CudaStreamHandle::raw)
-        .ok_or(KernelError::ForeignHandle {
-            op,
-            backend: BACKEND_NAME,
-        })
-}
+use super::raw_stream;
 
 impl AttentionOps for CudaKernels {
     fn prepare_paged_prefill_workspace_size(
@@ -45,7 +31,7 @@ impl AttentionOps for CudaKernels {
         const OP: &str = "prepare_paged_prefill_workspace_size";
         #[cfg(feature = "flashinfer")]
         {
-            crate::flashinfer::workspace_size(
+            crate::ffi::flashinfer::workspace_size(
                 OP,
                 shape,
                 ragged.qo_indptr_host,
@@ -73,7 +59,7 @@ impl AttentionOps for CudaKernels {
         #[cfg(feature = "flashinfer")]
         {
             let stream = raw_stream(OP, lc)?;
-            let plan = crate::flashinfer::plan(
+            let plan = crate::ffi::flashinfer::plan(
                 OP,
                 shape,
                 ragged.qo_indptr_host,
@@ -107,13 +93,13 @@ impl AttentionOps for CudaKernels {
         {
             let plan = prepared
                 .as_any()
-                .downcast_ref::<crate::flashinfer::CudaPrefillPlan>()
+                .downcast_ref::<crate::ffi::flashinfer::CudaPrefillPlan>()
                 .ok_or(KernelError::ForeignHandle {
                     op: OP,
                     backend: BACKEND_NAME,
                 })?;
             let stream = raw_stream(OP, lc)?;
-            crate::flashinfer::run(OP, plan, shape, ragged, data, ws, stream)?;
+            crate::ffi::flashinfer::run(OP, plan, shape, ragged, data, ws, stream)?;
             Ok(LaunchInfo::default())
         }
         #[cfg(not(feature = "flashinfer"))]

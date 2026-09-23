@@ -1,0 +1,24 @@
+# Repo-local cargo aliases for the GPU feature set.
+#
+# The CUDA backend's four kernel features (velos_kernels / flashinfer / deepgemm
+# / nccl) are OFF by default on purpose: a plain `cargo build` must stay
+# zero-toolkit and buildable on any host (macOS, CI without a CUDA toolkit), so
+# they can't be `default = [...]`. These aliases are the ergonomic substitute —
+# opt-in per invocation, so they never change what `cargo build` / `cargo test`
+# do for CI, but on the GPU host you type one word instead of the full
+# --features list.
+#
+#   cargo bgpu                     # build everything with all GPU kernels
+#   cargo bgpu -p hal_api_cuda     # just the CUDA backend
+#   cargo tgpu                     # test all ops (CPU + every CUDA leg)
+#   cargo tgpu --test elementwise_add
+#   cargo cgpu                     # fast check, no codegen
+#
+# Prereq (same as typing the features by hand): the offline archives must exist
+# — ./scripts/build_{velos_kernels,flashinfer,deepgemm}.sh sm90 — and, for tgpu
+# of collective_all_reduce, multiple visible GPUs. build.rs panics with the
+# exact script to run if an archive is missing.
+[alias]
+bgpu = "build --features velos_kernels,flashinfer,deepgemm,nccl"
+tgpu = "test --features velos_kernels,flashinfer,deepgemm,nccl"
+cgpu = "check --features velos_kernels,flashinfer,deepgemm,nccl"

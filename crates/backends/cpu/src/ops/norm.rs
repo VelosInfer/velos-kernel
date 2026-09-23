@@ -17,6 +17,7 @@
 //! numerics beyond the op's tolerance is a different op, not a variant; the
 //! unit tests below hold every variant to the scalar oracle.
 
+use hal_api::device::DeviceId;
 use hal_api::dtype::DType;
 use hal_api::element::Element;
 use hal_api::error::{KernelError, Result};
@@ -78,6 +79,78 @@ const NEON_F32: Variant<RmsNormKey, RmsNormFn> = Variant {
     kernel: rms_norm_neon,
 };
 
+/// Gemma-style variants: same key and signature, scalar-only (the CPU backend
+/// is the reference oracle, so the fast NEON path is not duplicated here).
+static GEMMA_RMS_NORM: VariantSet<RmsNormKey, RmsNormFn> = VariantSet {
+    op: "gemma_rms_norm",
+    candidates: &[
+        gemma_scalar_variant::<f32>("scalar_f32"),
+        gemma_scalar_variant::<hal_api::element::f16>("scalar_f16"),
+        gemma_scalar_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+/// One generic-scalar Gemma registration for element type `E`.
+const fn gemma_scalar_variant<E: Element>(name: &'static str) -> Variant<RmsNormKey, RmsNormFn> {
+    fn usable<E: Element>(k: &RmsNormKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant {
+        name,
+        usable: usable::<E>,
+        kernel: gemma_rms_norm_scalar::<E>,
+    }
+}
+
+/// Shared operand validation for the norm family. Returns `(rows, hidden)` on
+/// success. Both `rms_norm` and `gemma_rms_norm` have the identical operand
+/// contract (`input`/`out` same shape, `weight` == `[hidden]`, one dtype,
+/// contiguous, same device), so the checks live here once.
+fn validate_norm(
+    op: &'static str,
+    device: DeviceId,
+    out: &TensorMut<'_>,
+    input: &TensorRef<'_>,
+    weight: &TensorRef<'_>,
+) -> Result<(usize, usize)> {
+    check_operands(
+        op,
+        device,
+        &[
+            Operand { desc: &input.desc, device: input.device },
+            Operand { desc: &out.desc, device: out.device },
+            Operand { desc: &weight.desc, device: weight.device },
+        ],
+    )?;
+    let rank = input.desc.shape.rank as usize;
+    if rank == 0 {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: "input must have rank >= 1".into(),
+        });
+    }
+    let hidden = input.desc.shape.dims[rank - 1];
+    if weight.desc.shape.rank != 1 || weight.desc.shape.dims[0] != hidden {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("weight [{hidden}]"),
+            actual: format!("{:?}", &weight.desc.shape.dims[..weight.desc.shape.rank as usize]),
+        });
+    }
+    if out.desc.shape != input.desc.shape {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("{:?}", &input.desc.shape.dims[..rank]),
+            actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
+        });
+    }
+    let rows: usize = input.desc.shape.dims[..rank - 1]
+        .iter()
+        .product::<usize>()
+        .max(1);
+    Ok((rows, hidden))
+}
+
 impl NormOps for CpuKernels {
     fn rms_norm(
         &self,
@@ -89,54 +162,42 @@ impl NormOps for CpuKernels {
     ) -> Result<LaunchInfo> {
         const OP: &str = "rms_norm";
 
-        check_operands(
-            OP,
-            self.device,
-            &[
-                Operand { desc: &input.desc, device: input.device },
-                Operand { desc: &out.desc, device: out.device },
-                Operand { desc: &weight.desc, device: weight.device },
-            ],
-        )?;
-        let rank = input.desc.shape.rank as usize;
-        if rank == 0 {
-            return Err(KernelError::InvalidArgument {
-                op: OP,
-                detail: "input must have rank >= 1".into(),
-            });
-        }
-        let hidden = input.desc.shape.dims[rank - 1];
-        if weight.desc.shape.rank != 1 || weight.desc.shape.dims[0] != hidden {
-            return Err(KernelError::ShapeMismatch {
-                op: OP,
-                expected: format!("weight [{hidden}]"),
-                actual: format!(
-                    "{:?}",
-                    &weight.desc.shape.dims[..weight.desc.shape.rank as usize]
-                ),
-            });
-        }
-        if out.desc.shape != input.desc.shape {
-            return Err(KernelError::ShapeMismatch {
-                op: OP,
-                expected: format!("{:?}", &input.desc.shape.dims[..rank]),
-                actual: format!(
-                    "{:?}",
-                    &out.desc.shape.dims[..out.desc.shape.rank as usize]
-                ),
-            });
-        }
-
-        let rows: usize = input.desc.shape.dims[..rank - 1]
-            .iter()
-            .product::<usize>()
-            .max(1);
+        let (rows, hidden) = validate_norm(OP, self.device, &out, &input, &weight)?;
         // (dtype, hidden)-keyed table lookup; the winner runs immediately.
         let key = RmsNormKey {
             dtype: input.desc.dtype,
             hidden,
         };
         let variant = RMS_NORM.select(&key)?;
+        unsafe {
+            (variant.kernel)(
+                host_ptr(out.ptr),
+                host_ptr(input.ptr),
+                host_ptr(weight.ptr),
+                rows,
+                hidden,
+                eps,
+            )
+        }
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
+
+    fn gemma_rms_norm(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "gemma_rms_norm";
+
+        let (rows, hidden) = validate_norm(OP, self.device, &out, &input, &weight)?;
+        let key = RmsNormKey {
+            dtype: input.desc.dtype,
+            hidden,
+        };
+        let variant = GEMMA_RMS_NORM.select(&key)?;
         unsafe {
             (variant.kernel)(
                 host_ptr(out.ptr),
@@ -175,6 +236,32 @@ unsafe fn rms_norm_scalar<E: Element>(y: *mut u8, x: *const u8, w: *const u8, ro
             let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
             for i in 0..hidden {
                 let v = (*row_in.add(i)).to_f32() * inv_rms * (*w.add(i)).to_f32();
+                *row_out.add(i) = E::from_f32(v);
+            }
+        }
+    }
+}
+
+/// Gemma-style reference variant: identical to [`rms_norm_scalar`] but with the
+/// zero-centred weight `(1 + w)`, formed in f32 before the multiply
+/// (`Qwen3NextRMSNorm` / Gemma). Same f32-accumulation and exact-aliasing
+/// contract; the semantics oracle for the CUDA `gemma_rms_norm`.
+unsafe fn gemma_rms_norm_scalar<E: Element>(y: *mut u8, x: *const u8, w: *const u8, rows: usize, hidden: usize, eps: f32) {
+    unsafe {
+        let x = x as *const E;
+        let w = w as *const E;
+        let y = y as *mut E;
+        for r in 0..rows {
+            let row_in = x.add(r * hidden);
+            let row_out = y.add(r * hidden);
+            let mut sum_sq = 0.0f32; // f32 accumulation is part of the op contract
+            for i in 0..hidden {
+                let v = (*row_in.add(i)).to_f32();
+                sum_sq += v * v;
+            }
+            let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
+            for i in 0..hidden {
+                let v = (*row_in.add(i)).to_f32() * inv_rms * (1.0 + (*w.add(i)).to_f32());
                 *row_out.add(i) = E::from_f32(v);
             }
         }
@@ -317,5 +404,64 @@ mod tests {
         check_dtype::<f32>(1e-6); // scalar exact; neon within fma/reduction-order noise
         check_dtype::<f16>(0.0); // single scalar variant: bit-exact vs reference
         check_dtype::<bf16>(0.0);
+    }
+
+    /// Gemma reference: RMSNorm with the zero-centred `(1 + w)` weight.
+    fn gemma_reference<E: Element>(x: &[E], w: &[E], rows: usize, hidden: usize, eps: f32) -> Vec<E> {
+        let mut out = Vec::with_capacity(rows * hidden);
+        for r in 0..rows {
+            let row = &x[r * hidden..(r + 1) * hidden];
+            let sum_sq: f32 = row.iter().map(|v| v.to_f32() * v.to_f32()).sum();
+            let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
+            for i in 0..hidden {
+                out.push(E::from_f32(row[i].to_f32() * inv_rms * (1.0 + w[i].to_f32())));
+            }
+        }
+        out
+    }
+
+    fn check_gemma_dtype<E: Element + PartialEq + std::fmt::Debug>(tol: f32) {
+        const ROWS: usize = 3;
+        for hidden in [1usize, 3, 4, 7, 8, 64, 100] {
+            let x: Vec<E> = (0..ROWS * hidden)
+                .map(|i| E::from_f32((i as f32 * 0.7).sin() * 2.0))
+                .collect();
+            // Small weights so `1 + w` stays near 1, the Gemma-trained regime.
+            let w: Vec<E> = (0..hidden)
+                .map(|i| E::from_f32(i as f32 * 0.01 - 0.3))
+                .collect();
+            let expected = gemma_reference::<E>(&x, &w, ROWS, hidden, 1e-6);
+
+            let key = RmsNormKey { dtype: E::DTYPE, hidden };
+            for v in GEMMA_RMS_NORM.candidates.iter().filter(|v| (v.usable)(&key)) {
+                let mut got = vec![E::from_f32(0.0); ROWS * hidden];
+                unsafe {
+                    (v.kernel)(
+                        got.as_mut_ptr() as *mut u8,
+                        x.as_ptr() as *const u8,
+                        w.as_ptr() as *const u8,
+                        ROWS,
+                        hidden,
+                        1e-6,
+                    );
+                }
+                for (a, b) in got.iter().zip(&expected) {
+                    let diff = (a.to_f32() - b.to_f32()).abs();
+                    assert!(
+                        diff <= tol,
+                        "gemma variant `{}` deviates from {:?} oracle at hidden={hidden}: {a:?} vs {b:?}",
+                        v.name,
+                        E::DTYPE,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gemma_variants_agree_with_oracle_per_dtype() {
+        check_gemma_dtype::<f32>(0.0);
+        check_gemma_dtype::<f16>(0.0);
+        check_gemma_dtype::<bf16>(0.0);
     }
 }

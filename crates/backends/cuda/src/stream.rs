@@ -252,11 +252,16 @@ impl CudaStreamHandle {
     }
 
     /// The underlying `CUstream`, for handing to a vendor library (e.g. the
-    /// FlashInfer or DeepGEMM FFI) that takes a raw stream. Valid for as long as
-    /// `self` is.
+    /// FlashInfer, DeepGEMM or NCCL FFI) or our own kernels (velos_kernels) that
+    /// take a raw stream. Valid for as long as `self` is.
     #[cfg_attr(
-        not(any(feature = "flashinfer", feature = "deepgemm")),
-        expect(dead_code, reason = "only the flashinfer/deepgemm FFI consumes the raw stream today")
+        not(any(
+            feature = "flashinfer",
+            feature = "deepgemm",
+            feature = "nccl",
+            feature = "velos_kernels"
+        )),
+        expect(dead_code, reason = "only the flashinfer/deepgemm/nccl/velos_kernels FFI consumes the raw stream today")
     )]
     pub(crate) fn raw(&self) -> sys::CUstream {
         self.raw

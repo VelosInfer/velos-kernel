@@ -44,12 +44,26 @@ cuda = ["dep:cudarc"]
 # it pulls in cudart + libstdc++. Default builds never touch nvcc.
 flashinfer = ["cuda"]
 
+# Link our own hand-written CUDA kernels (currently the vectorised elementwise
+# `add`) via their FFI wrapper. Deliberately separate from `flashinfer`: these
+# are OUR kernels, in their own translation unit / archive
+# (scripts/build_velos_kernels.sh -> libvelos_kernels.a), carrying none of
+# FlashInfer's include tree, so the build is a seconds-long plain nvcc compile.
+# Same offline-AOT / zero-toolkit-default rules as flashinfer.
+velos_kernels = ["cuda"]
+
 # Link the DeepGEMM SM90 grouped FP8 GEMM kernels via our FFI wrapper. Same
 # offline-AOT model as `flashinfer`: scripts/build_deepgemm.sh drives DeepGEMM's
 # own JIT at build time to enumerate + compile the per-config kernel variants
 # into a static archive, which this feature links (pulling in cudart +
 # libstdc++). Default builds never touch nvcc or the DeepGEMM toolchain.
 deepgemm = ["cuda"]
+
+# Link NCCL for the Collective op group (`all_reduce`). Unlike flashinfer /
+# deepgemm there is no offline nvcc step — NCCL ships a plain C ABI, so this just
+# links `libnccl.so.2` (build.rs finds the pip-installed lib). Off by default:
+# it pulls in the NCCL shared library and only matters for multi-GPU (TP) runs.
+nccl = ["cuda"]
 
 # Plumbing smoke test — runs on a real GPU host, compiles anywhere with the
 # feature. Harmless (prints "no device") when no CUDA device is present.

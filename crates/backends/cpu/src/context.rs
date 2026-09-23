@@ -36,8 +36,10 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 
 /// Capability report: exactly what `ops/` implements today, nothing more.
 /// Every group added under `ops/` must be added here in the same change.
-/// `Norm`, `Matmul` and `Attention` are all scalar reference implementations
-/// (see their `ops/*.rs` module docs) — correct, not fast, usable on any host.
+/// `Norm`, `Matmul`, `Attention` and `Elementwise` are all scalar reference
+/// implementations (see their `ops/*.rs` module docs) — correct, not fast,
+/// usable on any host. `Collective` is deliberately absent: the CPU reference
+/// is single-device, so `ops/collective.rs` returns `Unsupported`.
 fn capabilities() -> Capabilities {
     Capabilities {
         // F8E4M3 is the packed storage of the `Matmul` group's FP8 operands.
@@ -51,12 +53,18 @@ fn capabilities() -> Capabilities {
         max_rank: MAX_RANK as u8,
         strided_operands: false,
         broadcasting: false,
-        op_groups: vec![OpGroup::Norm, OpGroup::Matmul, OpGroup::Attention],
+        op_groups: vec![
+            OpGroup::Norm,
+            OpGroup::Matmul,
+            OpGroup::Attention,
+            OpGroup::Elementwise,
+        ],
         features: FeatureSet::default(), // inline execution: no concurrency features
         layout_requirements: vec![
             (OpGroup::Norm, LayoutRequirement::Contiguous),
             (OpGroup::Matmul, LayoutRequirement::Contiguous),
             (OpGroup::Attention, LayoutRequirement::Contiguous),
+            (OpGroup::Elementwise, LayoutRequirement::Contiguous),
         ],
     }
 }

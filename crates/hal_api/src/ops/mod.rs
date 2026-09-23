@@ -16,5 +16,7 @@
 //! roadmap in `docs/design/kernel-api.md` §10.
 
 pub mod attention;
+pub mod collective;
+pub mod elementwise;
 pub mod matmul;
 pub mod norm;

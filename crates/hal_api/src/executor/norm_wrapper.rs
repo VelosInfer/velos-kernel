@@ -29,4 +29,25 @@ impl Executor {
                 .rms_norm(out, input, weight, eps, &self.launch_ctx())
         })
     }
+
+    /// Forwards to
+    /// [`NormOps::gemma_rms_norm`](crate::ops::norm::NormOps::gemma_rms_norm)
+    /// on the bound stream and workspace.
+    pub fn gemma_rms_norm(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "input", desc: input.desc },
+            Operand { name: "weight", desc: weight.desc },
+        ];
+        self.intercept("gemma_rms_norm", &operands, || {
+            self.kernels()
+                .gemma_rms_norm(out, input, weight, eps, &self.launch_ctx())
+        })
+    }
 }

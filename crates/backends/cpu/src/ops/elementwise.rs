@@ -1,0 +1,193 @@
+//! `Elementwise` group: dtype-generic reference `add`.
+//!
+//! Same two mechanisms as [`norm`](super::norm): [`add_scalar`] is written
+//! once, generic over [`Element`], accumulating in f32 per the op contract;
+//! dispatch is a pure table lookup on the element type (`add` is a plain
+//! element map, so the innermost extent is irrelevant to selection). Adding a
+//! dtype is one `scalar_variant::<T>()` line.
+//!
+//! The single scalar variant per dtype is the semantics oracle for the fast
+//! backends: f32 accumulation, storage-dtype rounding only at the final store,
+//! exact aliasing (`out == a` or `out == b`) allowed by the contract.
+
+use hal_api::dtype::DType;
+use hal_api::element::Element;
+use hal_api::error::{KernelError, Result};
+use hal_api::ops::elementwise::ElementwiseOps;
+use hal_api::stream::{LaunchCtx, LaunchInfo};
+use hal_api::tensor::{TensorMut, TensorRef};
+use hal_api::variant::{Variant, VariantSet};
+
+use super::{check_operands, host_ptr, CpuKernels, Operand};
+
+/// Selection key: element type only. `add` is a pure element-wise map, so the
+/// element count never changes which variant is correct.
+struct AddKey {
+    dtype: DType,
+}
+
+/// Type-erased signature shared by every `add` variant. Byte-typed pointers;
+/// the variant casts to its element type (guaranteed by its `usable`
+/// predicate). Operands are pre-validated and honour the aliasing rules of the
+/// public entry point.
+type AddFn = unsafe fn(y: *mut u8, a: *const u8, b: *const u8, n: usize);
+
+/// Registration point: one generic-scalar monomorphisation per supported dtype.
+static ADD: VariantSet<AddKey, AddFn> = VariantSet {
+    op: "add",
+    candidates: &[
+        scalar_variant::<f32>("scalar_f32"),
+        scalar_variant::<hal_api::element::f16>("scalar_f16"),
+        scalar_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+/// One generic-scalar registration for element type `E`.
+const fn scalar_variant<E: Element>(name: &'static str) -> Variant<AddKey, AddFn> {
+    fn usable<E: Element>(k: &AddKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant {
+        name,
+        usable: usable::<E>,
+        kernel: add_scalar::<E>,
+    }
+}
+
+impl ElementwiseOps for CpuKernels {
+    fn add(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
+        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace needed
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "add";
+
+        check_operands(
+            OP,
+            self.device,
+            &[
+                Operand { desc: &out.desc, device: out.device },
+                Operand { desc: &a.desc, device: a.device },
+                Operand { desc: &b.desc, device: b.device },
+            ],
+        )?;
+        if a.desc.shape != b.desc.shape || out.desc.shape != a.desc.shape {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: format!("{:?}", &a.desc.shape.dims[..a.desc.shape.rank as usize]),
+                actual: format!("{:?}", &b.desc.shape.dims[..b.desc.shape.rank as usize]),
+            });
+        }
+        let n: usize = out.desc.shape.dims[..out.desc.shape.rank as usize]
+            .iter()
+            .product();
+
+        let key = AddKey { dtype: out.desc.dtype };
+        let variant = ADD.select(&key)?;
+        unsafe {
+            (variant.kernel)(host_ptr(out.ptr), host_ptr(a.ptr), host_ptr(b.ptr), n)
+        }
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
+}
+
+// ── variants ────────────────────────────────────────────────────────────────
+
+/// Reference variant, written once for every [`Element`]: widen both operands
+/// to f32, add, round to storage dtype at the store. The semantics oracle.
+///
+/// Exact aliasing (`y == a` or `y == b`) is allowed by the contract; element
+/// `i` is read before it is written, so the in-place residual form is safe.
+unsafe fn add_scalar<E: Element>(y: *mut u8, a: *const u8, b: *const u8, n: usize) {
+    unsafe {
+        let a = a as *const E;
+        let b = b as *const E;
+        let y = y as *mut E;
+        for i in 0..n {
+            let v = (*a.add(i)).to_f32() + (*b.add(i)).to_f32(); // f32 accumulation per the op contract
+            *y.add(i) = E::from_f32(v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hal_api::element::{bf16, f16};
+
+    use super::*;
+
+    fn select_name(dtype: DType) -> Result<&'static str> {
+        ADD.select(&AddKey { dtype }).map(|v| v.name)
+    }
+
+    #[test]
+    fn dispatch_is_keyed_by_dtype() {
+        assert_eq!(select_name(DType::F32).unwrap(), "scalar_f32");
+        assert_eq!(select_name(DType::F16).unwrap(), "scalar_f16");
+        assert_eq!(select_name(DType::Bf16).unwrap(), "scalar_bf16");
+        // Unsupported dtype: no candidate matches, uniform error.
+        assert!(matches!(
+            ADD.select(&AddKey { dtype: DType::F64 }),
+            Err(KernelError::UnsupportedConfig { .. })
+        ));
+    }
+
+    /// Plain-Rust reference: widen to f32, add, round to storage dtype.
+    fn reference<E: Element>(a: &[E], b: &[E]) -> Vec<E> {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| E::from_f32(x.to_f32() + y.to_f32()))
+            .collect()
+    }
+
+    /// Every registered variant usable for `E` must match the reference
+    /// bit-for-bit (same operations, same order).
+    fn check_dtype<E: Element + PartialEq + std::fmt::Debug>() {
+        for n in [1usize, 3, 4, 7, 8, 64, 100] {
+            let a: Vec<E> = (0..n).map(|i| E::from_f32((i as f32 * 0.7).sin() * 2.0)).collect();
+            let b: Vec<E> = (0..n).map(|i| E::from_f32((i as f32 * 0.3).cos() * 1.5)).collect();
+            let expected = reference::<E>(&a, &b);
+
+            let key = AddKey { dtype: E::DTYPE };
+            for v in ADD.candidates.iter().filter(|v| (v.usable)(&key)) {
+                let mut got = vec![E::from_f32(0.0); n];
+                unsafe {
+                    (v.kernel)(
+                        got.as_mut_ptr() as *mut u8,
+                        a.as_ptr() as *const u8,
+                        b.as_ptr() as *const u8,
+                        n,
+                    );
+                }
+                assert_eq!(got, expected, "variant `{}` deviates from {:?} oracle at n={n}", v.name, E::DTYPE);
+            }
+        }
+    }
+
+    #[test]
+    fn variants_agree_with_oracle_per_dtype() {
+        check_dtype::<f32>();
+        check_dtype::<f16>();
+        check_dtype::<bf16>();
+    }
+
+    /// Exact aliasing (`out == a`): the in-place residual form `a = a + b`.
+    #[test]
+    fn in_place_residual_is_correct() {
+        const N: usize = 32;
+        let mut a: Vec<f32> = (0..N).map(|i| i as f32 * 0.5).collect();
+        let b: Vec<f32> = (0..N).map(|i| -(i as f32)).collect();
+        let expected: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        unsafe {
+            add_scalar::<f32>(
+                a.as_mut_ptr() as *mut u8,
+                a.as_ptr() as *const u8,
+                b.as_ptr() as *const u8,
+                N,
+            );
+        }
+        assert_eq!(a, expected);
+    }
+}

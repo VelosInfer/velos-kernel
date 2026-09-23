@@ -16,10 +16,12 @@
 //! # Scope
 //!
 //! This is the **plumbing layer**: discovery, context, allocator, streams,
-//! events — the parts that map cleanly onto cudarc's driver API. The `Norm`
-//! group's `rms_norm` is still a stub, so [`DeviceContext::capabilities`]
-//! honestly reports no op groups; the real kernel (and the matching capability
-//! entry) lands next.
+//! events — the parts that map cleanly onto cudarc's driver API. The operator
+//! groups layer on top behind their own features, each reported by
+//! [`DeviceContext::capabilities`] only when its kernel is actually linked in:
+//! `Attention`/`Norm` under `flashinfer`, `Elementwise` under `velos_kernels`
+//! (our own hand-written add), `Matmul` under `deepgemm`, `Collective` under
+//! `nccl`. A featureless `cuda` build honestly reports no op groups.
 //!
 //! # What cudarc is here for
 //!
@@ -60,22 +62,28 @@
 //! ├── alloc.rs    CudaAllocator: raw cuMemAlloc behind DevicePtr (cuda feature)
 //! ├── vmem.rs     CudaVirtualMemory: VMM reserve/map          (cuda feature)
 //! ├── green.rs    CudaRootPartition: green-context SM splits  (cuda feature)
-//! └── ops/        operator implementations, one file per group
-//!     └── norm.rs   NormOps: rms_norm — stub until the kernel lands
+//! ├── ffi/        raw extern "C" bindings, one file per kernel source,
+//! │   │           each gated on the feature that links its artifact
+//! │   ├── flashinfer.rs  attention + RMSNorm  (flashinfer feature)
+//! │   ├── velos_kernels.rs  our hand-written add (velos_kernels feature)
+//! │   ├── deepgemm.rs      grouped FP8 GEMM   (deepgemm feature)
+//! │   └── nccl.rs          collectives        (nccl feature)
+//! └── ops/        operator trait impls, one file per group; each calls into
+//!     └── norm.rs   the matching `ffi` binding (or a stub when unlinked)
 //! ```
 
 mod ops;
+
+// Raw FFI bindings, one submodule per external kernel source; each is gated on
+// the feature that links its artifact (see `ffi/mod.rs`).
+mod ffi;
 
 #[cfg(feature = "cuda")]
 mod alloc;
 #[cfg(feature = "cuda")]
 mod context;
-#[cfg(feature = "deepgemm")]
-mod deepgemm;
 #[cfg(feature = "cuda")]
 mod error;
-#[cfg(feature = "flashinfer")]
-mod flashinfer;
 #[cfg(feature = "cuda")]
 mod green;
 #[cfg(feature = "cuda")]

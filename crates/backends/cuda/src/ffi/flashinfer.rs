@@ -15,6 +15,7 @@ use core::ffi::c_void;
 use core::ptr;
 
 use cudarc::driver::sys;
+use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::attention::{
     AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape, PagedAttnWorkspace,
@@ -299,3 +300,96 @@ pub(crate) fn run(
 }
 
 
+// ── norm: FlashInfer's RMSNorm / GemmaRMSNorm, plain C ABI ──────────────────
+//
+// The `velos_rmsnorm` / `velos_gemma_rmsnorm` symbols come from the same
+// `csrc/flashinfer_ffi.cu` (they wrap `flashinfer::norm` and so share the
+// FlashInfer include tree). Byte-typed pointers, an `int` dtype selector
+// (0=f32, 1=f16, 2=bf16) and a `cudaError_t`-as-int return, with `-3` meaning
+// "not one of the compiled dtypes". (The hand-written elementwise `add` lives in
+// its own archive — see `crate::ffi::velos_kernels`.)
+
+unsafe extern "C" {
+    fn velos_rmsnorm(
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        batch_size: u32,
+        d: u32,
+        eps: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_gemma_rmsnorm(
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        batch_size: u32,
+        d: u32,
+        eps: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+/// Maps a floating storage dtype to the C ABI's selector, or `None` when the
+/// archive carries no instantiation for it.
+fn dtype_code(dtype: DType) -> Option<i32> {
+    match dtype {
+        DType::F32 => Some(0),
+        DType::F16 => Some(1),
+        DType::Bf16 => Some(2),
+        _ => None,
+    }
+}
+
+/// Maps the norm/add C ABI status onto a [`KernelError`]. `-3` is the shim's
+/// unsupported-dtype sentinel; any other non-zero is a driver error.
+fn check_norm_ffi(op: &'static str, dtype: DType, status: i32) -> Result<()> {
+    match status {
+        0 => Ok(()),
+        -3 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{dtype:?} is not one of the compiled dtypes (f32/f16/bf16)"),
+        }),
+        code => Err(KernelError::Driver {
+            op,
+            code: code as i64,
+            message: "cuda kernel returned a non-zero cudaError_t".into(),
+        }),
+    }
+}
+
+/// Enqueues RMSNorm (`gemma == false`) or GemmaRMSNorm (`gemma == true`) over
+/// `rows` contiguous rows of width `hidden`.
+pub(crate) fn rms_norm(
+    op: &'static str,
+    gemma: bool,
+    out: DevicePtr,
+    input: DevicePtr,
+    weight: DevicePtr,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_norm_ffi(op, dtype, -3);
+    };
+    let ffi = if gemma { velos_gemma_rmsnorm } else { velos_rmsnorm };
+    let status = unsafe {
+        ffi(
+            addr(input) as *const c_void,
+            addr(weight) as *const c_void,
+            addr(out) as *mut c_void,
+            rows as u32,
+            hidden as u32,
+            eps,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_norm_ffi(op, dtype, status)
+}

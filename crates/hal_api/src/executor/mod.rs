@@ -72,6 +72,8 @@
 //! descendant modules.
 
 mod attention_wrapper;
+mod collective_wrapper;
+mod elementwise_wrapper;
 mod matmul_wrapper;
 mod norm_wrapper;
 

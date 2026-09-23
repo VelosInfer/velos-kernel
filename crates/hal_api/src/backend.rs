@@ -107,6 +107,17 @@ pub trait DeviceContext: Send + Sync {
     /// The operation surface.
     fn kernels(&self) -> &dyn Kernels;
 
+    /// Communicator bootstrap for collective operations, when the backend
+    /// reports [`OpGroup::Collective`](crate::device::OpGroup::Collective).
+    ///
+    /// `None` on a context that cannot do collectives (the default): the CPU
+    /// reference backend, or a CUDA build without the NCCL feature. See
+    /// [`CommProvider`](crate::ops::collective::CommProvider) for the bootstrap
+    /// shape.
+    fn comm_provider(&self) -> Option<&dyn crate::ops::collective::CommProvider> {
+        None
+    }
+
     /// Escape hatch for backend-specific downcasting.
     fn as_any(&self) -> &dyn Any;
 }
@@ -128,6 +139,8 @@ pub trait Kernels:
     crate::ops::norm::NormOps
     + crate::ops::attention::AttentionOps
     + crate::ops::matmul::MatmulOps
+    + crate::ops::elementwise::ElementwiseOps
+    + crate::ops::collective::CollectiveOps
     + Send
     + Sync
 {

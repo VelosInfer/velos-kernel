@@ -1,0 +1,90 @@
+//! Rust side of the hand-written Velos CUDA kernels (`csrc/velos_kernels.cu`) —
+//! our own ops, kept out of the FlashInfer archive.
+//!
+//! Compiled only under the `velos_kernels` feature, which is exactly when
+//! `build.rs` links the offline-nvcc-compiled `libvelos_kernels.a` that provides
+//! these symbols. Today that is just the vectorised elementwise `add`; more
+//! hand-written pointwise kernels can join it in the same translation unit.
+//!
+//! The C ABI matches the other shims: byte-typed pointers, an `int` dtype
+//! selector (0=f32, 1=f16, 2=bf16) and a `cudaError_t`-as-int return, with `-3`
+//! meaning "not one of the compiled dtypes".
+
+use core::ffi::c_void;
+
+use cudarc::driver::sys;
+use hal_api::dtype::DType;
+use hal_api::error::{KernelError, Result};
+use hal_api::tensor::DevicePtr;
+
+unsafe extern "C" {
+    fn velos_elementwise_add(
+        a: *const c_void,
+        b: *const c_void,
+        out: *mut c_void,
+        n: usize,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+/// Absolute device address behind a [`DevicePtr`]. Valid because this backend
+/// stores raw addresses in `base` (`alloc.rs`).
+fn addr(p: DevicePtr) -> u64 {
+    p.base + p.byte_offset as u64
+}
+
+/// Maps a floating storage dtype to the C ABI's selector, or `None` when the
+/// archive carries no instantiation for it.
+fn dtype_code(dtype: DType) -> Option<i32> {
+    match dtype {
+        DType::F32 => Some(0),
+        DType::F16 => Some(1),
+        DType::Bf16 => Some(2),
+        _ => None,
+    }
+}
+
+/// Maps the C ABI status onto a [`KernelError`]. `-3` is the shim's
+/// unsupported-dtype sentinel; any other non-zero is a driver error.
+fn check_ffi(op: &'static str, dtype: DType, status: i32) -> Result<()> {
+    match status {
+        0 => Ok(()),
+        -3 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{dtype:?} is not one of the compiled dtypes (f32/f16/bf16)"),
+        }),
+        code => Err(KernelError::Driver {
+            op,
+            code: code as i64,
+            message: "cuda kernel returned a non-zero cudaError_t".into(),
+        }),
+    }
+}
+
+/// Enqueues the element-wise `out = a + b` over `n` elements of `dtype`.
+/// `out` may alias `a` or `b` exactly (residual add).
+pub(crate) fn add(
+    op: &'static str,
+    out: DevicePtr,
+    a: DevicePtr,
+    b: DevicePtr,
+    n: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_ffi(op, dtype, -3);
+    };
+    let status = unsafe {
+        velos_elementwise_add(
+            addr(a) as *const c_void,
+            addr(b) as *const c_void,
+            addr(out) as *mut c_void,
+            n,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, dtype, status)
+}

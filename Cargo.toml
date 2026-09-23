@@ -42,7 +42,9 @@ hal_api_cpu = { path = "crates/backends/cpu" }
 # because Cargo `[features]` cannot forward into a dev-dependency; each forwards
 # into the backend feature that links its offline archive.
 flashinfer = ["dep:hal_api_cuda", "hal_api_cuda/flashinfer"]
+velos_kernels = ["dep:hal_api_cuda", "hal_api_cuda/velos_kernels"]
 deepgemm = ["dep:hal_api_cuda", "hal_api_cuda/deepgemm"]
+nccl = ["dep:hal_api_cuda", "hal_api_cuda/nccl"]
 
 [workspace.package]
 version = "0.0.1"

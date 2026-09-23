@@ -25,15 +25,18 @@
 // multi-minute nvcc step scripts/build_flashinfer.sh performs offline).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include <flashinfer/allocator.h>
 #include <flashinfer/fastdiv.cuh>
 #include <flashinfer/layout.cuh>
+#include <flashinfer/norm.cuh>
 #include <flashinfer/page.cuh>
 #include <flashinfer/pos_enc.cuh>
 #include <flashinfer/utils.cuh>
@@ -245,3 +248,65 @@ int flashinfer_prefill_run(void* float_ws, void* int_ws, const int64_t* plan_inf
 }
 
 }  // extern "C"
+
+// ===========================================================================
+// Norm group (RMSNorm / GemmaRMSNorm).
+//
+// Co-located in this archive because they WRAP FlashInfer's norm kernels and so
+// share its include tree; a plain C ABI so the Rust HAL drives them exactly like
+// the attention wrapper. dtype selector matches the Rust side: 0 = f32, 1 = f16,
+// 2 = bf16. FlashInfer accumulates in f32 and rounds to the storage dtype at the
+// store (kernel-api.md §4.2), so these are bit-comparable to the CPU reference
+// within bf16 tol. (The hand-written elementwise `add` deliberately lives in a
+// separate translation unit / archive — csrc/velos_kernels.cu — since it is our
+// own kernel and needs none of FlashInfer's headers.)
+// ===========================================================================
+
+namespace {
+
+template <typename T>
+cudaError_t launch_rmsnorm(const void* input, const void* weight, void* output,
+                           uint32_t batch_size, uint32_t d, float eps, bool gemma,
+                           cudaStream_t stream) {
+  T* in = const_cast<T*>(static_cast<const T*>(input));
+  T* w = const_cast<T*>(static_cast<const T*>(weight));
+  T* out = static_cast<T*>(output);
+  // Contiguous rows: stride == d for both input and output.
+  if (gemma) {
+    return flashinfer::norm::GemmaRMSNorm<T>(in, w, out, batch_size, d, d, d, eps, false, stream);
+  }
+  return flashinfer::norm::RMSNorm<T>(in, w, out, batch_size, d, d, d, eps, false, stream);
+}
+
+}  // namespace
+
+extern "C" {
+
+// RMSNorm: out = x * rsqrt(mean(x^2)+eps) * weight, rows contiguous
+// ([batch_size, d]), f32 reduction. dtype as above. Returns cudaError_t as int.
+int velos_rmsnorm(const void* input, const void* weight, void* output, uint32_t batch_size,
+                  uint32_t d, float eps, int dtype, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  switch (dtype) {
+    case 0: return static_cast<int>(launch_rmsnorm<float>(input, weight, output, batch_size, d, eps, false, s));
+    case 1: return static_cast<int>(launch_rmsnorm<__half>(input, weight, output, batch_size, d, eps, false, s));
+    case 2: return static_cast<int>(launch_rmsnorm<nv_bfloat16>(input, weight, output, batch_size, d, eps, false, s));
+    default: return -3;
+  }
+}
+
+// GemmaRMSNorm: identical, with the zero-centred (1 + weight) gamma formed in
+// f32. dtype as above. Returns cudaError_t as int.
+int velos_gemma_rmsnorm(const void* input, const void* weight, void* output, uint32_t batch_size,
+                        uint32_t d, float eps, int dtype, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  switch (dtype) {
+    case 0: return static_cast<int>(launch_rmsnorm<float>(input, weight, output, batch_size, d, eps, true, s));
+    case 1: return static_cast<int>(launch_rmsnorm<__half>(input, weight, output, batch_size, d, eps, true, s));
+    case 2: return static_cast<int>(launch_rmsnorm<nv_bfloat16>(input, weight, output, batch_size, d, eps, true, s));
+    default: return -3;
+  }
+}
+
+}  // extern "C"
+

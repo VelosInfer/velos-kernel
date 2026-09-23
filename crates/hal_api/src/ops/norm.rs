@@ -49,4 +49,23 @@ pub trait NormOps {
         eps: f32,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+
+    /// Gemma-style row-wise RMS normalisation — [`rms_norm`](NormOps::rms_norm)
+    /// with a **zero-centred** weight:
+    /// `out[r, :] = input[r, :] / rms(input[r, :]) * (1 + weight)`.
+    ///
+    /// This is the RMSNorm variant Gemma and Qwen3.5/Qwen3-Next use
+    /// (`Qwen3NextRMSNorm`: `output * (1.0 + weight.float())`). The only
+    /// difference from [`rms_norm`](NormOps::rms_norm) is the `1 +` on the
+    /// weight, applied in f32 before the multiply; operands, aliasing rules and
+    /// the f32-accumulation contract are identical, so see that method for the
+    /// full contract.
+    fn gemma_rms_norm(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
 }
