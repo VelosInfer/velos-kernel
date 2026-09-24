@@ -17,6 +17,8 @@ crates/backends/cuda/prebuilt/
 **/mutants.out*/
 .claude/
 .vscode/
+config.json
+scripts/__pycache__/
 
 
 # RustRover

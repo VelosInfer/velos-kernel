@@ -101,6 +101,9 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
         op_groups.push(OpGroup::Norm);
         // FlashInfer's norm assumes contiguous rows.
         layout_requirements.push((OpGroup::Norm, LayoutRequirement::Contiguous));
+        // FlashInfer's rope assumes contiguous [tokens, heads, head_dim].
+        op_groups.push(OpGroup::Position);
+        layout_requirements.push((OpGroup::Position, LayoutRequirement::Contiguous));
     }
     if cfg!(feature = "velos_kernels") {
         // Our own hand-written vectorised add (its own archive, independent of

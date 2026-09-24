@@ -10,6 +10,7 @@ mod collective;
 mod elementwise;
 mod matmul;
 mod norm;
+mod position;
 
 use hal_api::backend::Kernels;
 use hal_api::device::DeviceId;
@@ -137,6 +138,106 @@ pub(crate) fn validate_norm(
         .product::<usize>()
         .max(1);
     Ok((rows, hidden))
+}
+
+/// Shared operand validation for the rope launch. Returns `(num_tokens,
+/// num_qo_heads, num_kv_heads, head_dim)` on success. Q/K/their outputs share
+/// one float dtype, are contiguous rank-3 `[tokens, heads, head_dim]`, and live
+/// on `device`; `pos_ids` is the sole non-float operand (`i32`, `[tokens]`),
+/// checked apart from the shared-dtype rule the others obey. Mirrors the CPU
+/// reference's `validate_rope` so both backends reject the same inputs.
+#[cfg(feature = "flashinfer")]
+pub(crate) fn validate_rope(
+    op: &'static str,
+    device: DeviceId,
+    q_out: &hal_api::tensor::TensorMut<'_>,
+    k_out: &hal_api::tensor::TensorMut<'_>,
+    q: &hal_api::tensor::TensorRef<'_>,
+    k: &hal_api::tensor::TensorRef<'_>,
+    pos_ids: &hal_api::tensor::TensorRef<'_>,
+    params: &hal_api::ops::position::RopeParams,
+) -> hal_api::error::Result<(usize, usize, usize, usize)> {
+    use hal_api::dtype::DType;
+    use hal_api::error::KernelError;
+    check_operands(
+        op,
+        device,
+        &[
+            Operand { desc: &q.desc, device: q.device },
+            Operand { desc: &q_out.desc, device: q_out.device },
+            Operand { desc: &k.desc, device: k.device },
+            Operand { desc: &k_out.desc, device: k_out.device },
+        ],
+    )?;
+    if q.desc.shape.rank != 3 || k.desc.shape.rank != 3 {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: "q/k rank 3 [tokens, heads, head_dim]".into(),
+            actual: format!("q rank {}, k rank {}", q.desc.shape.rank, k.desc.shape.rank),
+        });
+    }
+    let num_tokens = q.desc.shape.dims[0];
+    let num_qo_heads = q.desc.shape.dims[1];
+    let head_dim = q.desc.shape.dims[2];
+    let num_kv_heads = k.desc.shape.dims[1];
+    if k.desc.shape.dims[0] != num_tokens || k.desc.shape.dims[2] != head_dim {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("k [{num_tokens}, num_kv_heads, {head_dim}]"),
+            actual: format!("{:?}", &k.desc.shape.dims[..3]),
+        });
+    }
+    if q_out.desc.shape != q.desc.shape || k_out.desc.shape != k.desc.shape {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: "q_out == q, k_out == k".into(),
+            actual: format!(
+                "q_out {:?}, k_out {:?}",
+                &q_out.desc.shape.dims[..q_out.desc.shape.rank as usize],
+                &k_out.desc.shape.dims[..k_out.desc.shape.rank as usize],
+            ),
+        });
+    }
+    if pos_ids.device != device {
+        return Err(KernelError::DeviceMismatch { op, expected: device, actual: pos_ids.device });
+    }
+    if pos_ids.desc.dtype != DType::I32 {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: format!("pos_ids must be i32, got {:?}", pos_ids.desc.dtype),
+        });
+    }
+    if pos_ids.desc.layout != hal_api::shape::Layout::Contiguous {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: "pos_ids must be contiguous".into(),
+        });
+    }
+    if pos_ids.desc.shape.rank != 1 || pos_ids.desc.shape.dims[0] != num_tokens {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("pos_ids [{num_tokens}]"),
+            actual: format!("{:?}", &pos_ids.desc.shape.dims[..pos_ids.desc.shape.rank as usize]),
+        });
+    }
+    if params.rotary_dim % 2 != 0 || params.rotary_dim > head_dim {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: format!(
+                "rotary_dim must be even and <= head_dim ({head_dim}), got {}",
+                params.rotary_dim
+            ),
+        });
+    }
+    // FlashInfer's DISPATCH_HEAD_DIM only instantiates these widths; anything
+    // else aborts in the kernel, so reject it here with a clean error.
+    if !matches!(head_dim, 64 | 128 | 256 | 512) {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("flashinfer rope supports head_dim in {{64,128,256,512}}, got {head_dim}"),
+        });
+    }
+    Ok((num_tokens, num_qo_heads, num_kv_heads, head_dim))
 }
 
 // Constructed by `CudaCtx` when the `cuda` feature is on; without it nothing

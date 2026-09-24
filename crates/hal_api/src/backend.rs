@@ -141,6 +141,7 @@ pub trait Kernels:
     + crate::ops::matmul::MatmulOps
     + crate::ops::elementwise::ElementwiseOps
     + crate::ops::collective::CollectiveOps
+    + crate::ops::position::PositionOps
     + Send
     + Sync
 {

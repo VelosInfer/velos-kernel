@@ -61,6 +61,7 @@ fn capabilities() -> Capabilities {
             OpGroup::Attention,
             OpGroup::Elementwise,
             OpGroup::Collective,
+            OpGroup::Position,
         ],
         features: FeatureSet::default(), // inline execution: no concurrency features
         layout_requirements: vec![
@@ -69,6 +70,7 @@ fn capabilities() -> Capabilities {
             (OpGroup::Attention, LayoutRequirement::Contiguous),
             (OpGroup::Elementwise, LayoutRequirement::Contiguous),
             (OpGroup::Collective, LayoutRequirement::Contiguous),
+            (OpGroup::Position, LayoutRequirement::Contiguous),
         ],
     }
 }

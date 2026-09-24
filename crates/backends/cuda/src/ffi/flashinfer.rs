@@ -393,3 +393,78 @@ pub(crate) fn rms_norm(
     };
     check_norm_ffi(op, dtype, status)
 }
+
+// ── position: FlashInfer's RoPE, plain C ABI ────────────────────────────────
+//
+// `velos_apply_rope` comes from the same `csrc/flashinfer_ffi.cu` and wraps
+// `flashinfer::BatchQKApplyRotaryPosIds` (on-the-fly cos/sin from `rope_theta`).
+// Q/K are contiguous `[nnz, num_heads, head_dim]`, so the shim derives the
+// row/head strides itself; `pos_ids` is `i32`. Same dtype selector (0/1/2) and
+// `-3`-means-unsupported convention as the norm shim, so it reuses
+// `dtype_code` / `check_norm_ffi`.
+
+unsafe extern "C" {
+    fn velos_apply_rope(
+        q: *const c_void,
+        k: *const c_void,
+        q_rope: *mut c_void,
+        k_rope: *mut c_void,
+        pos_ids: *const i32,
+        nnz: u32,
+        num_qo_heads: u32,
+        num_kv_heads: u32,
+        rotary_dim: u32,
+        head_dim: u32,
+        interleave: i32,
+        rope_scale: f32,
+        rope_theta: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+/// Enqueues RoPE over `num_tokens` tokens, rotating both Q and K in one launch.
+/// `q_out`/`k_out` may alias `q`/`k` for in-place operation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_rope(
+    op: &'static str,
+    q_out: DevicePtr,
+    k_out: DevicePtr,
+    q: DevicePtr,
+    k: DevicePtr,
+    pos_ids: DevicePtr,
+    num_tokens: usize,
+    num_qo_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    interleave: bool,
+    rope_scale: f32,
+    rope_theta: f32,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_norm_ffi(op, dtype, -3);
+    };
+    let status = unsafe {
+        velos_apply_rope(
+            addr(q) as *const c_void,
+            addr(k) as *const c_void,
+            addr(q_out) as *mut c_void,
+            addr(k_out) as *mut c_void,
+            addr(pos_ids) as *const i32,
+            num_tokens as u32,
+            num_qo_heads as u32,
+            num_kv_heads as u32,
+            rotary_dim as u32,
+            head_dim as u32,
+            interleave as i32,
+            rope_scale,
+            rope_theta,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_norm_ffi(op, dtype, status)
+}

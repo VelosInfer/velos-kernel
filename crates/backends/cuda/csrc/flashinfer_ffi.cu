@@ -310,3 +310,78 @@ int velos_gemma_rmsnorm(const void* input, const void* weight, void* output, uin
 
 }  // extern "C"
 
+
+// ===========================================================================
+// Position group (RoPE).
+//
+// Wraps FlashInfer's BatchQKApplyRotaryPosIds (flashinfer/pos_enc.cuh, already
+// included above). Q and K are rotated together in one launch — they share the
+// per-token position schedule. Layout is contiguous [nnz, num_heads, head_dim],
+// so the shim derives the row/head strides itself; the output pointers may
+// alias the inputs for in-place operation. Partial rotary: only the leading
+// rotary_dim lanes are rotated. cos/sin are computed on the fly from rope_theta
+// (matching apply_rope_pos_ids), f32 math. dtype selector matches the Rust side
+// (0 = f32, 1 = f16, 2 = bf16); pos_ids is always int32. interleave == false is
+// NeoX (rotate-half); true is GPT-J interleaved. Returns cudaError_t as int,
+// with -3 for an uncompiled dtype.
+// ===========================================================================
+
+namespace {
+
+template <typename T>
+cudaError_t launch_apply_rope(const void* q, const void* k, void* q_rope, void* k_rope,
+                              const int32_t* pos_ids, uint32_t nnz, uint32_t num_qo_heads,
+                              uint32_t num_kv_heads, uint32_t rotary_dim, uint32_t head_dim,
+                              bool interleave, float rope_scale, float rope_theta,
+                              cudaStream_t stream) {
+  T* q_in = const_cast<T*>(static_cast<const T*>(q));
+  T* k_in = const_cast<T*>(static_cast<const T*>(k));
+  T* q_out = static_cast<T*>(q_rope);
+  T* k_out = static_cast<T*>(k_rope);
+  int32_t* pos = const_cast<int32_t*>(pos_ids);
+  // Contiguous [nnz, num_heads, head_dim]: stride between heads is head_dim,
+  // between tokens is num_heads * head_dim. Outputs share the input layout.
+  size_t q_stride_h = head_dim;
+  size_t q_stride_n = static_cast<size_t>(num_qo_heads) * head_dim;
+  size_t k_stride_h = head_dim;
+  size_t k_stride_n = static_cast<size_t>(num_kv_heads) * head_dim;
+  return flashinfer::BatchQKApplyRotaryPosIds<T, int32_t>(
+      q_in, k_in, q_out, k_out, pos, nnz, num_qo_heads, num_kv_heads, rotary_dim, head_dim,
+      q_stride_n, q_stride_h, k_stride_n, k_stride_h,
+      q_stride_n, q_stride_h, k_stride_n, k_stride_h,
+      interleave, rope_scale, rope_theta, stream);
+}
+
+}  // namespace
+
+extern "C" {
+
+// RoPE over nnz tokens: rotates Q ([nnz, num_qo_heads, head_dim]) and K ([nnz,
+// num_kv_heads, head_dim]) by pos_ids. dtype/interleave as above. Returns
+// cudaError_t as int (-3 = uncompiled dtype).
+int velos_apply_rope(const void* q, const void* k, void* q_rope, void* k_rope,
+                     const int* pos_ids, uint32_t nnz, uint32_t num_qo_heads,
+                     uint32_t num_kv_heads, uint32_t rotary_dim, uint32_t head_dim, int interleave,
+                     float rope_scale, float rope_theta, int dtype, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  bool il = interleave != 0;
+  const int32_t* pos = static_cast<const int32_t*>(pos_ids);
+  switch (dtype) {
+    case 0:
+      return static_cast<int>(launch_apply_rope<float>(q, k, q_rope, k_rope, pos, nnz, num_qo_heads,
+                                                        num_kv_heads, rotary_dim, head_dim, il,
+                                                        rope_scale, rope_theta, s));
+    case 1:
+      return static_cast<int>(launch_apply_rope<__half>(q, k, q_rope, k_rope, pos, nnz,
+                                                         num_qo_heads, num_kv_heads, rotary_dim,
+                                                         head_dim, il, rope_scale, rope_theta, s));
+    case 2:
+      return static_cast<int>(launch_apply_rope<nv_bfloat16>(
+          q, k, q_rope, k_rope, pos, nnz, num_qo_heads, num_kv_heads, rotary_dim, head_dim, il,
+          rope_scale, rope_theta, s));
+    default:
+      return -3;
+  }
+}
+
+}  // extern "C"

@@ -20,3 +20,4 @@ pub mod collective;
 pub mod elementwise;
 pub mod matmul;
 pub mod norm;
+pub mod position;
