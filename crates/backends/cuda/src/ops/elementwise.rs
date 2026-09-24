@@ -66,4 +66,49 @@ impl ElementwiseOps for CudaKernels {
             })
         }
     }
+
+    fn sigmoid_and_mul(
+        &self,
+        out: TensorMut<'_>,
+        gate: TensorRef<'_>,
+        x: TensorRef<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "sigmoid_and_mul";
+        #[cfg(feature = "velos_kernels")]
+        {
+            check_operands(
+                OP,
+                self.device,
+                &[
+                    Operand { desc: &out.desc, device: out.device },
+                    Operand { desc: &gate.desc, device: gate.device },
+                    Operand { desc: &x.desc, device: x.device },
+                ],
+            )?;
+            if gate.desc.shape != x.desc.shape || out.desc.shape != gate.desc.shape {
+                return Err(KernelError::ShapeMismatch {
+                    op: OP,
+                    expected: format!("{:?}", &gate.desc.shape.dims[..gate.desc.shape.rank as usize]),
+                    actual: format!("{:?}", &x.desc.shape.dims[..x.desc.shape.rank as usize]),
+                });
+            }
+            let n: usize = out.desc.shape.dims[..out.desc.shape.rank as usize]
+                .iter()
+                .product();
+            let stream = raw_stream(OP, lc)?;
+            crate::ffi::velos_kernels::sigmoid_and_mul(
+                OP, out.ptr, gate.ptr, x.ptr, n, out.desc.dtype, stream,
+            )?;
+            Ok(LaunchInfo::with_variant("velos_sigmoid_and_mul_vec16"))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (out, gate, x, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
 }

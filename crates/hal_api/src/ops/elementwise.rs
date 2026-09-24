@@ -1,11 +1,13 @@
 //! `Elementwise` group: element-wise arithmetic and the small fusions worth
 //! having.
 //!
-//! Only the residual `add` has landed so far — the one the transformer block
-//! needs between sublayers (`hidden = hidden + sublayer(hidden)`). Like
-//! [`norm`](crate::ops::norm), variants are selected inside the backend by a
-//! cheap type/shape-keyed lookup at launch time (never heuristics), so a new
-//! dtype or a wider vector path is one table entry.
+//! Two fusions have landed: the residual `add` the transformer block needs
+//! between sublayers (`hidden = hidden + sublayer(hidden)`), and the
+//! sigmoid-gated product `sigmoid_and_mul` a gated-attention block applies to
+//! its attention output (`attn_out ⊙ σ(gate)`). Like [`norm`](crate::ops::norm),
+//! variants are selected inside the backend by a cheap type/shape-keyed lookup
+//! at launch time (never heuristics), so a new dtype or a wider vector path is
+//! one table entry.
 
 use crate::error::Result;
 use crate::stream::{LaunchCtx, LaunchInfo};
@@ -47,6 +49,39 @@ pub trait ElementwiseOps {
         out: TensorMut<'_>,
         a: TensorRef<'_>,
         b: TensorRef<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Sigmoid-gated product `out = sigmoid(gate) * x` over identically shaped
+    /// operands — the output gate a gated-attention block applies to its
+    /// attention output (`attn_out ⊙ σ(gate)`, e.g. Qwen3's gated attention).
+    ///
+    /// # Operands
+    ///
+    /// - `gate`: the pre-activation gate; `sigmoid` is applied to it;
+    /// - `x`: the value being gated (the attention output), same shape and
+    ///   floating dtype as `gate`;
+    /// - `out`: same shape and dtype. May alias `x` or `gate` exactly (same
+    ///   pointer, same descriptor) for in-place gating — element `i` is read
+    ///   before it is written; partial overlap is undefined behaviour.
+    ///
+    /// `sigmoid` and the product are formed in f32 and rounded to the storage
+    /// dtype only at the store, matching every other narrow-storage op in this
+    /// crate (`kernel-api.md` §4.2); a backend that cannot honour that returns
+    /// [`UnsupportedConfig`](crate::KernelError::UnsupportedConfig).
+    ///
+    /// # Semantics
+    ///
+    /// Enqueues on `lc.stream` and returns; completion is observed through
+    /// stream synchronisation. Shape/dtype/device validation errors are
+    /// reported eagerly. Needs no workspace. The returned [`LaunchInfo`]
+    /// describes what was submitted — which variant ran, if the backend has
+    /// several.
+    fn sigmoid_and_mul(
+        &self,
+        out: TensorMut<'_>,
+        gate: TensorRef<'_>,
+        x: TensorRef<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
 }

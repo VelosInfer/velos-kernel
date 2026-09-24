@@ -26,6 +26,15 @@ unsafe extern "C" {
         dtype: i32,
         stream: *mut c_void,
     ) -> i32;
+
+    fn velos_sigmoid_and_mul(
+        gate: *const c_void,
+        x: *const c_void,
+        out: *mut c_void,
+        n: usize,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Absolute device address behind a [`DevicePtr`]. Valid because this backend
@@ -80,6 +89,33 @@ pub(crate) fn add(
         velos_elementwise_add(
             addr(a) as *const c_void,
             addr(b) as *const c_void,
+            addr(out) as *mut c_void,
+            n,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, dtype, status)
+}
+
+/// Enqueues the sigmoid-gated product `out = sigmoid(gate) * x` over `n`
+/// elements of `dtype`. `out` may alias `gate` or `x` exactly (in-place gating).
+pub(crate) fn sigmoid_and_mul(
+    op: &'static str,
+    out: DevicePtr,
+    gate: DevicePtr,
+    x: DevicePtr,
+    n: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_ffi(op, dtype, -3);
+    };
+    let status = unsafe {
+        velos_sigmoid_and_mul(
+            addr(gate) as *const c_void,
+            addr(x) as *const c_void,
             addr(out) as *mut c_void,
             n,
             code,

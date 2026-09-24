@@ -25,4 +25,23 @@ impl Executor {
             self.kernels().add(out, a, b, &self.launch_ctx())
         })
     }
+
+    /// Forwards to
+    /// [`ElementwiseOps::sigmoid_and_mul`](crate::ops::elementwise::ElementwiseOps::sigmoid_and_mul)
+    /// on the bound stream and workspace. Computes `out = sigmoid(gate) * x`.
+    pub fn sigmoid_and_mul(
+        &self,
+        out: TensorMut<'_>,
+        gate: TensorRef<'_>,
+        x: TensorRef<'_>,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "gate", desc: gate.desc },
+            Operand { name: "x", desc: x.desc },
+        ];
+        self.intercept("sigmoid_and_mul", &operands, || {
+            self.kernels().sigmoid_and_mul(out, gate, x, &self.launch_ctx())
+        })
+    }
 }
