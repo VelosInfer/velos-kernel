@@ -9,7 +9,12 @@
 //! accumulating in f32 to a bf16 output. See the CUDA backend's `deepgemm`
 //! module for the sole implementation today.
 //!
-//! Plain and batched dense GEMM land later under this same trait; they are the
+//! Plain dense FP8 GEMM ([`MatmulOps::quant_gemm`]) has since landed alongside
+//! them, reusing DeepGEMM's dense (`GemmType::Normal`) series — the same
+//! `sm90_fp8_gemm_1d2d` kernel with a single group and no grouping metadata.
+//! For the **non-quantized** path, [`MatmulOps::gemm`] is a plain floating-point
+//! dense GEMM over `TensorRef` operands (bf16/f16), backed by cuBLAS on CUDA and
+//! independent of the DeepGEMM archive. Batched dense GEMM lands later; it is the
 //! rest of the mandatory `Matmul` group (`docs/design/kernel-api.md` §10).
 
 use crate::error::Result;
@@ -101,6 +106,74 @@ pub trait MatmulOps {
         a: QuantizedTensorRef<'_>,
         b: QuantizedTensorRef<'_>,
         form: GroupedForm<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Quantized (FP8) dense GEMM: `out = a @ bᵀ`.
+    ///
+    /// The dense sibling of [`grouped_gemm`](MatmulOps::grouped_gemm) — the same
+    /// FP8 e4m3 block-scale arithmetic (selected, as there, by the operands'
+    /// [`QuantScheme`](crate::quant::QuantScheme)) over a single group, with no
+    /// grouping metadata. Reuses DeepGEMM's dense (`GemmType::Normal`) series on
+    /// the CUDA backend. The **non-quantized** counterpart is
+    /// [`gemm`](MatmulOps::gemm), which takes plain [`TensorRef`] operands.
+    ///
+    /// # Operands
+    ///
+    /// - `a`: FP8 e4m3 activations `[m, k]`, K-major, per-token `1×128` block
+    ///   scale ([`QuantGranularity::Block { rows: 1, cols: 128 }`](crate::quant::QuantGranularity::Block)).
+    /// - `b`: FP8 e4m3 weights `[n, k]`, K-major, `128×128` block scale.
+    /// - `out`: bf16 `[m, n]`, f32 accumulation.
+    ///
+    /// Unlike the contiguous grouped form, `M` need not be a multiple of 128 —
+    /// the dense kernel handles a partial final tile; the caller's activation
+    /// scale must still be TMA-aligned.
+    ///
+    /// # Semantics
+    ///
+    /// Enqueues on `lc.stream` and returns; completion is observed through
+    /// stream synchronisation. Shape/dtype/device/layout validation errors are
+    /// reported eagerly. Needs no caller workspace.
+    fn quant_gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: QuantizedTensorRef<'_>,
+        b: QuantizedTensorRef<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Plain **floating-point** dense GEMM: `out = a @ bᵀ`.
+    ///
+    /// The non-quantized sibling of [`quant_gemm`](MatmulOps::quant_gemm). Where
+    /// `quant_gemm` takes [`QuantizedTensorRef`] and selects FP8 arithmetic from a
+    /// [`QuantScheme`](crate::quant::QuantScheme), `gemm` takes plain
+    /// [`TensorRef`] operands and the arithmetic is simply their element type —
+    /// so it is the entry point for an un-quantized (e.g. bf16 checkpoint) path,
+    /// not a DeepGEMM one. On the CUDA backend it is backed by cuBLAS
+    /// (`cublasGemmEx`), independent of the `deepgemm` archive.
+    ///
+    /// # Operands
+    ///
+    /// - `a`: activations `[m, k]`, row-major contiguous.
+    /// - `b`: weights `[n, k]`, row-major contiguous.
+    /// - `out`: `[m, n]`, row-major contiguous.
+    ///
+    /// `a`, `b` and `out` must all carry the **same** float dtype; the supported
+    /// dtypes are those a backend advertises in
+    /// [`Capabilities::storage_dtypes`](crate::device::Capabilities::storage_dtypes)
+    /// (bf16 and f16 on CUDA today), and accumulation is in f32. `M`/`N`/`K` are
+    /// arbitrary — no alignment requirement.
+    ///
+    /// # Semantics
+    ///
+    /// Enqueues on `lc.stream` and returns; completion is observed through stream
+    /// synchronisation. Shape/dtype/device/layout validation errors are reported
+    /// eagerly. Needs no caller workspace.
+    fn gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
 }

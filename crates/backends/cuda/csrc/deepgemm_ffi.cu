@@ -55,6 +55,17 @@ int deepgemm_grouped_masked_run(int variant_id, const void* a, const float* sfa,
   return velos_deepgemm::dispatch_masked(variant_id, args);
 }
 
+// Dense FP8 GEMM (GemmType::Normal). No grouping: `grouping` is nullptr,
+// `expected_m` is 0, and `num_groups` is fixed at 1.
+int deepgemm_dense_run(int variant_id, const void* a, const float* sfa, const void* b,
+                       const float* sfb, void* d, uint32_t m, uint32_t n, uint32_t k,
+                       void* stream) {
+  velos_deepgemm::GroupedGemmArgs args{
+      a, sfa, b, sfb, d, /*grouping=*/nullptr, /*expected_m=*/0u, m, n, k, /*num_groups=*/1u,
+      static_cast<cudaStream_t>(stream)};
+  return velos_deepgemm::dispatch_dense(variant_id, args);
+}
+
 }  // extern "C"
 
 // Generated last: per-variant launcher declarations + the two dispatch switch

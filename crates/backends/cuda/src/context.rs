@@ -111,8 +111,13 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
         op_groups.push(OpGroup::Elementwise);
         layout_requirements.push((OpGroup::Elementwise, LayoutRequirement::Contiguous));
     }
-    if cfg!(feature = "deepgemm") {
+    if cfg!(feature = "cuda") {
+        // The float `gemm` (cuBLAS) is available on any `cuda` build; the FP8
+        // `quant_gemm`/`grouped_gemm` need `deepgemm`, but that only adds *schemes*
+        // (below), not a second op group. K-major/contiguous operands either
+        // way — the engine copies to contiguous where a caller's layout differs.
         op_groups.push(OpGroup::Matmul);
+        layout_requirements.push((OpGroup::Matmul, LayoutRequirement::Contiguous));
     }
     if cfg!(feature = "nccl") {
         op_groups.push(OpGroup::Collective);
@@ -130,9 +135,6 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
                 cols: 128,
             },
         });
-        // K-major operands; the engine copies to contiguous where a caller's
-        // layout differs rather than the kernel rejecting it per launch.
-        layout_requirements.push((OpGroup::Matmul, LayoutRequirement::Contiguous));
     }
 
     Capabilities {
@@ -250,7 +252,7 @@ impl CudaCtx {
             caps: capabilities(vmem.is_some(), partitioning.is_some()),
             props,
             allocator: CudaAllocator::new(device, ctx.clone()),
-            kernels: CudaKernels::new(device),
+            kernels: CudaKernels::new(device, ctx.clone()),
             default_stream,
             priorities,
             vmem,

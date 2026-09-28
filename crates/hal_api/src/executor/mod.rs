@@ -41,7 +41,7 @@
 //!   [`KernelError::DeviceMismatch`](crate::KernelError::DeviceMismatch) from the
 //!   underlying operations.
 //! - **No model semantics.** Methods mirror the operation surface one-to-one
-//!   (`matmul`, not `qkv_proj`). Naming a launch after its role in a model is
+//!   (`gemm`, not `qkv_proj`). Naming a launch after its role in a model is
 //!   engine policy and stays in the engine.
 //!
 //! # Method growth rule

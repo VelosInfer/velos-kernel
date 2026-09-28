@@ -18,8 +18,10 @@ use hal_api::device::DeviceId;
 use crate::BACKEND_NAME;
 
 /// Recovers this backend's raw `CUstream` from a launch context, so it can be
-/// handed to an FFI kernel. Shared by every group's launch site.
-#[cfg(any(feature = "flashinfer", feature = "deepgemm", feature = "nccl", feature = "velos_kernels"))]
+/// handed to an FFI kernel. Shared by every group's launch site. Gated on
+/// `cuda` alone: every offline-kernel feature implies it, and `gemm` (cuBLAS)
+/// needs it under the plain `cuda` build too.
+#[cfg(feature = "cuda")]
 pub(crate) fn raw_stream(
     op: &'static str,
     lc: &hal_api::stream::LaunchCtx<'_>,
@@ -250,13 +252,21 @@ pub(crate) struct CudaKernels {
     /// Carried per-op for error reporting; read once real kernels land.
     #[allow(dead_code, reason = "consumed by kernel error paths, not the stubs")]
     pub(crate) device: DeviceId,
+    /// The primary context, so `gemm` can `bind_to_thread` before creating a
+    /// cuBLAS handle. Only the `cuda` build holds one (cudarc is not compiled
+    /// otherwise).
+    #[cfg(feature = "cuda")]
+    pub(crate) ctx: std::sync::Arc<cudarc::driver::CudaContext>,
 }
 
 impl CudaKernels {
-    #[cfg_attr(
-        not(feature = "cuda"),
-        expect(dead_code, reason = "called by CudaCtx only under the `cuda` feature")
-    )]
+    #[cfg(feature = "cuda")]
+    pub(crate) fn new(device: DeviceId, ctx: std::sync::Arc<cudarc::driver::CudaContext>) -> Self {
+        Self { device, ctx }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[expect(dead_code, reason = "called by CudaCtx only under the `cuda` feature")]
     pub(crate) fn new(device: DeviceId) -> Self {
         Self { device }
     }

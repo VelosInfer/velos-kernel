@@ -21,11 +21,12 @@
 
 using namespace deep_gemm;
 
-// argv: form(c|m) m n k groups
+// argv: form(c|m|n) m n k groups
 //   contiguous: heuristic num_groups arg = 1, gemm_type = MGroupedContiguous
 //   masked:     heuristic num_groups arg = groups, gemm_type = MGroupedMasked
-// (The device-kernel template kNumGroups is the real expert count for BOTH
-//  forms; that is baked by the codegen, not chosen here.)
+//   dense:      heuristic num_groups arg = 1, gemm_type = Normal
+// (The device-kernel template kNumGroups is the real expert count for the
+//  grouped forms and 1 for dense; that is baked by the codegen, not chosen here.)
 int main(int argc, char** argv) {
     int num_sms = device_runtime->get_num_sms();
     const char* form = argc > 1 ? argv[1] : "c";
@@ -33,7 +34,9 @@ int main(int argc, char** argv) {
     int n = argc > 3 ? atoi(argv[3]) : 1024;
     int k = argc > 4 ? atoi(argv[4]) : 2048;
     int groups = argc > 5 ? atoi(argv[5]) : 1;
-    GemmType gt = (form[0] == 'm') ? GemmType::MGroupedMasked : GemmType::MGroupedContiguous;
+    GemmType gt = (form[0] == 'm') ? GemmType::MGroupedMasked
+                : (form[0] == 'n') ? GemmType::Normal
+                                   : GemmType::MGroupedContiguous;
     int heur_groups = (form[0] == 'm') ? groups : 1;
     auto cfg = get_best_config<SM90ArchSpec>(
         gt, KernelType::Kernel1D2D, m, n, k, heur_groups,

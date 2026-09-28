@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::ops::matmul::GroupedForm;
 use crate::quant::QuantizedTensorRef;
 use crate::stream::LaunchInfo;
-use crate::tensor::TensorMut;
+use crate::tensor::{TensorMut, TensorRef};
 use crate::trace::Operand;
 
 impl Executor {
@@ -41,6 +41,43 @@ impl Executor {
         self.intercept(op, &operands, || {
             self.kernels()
                 .grouped_gemm(out, a, b, form, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to [`MatmulOps::quant_gemm`](crate::ops::matmul::MatmulOps::quant_gemm)
+    /// on the bound stream: quantized (FP8) dense `out = a @ bᵀ`.
+    pub fn quant_gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: QuantizedTensorRef<'_>,
+        b: QuantizedTensorRef<'_>,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "a", desc: a.packed.desc },
+            Operand { name: "b", desc: b.packed.desc },
+        ];
+        self.intercept("quant_gemm", &operands, || {
+            self.kernels().quant_gemm(out, a, b, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to [`MatmulOps::gemm`](crate::ops::matmul::MatmulOps::gemm) on the
+    /// bound stream: plain floating-point dense `out = a @ bᵀ` over `TensorRef`
+    /// operands (bf16/f16), backed by cuBLAS on CUDA.
+    pub fn gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "a", desc: a.desc },
+            Operand { name: "b", desc: b.desc },
+        ];
+        self.intercept("gemm", &operands, || {
+            self.kernels().gemm(out, a, b, &self.launch_ctx())
         })
     }
 }

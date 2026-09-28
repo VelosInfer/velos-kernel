@@ -248,3 +248,61 @@ fn validation_and_routing_reject_bad_launches() {
         unsafe { alloc.deallocate(a).expect("deallocate") };
     }
 }
+
+/// Dense `quant_gemm` shares the eager validation + routing path. `b` is 2-D
+/// `[n, k]` (no group dim) and M need not be 128-aligned, so the malformed
+/// cases here are a wrong `a` dtype and an (n, k) family absent from the table.
+#[test]
+fn dense_validation_and_routing_reject_bad_launches() {
+    let Some((device, ctx)) = open() else {
+        eprintln!("skipping: no CUDA device");
+        return;
+    };
+    let stream = ctx.default_stream();
+    let exec = Executor::new(Arc::clone(&ctx), Arc::clone(stream));
+
+    // A dense `o_proj` footprint (n=2048, k=4096), M one tile.
+    const M: usize = 128;
+    const N: usize = 2048;
+    const K: usize = 4096;
+
+    let a_pack = dev(&ctx, M * K);
+    let a_scale = dev(&ctx, M * (K / 128) * size_of::<f32>());
+    let b_pack = dev(&ctx, N * K);
+    let b_scale = dev(&ctx, (N / 128) * (K / 128) * size_of::<f32>());
+    let out = dev(&ctx, M * N * size_of::<u16>()); // bf16
+
+    let a = |dims: &[usize]| fp8(&a_pack, &a_scale, &[M, K], dims, ACT_SCALE, device);
+    let out_view = || view_mut(&out, desc(DType::Bf16, &[M, N]), device);
+
+    // 1. Wrong `a` dtype (F32 packed, not F8E4M3) — check_fp8 rejects it.
+    let a_bad_dtype = QuantizedTensorRef {
+        packed: view(&a_pack, desc(DType::F32, &[M, K]), device),
+        ..a(&[M, K])
+    };
+    let b = fp8(&b_pack, &b_scale, &[N, K], &[N, K], WT_SCALE, device);
+    assert!(
+        exec.quant_gemm(out_view(), a_bad_dtype, b).is_err(),
+        "a non-FP8 `a` operand must be rejected"
+    );
+
+    // 2. A shape family never compiled into the table (n=999) — select_variant
+    //    returns None, surfaced as UnsupportedConfig, before any FFI call.
+    let b_unknown = fp8(&b_pack, &b_scale, &[999, K], &[999, K], WT_SCALE, device);
+    assert!(
+        exec.quant_gemm(
+            view_mut(&out, desc(DType::Bf16, &[M, 999]), device),
+            a(&[M, K]),
+            b_unknown,
+        )
+        .is_err(),
+        "an (n, k) family absent from the routing table must be rejected"
+    );
+
+    stream.synchronize().expect("stream drains");
+
+    let alloc = ctx.allocator();
+    for a in [a_pack, a_scale, b_pack, b_scale, out] {
+        unsafe { alloc.deallocate(a).expect("deallocate") };
+    }
+}

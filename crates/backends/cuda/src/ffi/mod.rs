@@ -11,6 +11,10 @@
 //! `build.rs` links them, so a build with a feature off compiles none of its
 //! bindings:
 //!
+//! - [`cublas`] — float dense GEMM backing `gemm` (`cuda` feature). Unlike the
+//!   others it links no offline archive: cudarc's dynamic-loading `cublas`
+//!   bindings dlopen `libcublas` at run time, so it is available whenever the
+//!   backend is built.
 //! - [`flashinfer`] — paged-prefill attention + RMSNorm/GemmaRMSNorm
 //!   (`flashinfer` feature, offline-nvcc `libflashinfer_ffi.a`).
 //! - [`velos_kernels`] — our own hand-written kernels, currently the vectorised
@@ -21,6 +25,8 @@
 //! - [`nccl`] — NCCL collectives backing `all_reduce` (`nccl` feature, links
 //!   `libnccl.so.2`; plain C ABI, no offline nvcc step).
 
+#[cfg(feature = "cuda")]
+pub(crate) mod cublas;
 #[cfg(feature = "deepgemm")]
 pub(crate) mod deepgemm;
 #[cfg(feature = "flashinfer")]

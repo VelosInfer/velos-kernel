@@ -26,7 +26,7 @@ use hal_api::error::{KernelError, Result};
 use hal_api::ops::matmul::{GroupedForm, MatmulOps};
 use hal_api::quant::{QuantGranularity, QuantScheme, QuantizedTensorRef};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
-use hal_api::tensor::TensorMut;
+use hal_api::tensor::{TensorMut, TensorRef};
 
 use super::{host_ptr, CpuKernels};
 
@@ -111,6 +111,103 @@ impl MatmulOps for CpuKernels {
         }
         Ok(LaunchInfo::with_variant("scalar"))
     }
+
+    fn quant_gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: QuantizedTensorRef<'_>,
+        b: QuantizedTensorRef<'_>,
+        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "quant_gemm";
+        // Operand contract: FP8 e4m3 packed inputs, right device, block scales —
+        // identical to grouped_gemm, only without grouping metadata.
+        for dt in [a.packed.desc.dtype, b.packed.desc.dtype] {
+            if dt != DType::F8E4M3 {
+                return Err(KernelError::DTypeMismatch {
+                    op: OP,
+                    expected: DType::F8E4M3,
+                    actual: dt,
+                });
+            }
+        }
+        for d in [a.packed.device, b.packed.device, out.device] {
+            if d != self.device {
+                return Err(KernelError::DeviceMismatch {
+                    op: OP,
+                    expected: self.device,
+                    actual: d,
+                });
+            }
+        }
+        let (Some(a_blk), Some(b_blk)) = (fp8_block_dims(a.scheme), fp8_block_dims(b.scheme)) else {
+            return Err(KernelError::UnsupportedConfig {
+                op: OP,
+                detail: "quant_gemm reference accepts only FP8 e4m3 block-scale operands".into(),
+            });
+        };
+
+        // SAFETY: pointers are this backend's host addresses; the descriptors
+        // and block dims below address in-bounds elements, and dtype dispatch
+        // matches the output storage type.
+        match out.desc.dtype {
+            DType::F32 => unsafe { run_dense::<f32>(&out, &a, &b, a_blk, b_blk) },
+            DType::F16 => unsafe { run_dense::<f16>(&out, &a, &b, a_blk, b_blk) },
+            DType::Bf16 => unsafe { run_dense::<bf16>(&out, &a, &b, a_blk, b_blk) },
+            other => {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: format!("quant_gemm reference supports F32/F16/Bf16 output, got {other:?}"),
+                })
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar"))
+    }
+
+    fn gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
+        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "gemm";
+        // Plain float GEMM: a/b/out share one float dtype, no quantization.
+        for d in [a.device, b.device, out.device] {
+            if d != self.device {
+                return Err(KernelError::DeviceMismatch {
+                    op: OP,
+                    expected: self.device,
+                    actual: d,
+                });
+            }
+        }
+        for dt in [a.desc.dtype, b.desc.dtype] {
+            if dt != out.desc.dtype {
+                return Err(KernelError::DTypeMismatch {
+                    op: OP,
+                    expected: out.desc.dtype,
+                    actual: dt,
+                });
+            }
+        }
+
+        // SAFETY: pointers are this backend's host addresses; the descriptors
+        // address in-bounds elements, and dtype dispatch matches the storage type
+        // of all three operands (checked equal above).
+        match out.desc.dtype {
+            DType::F32 => unsafe { run_gemm::<f32>(&out, &a, &b) },
+            DType::F16 => unsafe { run_gemm::<f16>(&out, &a, &b) },
+            DType::Bf16 => unsafe { run_gemm::<bf16>(&out, &a, &b) },
+            other => {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: format!("gemm reference supports F32/F16/Bf16, got {other:?}"),
+                })
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar"))
+    }
 }
 
 // RUN_BODY_PLACEHOLDER
@@ -189,6 +286,85 @@ unsafe fn run<O: Element>(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// f32-accumulated dense GEMM writing storage type `O`: `out[m,n] = a[m,k] ·
+/// b[n,k]ᵀ`. The single-group counterpart of [`run`] — same FP8-decode × block
+/// scale dequant, no grouping metadata and no per-group weight-scale offset.
+///
+/// # Safety
+///
+/// All pointers must be valid host addresses for the elements the descriptors
+/// and block dims address.
+unsafe fn run_dense<O: Element>(
+    out: &TensorMut<'_>,
+    a: &QuantizedTensorRef<'_>,
+    b: &QuantizedTensorRef<'_>,
+    a_blk: (usize, usize),
+    b_blk: (usize, usize),
+) {
+    unsafe {
+        let a_ptr = host_ptr(a.packed.ptr) as *const u8;
+        let a_scale = host_ptr(a.scales.ptr) as *const f32;
+        let b_ptr = host_ptr(b.packed.ptr) as *const u8;
+        let b_scale = host_ptr(b.scales.ptr) as *const f32;
+        let out_ptr = host_ptr(out.ptr) as *mut O;
+
+        // out is [m, n]; b is [n, k] (single group).
+        let m = out.desc.shape.dims[0];
+        let bshape = b.packed.desc.shape;
+        let n = bshape.dims[0];
+        let k = bshape.dims[1];
+        let (a_rows, a_cols) = a_blk;
+        let (b_rows, b_cols) = b_blk;
+        let a_kblocks = k.div_ceil(a_cols);
+        let b_kblocks = k.div_ceil(b_cols);
+
+        for r in 0..m {
+            for ni in 0..n {
+                let mut acc = 0.0f32;
+                for c in 0..k {
+                    let av = fp8_e4m3_to_f32(*a_ptr.add(r * k + c))
+                        * *a_scale.add((r / a_rows) * a_kblocks + c / a_cols);
+                    let bv = fp8_e4m3_to_f32(*b_ptr.add(ni * k + c))
+                        * *b_scale.add((ni / b_rows) * b_kblocks + c / b_cols);
+                    acc += av * bv;
+                }
+                *out_ptr.add(r * n + ni) = O::from_f32(acc);
+            }
+        }
+    }
+}
+
+/// f32-accumulated plain float GEMM: `out[m,n] = a[m,k] · b[n,k]ᵀ`, all operands
+/// storage type `T`. No quantization, no scales — the un-quantized counterpart of
+/// [`run_dense`], the oracle for the cuBLAS-backed `gemm`.
+///
+/// # Safety
+///
+/// All pointers must be valid host addresses for the elements the descriptors
+/// address.
+unsafe fn run_gemm<T: Element>(out: &TensorMut<'_>, a: &TensorRef<'_>, b: &TensorRef<'_>) {
+    unsafe {
+        let a_ptr = host_ptr(a.ptr) as *const T;
+        let b_ptr = host_ptr(b.ptr) as *const T;
+        let out_ptr = host_ptr(out.ptr) as *mut T;
+
+        // out is [m, n]; a is [m, k]; b is [n, k].
+        let m = out.desc.shape.dims[0];
+        let n = b.desc.shape.dims[0];
+        let k = b.desc.shape.dims[1];
+
+        for r in 0..m {
+            for ni in 0..n {
+                let mut acc = 0.0f32;
+                for c in 0..k {
+                    acc += (*a_ptr.add(r * k + c)).to_f32() * (*b_ptr.add(ni * k + c)).to_f32();
+                }
+                *out_ptr.add(r * n + ni) = T::from_f32(acc);
             }
         }
     }
@@ -333,6 +509,68 @@ mod tests {
                     let got = ob[row_g * N + ni].to_f32();
                     assert!((got - w).abs() <= TOL + TOL * w.abs(), "masked g{g} r{r} n{ni}: {got} vs {w}");
                 }
+            }
+        }
+    }
+
+    /// Dense form: `out[m,n] = a[m,k] · b[n,k]ᵀ`, single group, arbitrary M
+    /// (here M=5, not a multiple of 128), whole `[m, n]` compared.
+    #[test]
+    fn quant_gemm_matches_reference() {
+        const M: usize = 5;
+        let (akb, bkb) = (K / BLK, K / BLK);
+        let a_bytes = rand_fp8(M * K, 5);
+        let a_scale = rand_scales(M * akb, 500);
+        let b_bytes = rand_fp8(N * K, 6);
+        let b_scale = rand_scales((N / BLK) * bkb, 600);
+        let ob: Vec<bf16> = vec![bf16::from_f32(0.0); M * N];
+
+        let a = fp8(&a_bytes, &[M, K], &a_scale, 1, BLK);
+        let b = fp8(&b_bytes, &[N, K], &b_scale, BLK, BLK);
+        let out = TensorMut { ptr: dptr(&ob), desc: desc(DType::Bf16, &[M, N]), device: dev(), lifetime: PhantomData };
+        // SAFETY: all pointers address the host Vecs above, sized to the shapes.
+        unsafe { run_dense::<bf16>(&out, &a, &b, (1, BLK), (BLK, BLK)) };
+
+        for r in 0..M {
+            for ni in 0..N {
+                let mut acc = 0f32;
+                for c in 0..K {
+                    let av = fp8_e4m3_to_f32(a_bytes[r * K + c]) * a_scale[r * akb + c / BLK];
+                    let bv = fp8_e4m3_to_f32(b_bytes[ni * K + c])
+                        * b_scale[(ni / BLK) * bkb + c / BLK];
+                    acc += av * bv;
+                }
+                let w = bf16::from_f32(acc).to_f32();
+                let got = ob[r * N + ni].to_f32();
+                assert!((got - w).abs() <= TOL + TOL * w.abs(), "dense r{r} n{ni}: {got} vs {w}");
+            }
+        }
+    }
+
+    /// Plain float `gemm`: `out[m,n] = a[m,k] · b[n,k]ᵀ` over bf16 operands (no
+    /// quantization), arbitrary M, compared to an independent f32 dot.
+    #[test]
+    fn gemm_matches_reference() {
+        const M: usize = 5;
+        let av: Vec<bf16> = (0..M * K).map(|i| bf16::from_f32(unit(i) - 0.5)).collect();
+        let bv: Vec<bf16> = (0..N * K).map(|i| bf16::from_f32(unit(i + 7) - 0.5)).collect();
+        let ob: Vec<bf16> = vec![bf16::from_f32(0.0); M * N];
+
+        let a = TensorRef { ptr: dptr(&av), desc: desc(DType::Bf16, &[M, K]), device: dev(), lifetime: PhantomData };
+        let b = TensorRef { ptr: dptr(&bv), desc: desc(DType::Bf16, &[N, K]), device: dev(), lifetime: PhantomData };
+        let out = TensorMut { ptr: dptr(&ob), desc: desc(DType::Bf16, &[M, N]), device: dev(), lifetime: PhantomData };
+        // SAFETY: all pointers address the host Vecs above, sized to the shapes.
+        unsafe { run_gemm::<bf16>(&out, &a, &b) };
+
+        for r in 0..M {
+            for ni in 0..N {
+                let mut acc = 0f32;
+                for c in 0..K {
+                    acc += av[r * K + c].to_f32() * bv[ni * K + c].to_f32();
+                }
+                let w = bf16::from_f32(acc).to_f32();
+                let got = ob[r * N + ni].to_f32();
+                assert!((got - w).abs() <= TOL + TOL * w.abs(), "gemm r{r} n{ni}: {got} vs {w}");
             }
         }
     }

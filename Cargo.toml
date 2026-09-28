@@ -41,6 +41,11 @@ hal_api_cpu = { path = "crates/backends/cpu" }
 # Turn on the GPU-backed operator tests. Gated as an optional-dependency toggle
 # because Cargo `[features]` cannot forward into a dev-dependency; each forwards
 # into the backend feature that links its offline archive.
+#
+# `cuda` is the exception: it links no offline archive (cuBLAS is dlopen'd), so
+# it needs no toolkit to build and turns on the `gemm` operator test, which runs
+# end-to-end wherever a CUDA device is present.
+cuda = ["dep:hal_api_cuda", "hal_api_cuda/cuda"]
 flashinfer = ["dep:hal_api_cuda", "hal_api_cuda/flashinfer"]
 velos_kernels = ["dep:hal_api_cuda", "hal_api_cuda/velos_kernels"]
 deepgemm = ["dep:hal_api_cuda", "hal_api_cuda/deepgemm"]

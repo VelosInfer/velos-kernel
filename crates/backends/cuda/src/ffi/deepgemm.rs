@@ -69,11 +69,28 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+unsafe extern "C" {
+    fn deepgemm_dense_run(
+        variant_id: i32,
+        a: *const c_void,
+        sfa: *const f32,
+        b: *const c_void,
+        sfb: *const f32,
+        d: *mut c_void,
+        m: u32,
+        n: u32,
+        k: u32,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
 /// Which grouped form a routing entry describes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
     Contiguous,
     Masked,
+    /// Plain dense GEMM (`GemmType::Normal`, `num_groups == 1`).
+    Dense,
 }
 
 /// One row of the offline-captured routing table: for a fixed problem
@@ -383,6 +400,66 @@ pub(crate) fn grouped_masked(
             n as u32,
             k as u32,
             num_groups as u32,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, status)
+}
+
+/// Dense FP8 GEMM: `out[m,n] = a[m,k] @ b[n,k]ᵀ` over a single group
+/// (`GemmType::Normal`). No grouping metadata; unlike the contiguous form, `M`
+/// need not be 128-aligned — the dense kernel handles a partial final tile.
+pub(crate) fn dense(
+    op: &'static str,
+    device: DeviceId,
+    out: TensorMut<'_>,
+    a: QuantizedTensorRef<'_>,
+    b: QuantizedTensorRef<'_>,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let [m, n] = dims::<2>(op, "out", &out.desc.shape)?;
+    let [n_b, k] = dims::<2>(op, "b", &b.packed.desc.shape)?;
+    let [a_m, a_k] = dims::<2>(op, "a", &a.packed.desc.shape)?;
+
+    check_device(
+        op,
+        device,
+        &[
+            out.device,
+            a.packed.device,
+            a.scales.device,
+            b.packed.device,
+            b.scales.device,
+        ],
+    )?;
+    check_fp8(op, "a", &a, QuantGranularity::Block { rows: 1, cols: 128 })?;
+    check_fp8(op, "b", &b, QuantGranularity::Block { rows: 128, cols: 128 })?;
+    check_bf16_out(op, &out)?;
+
+    require(op, a_m == m, format!("a rows {a_m} must equal out rows {m}"))?;
+    require(op, a_k == k, format!("a K {a_k} must equal b K {k}"))?;
+    require(op, n == n_b, format!("out N {n} must equal b N {n_b}"))?;
+
+    let variant = select_variant(Form::Dense, n as u32, k as u32, 1, m as u32).ok_or_else(|| {
+        KernelError::UnsupportedConfig {
+            op,
+            detail: "no DeepGEMM variant compiled for this (n, k); \
+                     rerun scripts/build_deepgemm.sh with these shapes"
+                .into(),
+        }
+    })?;
+
+    let status = unsafe {
+        deepgemm_dense_run(
+            variant,
+            addr(a.packed.ptr) as *const c_void,
+            addr(a.scales.ptr) as *const f32,
+            addr(b.packed.ptr) as *const c_void,
+            addr(b.scales.ptr) as *const f32,
+            addr(out.ptr) as *mut c_void,
+            m as u32,
+            n as u32,
+            k as u32,
             stream as *mut c_void,
         )
     };

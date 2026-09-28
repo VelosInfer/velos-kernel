@@ -37,5 +37,8 @@ struct GroupedGemmArgs {
 // -1 for an unknown / absent variant id.
 int dispatch_contiguous(int variant_id, const GroupedGemmArgs& args);
 int dispatch_masked(int variant_id, const GroupedGemmArgs& args);
+// Dense (GemmType::Normal, num_groups == 1): `grouping` is null and `expected_m`
+// is 0; the argument bundle is otherwise shared with the grouped forms.
+int dispatch_dense(int variant_id, const GroupedGemmArgs& args);
 
 }  // namespace velos_deepgemm

@@ -23,13 +23,17 @@ hal_api = { path = "../../hal_api" }
 # corruption.
 #
 # NOTE (see the plan's verification caveat): exact feature names track cudarc's
-# releases (currently 0.19); adjust if a name drifts. We pull only `driver` —
-# cuBLAS/nvrtc/etc. arrive with the ops that need them. The bindings version is
-# pinned (`cuda-12080`) rather than probed from `nvcc`, both so the feature
-# builds on a driver-only deploy host and so the `sys::` symbol names this crate
-# calls stay put. Bump the `cuda-XXXXX` pin to match your target CUDA.
+# releases (currently 0.19); adjust if a name drifts. We pull `driver` plus
+# `cublas` — the latter backs the float `gemm` op and, like `driver`, is
+# dynamic-loading (it dlopens `libcublas` at run time), so it needs no CUDA
+# toolkit at build time and keeps the zero-toolkit default build intact.
+# Other libraries (nvrtc/etc.) arrive with the ops that need them. The bindings
+# version is pinned (`cuda-12080`) rather than probed from `nvcc`, both so the
+# feature builds on a driver-only deploy host and so the `sys::` symbol names
+# this crate calls stay put. Bump the `cuda-XXXXX` pin to match your target CUDA.
 cudarc = { version = "0.19", default-features = false, optional = true, features = [
     "driver",
+    "cublas",
     "dynamic-loading",
     "cuda-12080",
 ] }
