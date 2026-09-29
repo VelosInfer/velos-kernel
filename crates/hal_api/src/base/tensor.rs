@@ -104,6 +104,22 @@ impl TensorDesc {
         TensorDesc { dtype: self.dtype, shape: self.shape, layout: Layout::Contiguous }
     }
 
+    /// Whether this descriptor is *already* row-major and gap-free — what a
+    /// [`materialize`](crate::ops::transform::TransformOps::materialize) would
+    /// produce, and the layout every backend is required to accept.
+    ///
+    /// A [`Contiguous`](Layout::Contiguous) layout always is; a
+    /// [`Strided`](Layout::Strided) one only when its strides equal the
+    /// row-major strides of its shape — an identity `permute`, a slice along the
+    /// outermost axis, and the like. This is the predicate a caller uses to skip
+    /// a repack that the layout *tag* alone would wrongly force.
+    pub fn is_contiguous(&self) -> bool {
+        match self.layout {
+            Layout::Contiguous => true,
+            Layout::Strided(s) => s == Strides::row_major(&self.shape),
+        }
+    }
+
     /// **Not yet implemented.** Reinterprets the elements under a new shape
     /// without moving them, when the current layout permits it. The interface is
     /// reserved so call sites can be written against it; today it always returns
@@ -259,6 +275,42 @@ impl<'a> TensorMut<'a> {
     /// **Not yet implemented**; see [`TensorDesc::reshape`].
     pub fn reshape(self, dims: &[usize]) -> Result<Self> {
         Ok(Self { desc: self.desc.reshape(dims)?, ..self })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(dims: &[usize], layout: Layout) -> TensorDesc {
+        let mut shape = Shape { rank: dims.len() as u8, dims: [0; MAX_RANK] };
+        shape.dims[..dims.len()].copy_from_slice(dims);
+        TensorDesc { dtype: DType::F32, shape, layout }
+    }
+
+    fn strided(dims: &[usize], strides: &[isize]) -> Layout {
+        let mut s = [0isize; MAX_RANK];
+        s[..strides.len()].copy_from_slice(strides);
+        Layout::Strided(Strides { rank: dims.len() as u8, strides: s })
+    }
+
+    #[test]
+    fn a_contiguous_layout_is_contiguous() {
+        assert!(desc(&[2, 3], Layout::Contiguous).is_contiguous());
+        assert!(desc(&[], Layout::Contiguous).is_contiguous()); // rank-0
+    }
+
+    #[test]
+    fn row_major_strides_count_as_contiguous() {
+        // An explicit-strides view that happens to be row-major — e.g. a slice
+        // along the outermost axis — needs no repack.
+        assert!(desc(&[2, 3], strided(&[2, 3], &[3, 1])).is_contiguous());
+    }
+
+    #[test]
+    fn a_gap_or_a_transpose_is_not_contiguous() {
+        assert!(!desc(&[2, 3], strided(&[2, 3], &[4, 1])).is_contiguous()); // inner row gap
+        assert!(!desc(&[3, 2], strided(&[3, 2], &[1, 3])).is_contiguous()); // transposed
     }
 }
 
