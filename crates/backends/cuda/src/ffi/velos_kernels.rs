@@ -35,6 +35,17 @@ unsafe extern "C" {
         dtype: i32,
         stream: *mut c_void,
     ) -> i32;
+
+    fn velos_materialize(
+        src: *const c_void,
+        out: *mut c_void,
+        dims: *const i64,
+        strides: *const i64,
+        rank: i32,
+        n: usize,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Absolute device address behind a [`DevicePtr`]. Valid because this backend
@@ -117,6 +128,39 @@ pub(crate) fn sigmoid_and_mul(
             addr(gate) as *const c_void,
             addr(x) as *const c_void,
             addr(out) as *mut c_void,
+            n,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, dtype, status)
+}
+
+/// Enqueues a strided→contiguous repack: `out[o] = src[Σ idx[d]·strides[d]]`
+/// over `n = Π dims` output elements, `out` written densely row-major. `dims`
+/// and `strides` are the source's per-axis extents and element strides (same
+/// length = rank). Moves elements only — `dtype` fixes the element width, never
+/// a cast.
+pub(crate) fn materialize(
+    op: &'static str,
+    out: DevicePtr,
+    src: DevicePtr,
+    dims: &[i64],
+    strides: &[i64],
+    n: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_ffi(op, dtype, -3);
+    };
+    let status = unsafe {
+        velos_materialize(
+            addr(src) as *const c_void,
+            addr(out) as *mut c_void,
+            dims.as_ptr(),
+            strides.as_ptr(),
+            dims.len() as i32,
             n,
             code,
             stream as *mut c_void,

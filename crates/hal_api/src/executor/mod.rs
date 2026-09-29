@@ -77,6 +77,7 @@ mod elementwise_wrapper;
 mod matmul_wrapper;
 mod norm_wrapper;
 mod position_wrapper;
+mod transform_wrapper;
 
 pub use attention_wrapper::PreparedAttn;
 

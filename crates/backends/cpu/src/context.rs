@@ -53,6 +53,10 @@ fn capabilities() -> Capabilities {
             granularity: QuantGranularity::Block { rows: 1, cols: 128 },
         }],
         max_rank: MAX_RANK as u8,
+        // Coarse global default: most groups are contiguous-only. The `Transform`
+        // group is the deliberate exception — it exists to *consume* strided
+        // input — and advertises that through its `LayoutRequirement::Any`
+        // below rather than by flipping this flag.
         strided_operands: false,
         broadcasting: false,
         op_groups: vec![
@@ -62,6 +66,7 @@ fn capabilities() -> Capabilities {
             OpGroup::Elementwise,
             OpGroup::Collective,
             OpGroup::Position,
+            OpGroup::Transform,
         ],
         features: FeatureSet::default(), // inline execution: no concurrency features
         layout_requirements: vec![
@@ -71,6 +76,8 @@ fn capabilities() -> Capabilities {
             (OpGroup::Elementwise, LayoutRequirement::Contiguous),
             (OpGroup::Collective, LayoutRequirement::Contiguous),
             (OpGroup::Position, LayoutRequirement::Contiguous),
+            // `materialize` is the one op that accepts a strided operand.
+            (OpGroup::Transform, LayoutRequirement::Any),
         ],
     }
 }

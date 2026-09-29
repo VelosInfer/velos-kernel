@@ -44,6 +44,23 @@ pub enum DType {
     Bool,
 }
 
+impl DType {
+    /// Size of one element of this dtype, in bytes.
+    ///
+    /// Every dtype the kernel layer exposes occupies a whole number of bytes
+    /// (sub-byte formats are only reachable packed; see the [`DType`] docs), so
+    /// this is exact. Used by view builders to turn an element offset into the
+    /// byte offset a [`DevicePtr`](crate::tensor::DevicePtr) carries.
+    pub const fn size_bytes(self) -> usize {
+        match self {
+            DType::F64 | DType::I64 | DType::U64 => 8,
+            DType::F32 | DType::Tf32 | DType::I32 | DType::U32 => 4,
+            DType::F16 | DType::Bf16 | DType::I16 | DType::U16 => 2,
+            DType::F8E4M3 | DType::F8E5M2 | DType::I8 | DType::U8 | DType::Bool => 1,
+        }
+    }
+}
+
 /// Coarse classification of a [`DType`], used by operation contracts that
 /// accept "any float" or "any integer".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

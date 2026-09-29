@@ -9,7 +9,8 @@ use core::marker::PhantomData;
 
 use crate::device::DeviceId;
 use crate::dtype::DType;
-use crate::shape::{Layout, Shape};
+use crate::error::{KernelError, Result};
+use crate::shape::{DimRange, Layout, Shape, Strides, MAX_RANK};
 
 /// A location in device memory.
 ///
@@ -37,6 +38,116 @@ pub struct TensorDesc {
     /// Memory layout.
     pub layout: Layout,
 }
+
+impl TensorDesc {
+    /// This operand's element strides made explicit: the stored `Strided`
+    /// strides, or the row-major strides a `Contiguous` layout implies. The
+    /// common currency the view builders reason in.
+    fn element_strides(&self) -> Strides {
+        match self.layout {
+            Layout::Contiguous => Strides::row_major(&self.shape),
+            Layout::Strided(s) => s,
+        }
+    }
+
+    /// Reorders the axes by `perm`: axis `i` of the result is axis `perm[i]` of
+    /// `self` (`[tokens, heads, dim].permute(&[1, 0, 2])` → `[heads, tokens,
+    /// dim]`). Pure metadata — no bytes move — so the result is a
+    /// [`Strided`](Layout::Strided) view whose strides follow the moved axes; a
+    /// following [`materialize`](crate::ops::transform::TransformOps::materialize) is
+    /// what packs it. `perm` must be a permutation of `0..rank`.
+    pub fn permute(&self, perm: &[usize]) -> TensorDesc {
+        let rank = self.shape.rank as usize;
+        assert_eq!(perm.len(), rank, "permute: perm length must equal rank {rank}");
+        let src = self.element_strides();
+        let mut dims = [0usize; MAX_RANK];
+        let mut strides = [0isize; MAX_RANK];
+        let mut seen = [false; MAX_RANK];
+        for (i, &p) in perm.iter().enumerate() {
+            assert!(p < rank, "permute: axis {p} out of range for rank {rank}");
+            assert!(!seen[p], "permute: axis {p} repeated");
+            seen[p] = true;
+            dims[i] = self.shape.dims[p];
+            strides[i] = src.strides[p];
+        }
+        TensorDesc {
+            dtype: self.dtype,
+            shape: Shape { rank: self.shape.rank, dims },
+            layout: Layout::Strided(Strides { rank: self.shape.rank, strides }),
+        }
+    }
+
+    /// A view with hand-specified extents and element `strides` over the same
+    /// storage — the escape hatch for layouts the other builders don't spell
+    /// (e.g. an overlapping window). Caller asserts the strides stay in bounds
+    /// of the allocation. `dims` and `strides` must be the same length, at most
+    /// [`MAX_RANK`].
+    pub fn as_strided(&self, dims: &[usize], strides: &[isize]) -> TensorDesc {
+        assert_eq!(dims.len(), strides.len(), "as_strided: dims/strides length mismatch");
+        assert!(dims.len() <= MAX_RANK, "as_strided: rank {} exceeds MAX_RANK", dims.len());
+        let rank = dims.len() as u8;
+        let mut d = [0usize; MAX_RANK];
+        let mut s = [0isize; MAX_RANK];
+        d[..dims.len()].copy_from_slice(dims);
+        s[..strides.len()].copy_from_slice(strides);
+        TensorDesc {
+            dtype: self.dtype,
+            shape: Shape { rank, dims: d },
+            layout: Layout::Strided(Strides { rank, strides: s }),
+        }
+    }
+
+    /// The same shape and dtype laid out row-major and gap-free: the target
+    /// descriptor a [`materialize`](crate::ops::transform::TransformOps::materialize)
+    /// call writes into.
+    pub fn contiguous(&self) -> TensorDesc {
+        TensorDesc { dtype: self.dtype, shape: self.shape, layout: Layout::Contiguous }
+    }
+
+    /// **Not yet implemented.** Reinterprets the elements under a new shape
+    /// without moving them, when the current layout permits it. The interface is
+    /// reserved so call sites can be written against it; today it always returns
+    /// [`InvalidArgument`](KernelError::InvalidArgument).
+    pub fn reshape(&self, _dims: &[usize]) -> Result<TensorDesc> {
+        Err(KernelError::InvalidArgument {
+            op: "reshape",
+            detail: "TensorDesc::reshape is not yet implemented".into(),
+        })
+    }
+}
+
+/// Narrows `desc` along `dim` to `range`, returning the sliced descriptor and
+/// the byte offset the new origin sits at. The result always carries explicit
+/// [`Strided`](Layout::Strided) strides (those of the parent), so a slice of a
+/// contiguous parent correctly describes the gaps a sub-range introduces.
+fn slice_desc(desc: &TensorDesc, dim: usize, range: DimRange) -> (TensorDesc, usize) {
+    let rank = desc.shape.rank as usize;
+    assert!(dim < rank, "slice: dim {dim} out of range for rank {rank}");
+    let extent = desc.shape.dims[dim];
+    assert!(
+        range.start <= range.end && range.end <= extent,
+        "slice: range {}..{} out of bounds for extent {extent}",
+        range.start,
+        range.end,
+    );
+    let strides = desc.element_strides();
+    let stride = strides.strides[dim];
+    // The builders only ever produce non-negative strides; a negative-stride
+    // origin shift would move backwards, which nothing needs yet.
+    assert!(stride >= 0, "slice: negative stride on axis {dim} not supported");
+    let delta = range.start * stride as usize * desc.dtype.size_bytes();
+    let mut dims = desc.shape.dims;
+    dims[dim] = range.end - range.start;
+    (
+        TensorDesc {
+            dtype: desc.dtype,
+            shape: Shape { rank: desc.shape.rank, dims },
+            layout: Layout::Strided(strides),
+        },
+        delta,
+    )
+}
+
 
 /// A read-only view of a tensor in device memory.
 ///
@@ -86,3 +197,68 @@ pub struct TensorMut<'a> {
     /// Ties the view to the lifetime of the owning allocation.
     pub lifetime: PhantomData<&'a mut u8>,
 }
+
+impl<'a> TensorRef<'a> {
+    /// Narrows this view along `dim` to the half-open `range`, moving the origin
+    /// and shrinking that extent. The result carries explicit strides, so a
+    /// slice of a contiguous parent correctly describes any gaps (feed it to
+    /// [`materialize`](crate::ops::transform::TransformOps::materialize) to pack it).
+    pub fn slice(self, dim: usize, range: DimRange) -> Self {
+        let (desc, delta) = slice_desc(&self.desc, dim, range);
+        Self {
+            ptr: DevicePtr { base: self.ptr.base, byte_offset: self.ptr.byte_offset + delta },
+            desc,
+            device: self.device,
+            lifetime: self.lifetime,
+        }
+    }
+
+    /// Reorders the axes; see [`TensorDesc::permute`]. Pure metadata: the pointer
+    /// is unchanged.
+    pub fn permute(self, perm: &[usize]) -> Self {
+        Self { desc: self.desc.permute(perm), ..self }
+    }
+
+    /// Reinterprets the storage with explicit extents/strides; see
+    /// [`TensorDesc::as_strided`]. Pure metadata.
+    pub fn as_strided(self, dims: &[usize], strides: &[isize]) -> Self {
+        Self { desc: self.desc.as_strided(dims, strides), ..self }
+    }
+
+    /// **Not yet implemented**; see [`TensorDesc::reshape`].
+    pub fn reshape(self, dims: &[usize]) -> Result<Self> {
+        Ok(Self { desc: self.desc.reshape(dims)?, ..self })
+    }
+}
+
+impl<'a> TensorMut<'a> {
+    /// Narrows this writable view along `dim` to the half-open `range`. Consumes
+    /// `self`, so the narrower view is the only one that survives — exclusivity
+    /// is preserved. See [`TensorRef::slice`].
+    pub fn slice(self, dim: usize, range: DimRange) -> Self {
+        let (desc, delta) = slice_desc(&self.desc, dim, range);
+        Self {
+            ptr: DevicePtr { base: self.ptr.base, byte_offset: self.ptr.byte_offset + delta },
+            desc,
+            device: self.device,
+            lifetime: self.lifetime,
+        }
+    }
+
+    /// Reorders the axes; see [`TensorDesc::permute`]. Pure metadata.
+    pub fn permute(self, perm: &[usize]) -> Self {
+        Self { desc: self.desc.permute(perm), ..self }
+    }
+
+    /// Reinterprets the storage with explicit extents/strides; see
+    /// [`TensorDesc::as_strided`]. Pure metadata.
+    pub fn as_strided(self, dims: &[usize], strides: &[isize]) -> Self {
+        Self { desc: self.desc.as_strided(dims, strides), ..self }
+    }
+
+    /// **Not yet implemented**; see [`TensorDesc::reshape`].
+    pub fn reshape(self, dims: &[usize]) -> Result<Self> {
+        Ok(Self { desc: self.desc.reshape(dims)?, ..self })
+    }
+}
+

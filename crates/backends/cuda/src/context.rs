@@ -110,6 +110,10 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
         // flashinfer); it assumes contiguous rows.
         op_groups.push(OpGroup::Elementwise);
         layout_requirements.push((OpGroup::Elementwise, LayoutRequirement::Contiguous));
+        // `materialize` (same archive) is the one op that *consumes* a strided
+        // operand — the strided→contiguous repack — so it advertises `Any`.
+        op_groups.push(OpGroup::Transform);
+        layout_requirements.push((OpGroup::Transform, LayoutRequirement::Any));
     }
     if cfg!(feature = "cuda") {
         // The float `gemm` (cuBLAS) is available on any `cuda` build; the FP8

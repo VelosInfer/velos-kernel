@@ -123,6 +123,45 @@ cudaError_t launch_sigmoid_mul(const T* gate, const T* x, T* out, size_t n, cuda
   return cudaGetLastError();
 }
 
+// Strided -> contiguous repack (the numerical twin of the CPU reference
+// `materialize`). One thread per *output* element: decode the linear output
+// index into a multi-index over `dims` (row-major, innermost fastest), then
+// gather `src[Σ idx[d]·strides[d]]`. A pure element move — no f32 widening — so
+// the dtype only fixes the element width. `MAX_RANK` mirrors the Rust side (8).
+constexpr int kMaxRank = 8;
+struct MaterializeParams {
+  int rank;
+  int64_t dims[kMaxRank];
+  int64_t strides[kMaxRank];  // element strides of `src`, one per axis
+};
+
+template <typename T>
+__global__ void MaterializeKernel(const T* __restrict__ src, T* __restrict__ out,
+                                  MaterializeParams p, size_t n) {
+  for (size_t o = blockIdx.x * blockDim.x + threadIdx.x; o < n;
+       o += size_t(gridDim.x) * blockDim.x) {
+    size_t rem = o;
+    int64_t off = 0;
+    for (int d = p.rank - 1; d >= 0; --d) {  // innermost axis first
+      int64_t dim = p.dims[d];
+      off += static_cast<int64_t>(rem % static_cast<size_t>(dim)) * p.strides[d];
+      rem /= static_cast<size_t>(dim);
+    }
+    out[o] = src[off];
+  }
+}
+
+template <typename T>
+cudaError_t launch_materialize(const T* src, T* out, const MaterializeParams& p, size_t n,
+                               cudaStream_t stream) {
+  if (n == 0) return cudaSuccess;  // empty tensor: nothing to move
+  constexpr int kBlock = 256;
+  size_t grid = (n + kBlock - 1) / kBlock;
+  if (grid > 65535) grid = 65535;  // grid-stride loop covers the overflow
+  MaterializeKernel<T><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(src, out, p, n);
+  return cudaGetLastError();
+}
+
 }  // namespace
 
 extern "C" {
@@ -170,6 +209,35 @@ int velos_sigmoid_and_mul(const void* gate, const void* x, void* out, size_t n, 
       return static_cast<int>(launch_sigmoid_mul<nv_bfloat16>(
           static_cast<const nv_bfloat16*>(gate), static_cast<const nv_bfloat16*>(x),
           static_cast<nv_bfloat16*>(out), n, s));
+    default:
+      return -3;
+  }
+}
+
+// out[o] = src[gather(o)]: repack a strided `src` into the dense, row-major
+// `out` of the same shape. `dims`/`strides` are host pointers of length `rank`
+// (element strides of `src`); `n` is the element count (Π dims). dtype selects
+// the element width only (0=f32,1=f16,2=bf16) — this moves elements, never
+// casts. Returns a cudaError_t as int; -3 for an unsupported dtype.
+int velos_materialize(const void* src, void* out, const int64_t* dims, const int64_t* strides,
+                      int rank, size_t n, int dtype, void* stream) {
+  MaterializeParams p;
+  p.rank = rank;
+  for (int i = 0; i < rank && i < kMaxRank; ++i) {
+    p.dims[i] = dims[i];
+    p.strides[i] = strides[i];
+  }
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  switch (dtype) {
+    case 0:
+      return static_cast<int>(launch_materialize<float>(
+          static_cast<const float*>(src), static_cast<float*>(out), p, n, s));
+    case 1:
+      return static_cast<int>(launch_materialize<__half>(
+          static_cast<const __half*>(src), static_cast<__half*>(out), p, n, s));
+    case 2:
+      return static_cast<int>(launch_materialize<nv_bfloat16>(
+          static_cast<const nv_bfloat16*>(src), static_cast<nv_bfloat16*>(out), p, n, s));
     default:
       return -3;
   }

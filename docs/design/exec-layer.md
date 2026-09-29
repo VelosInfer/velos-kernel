@@ -108,7 +108,7 @@ backend               变体候选集、选择启发式、kernel 本体
 
 | 带 plan | 不带 plan |
 | --- | --- |
-| `Matmul`、`Attention`、`Quant`（量化 GEMM）、将来 `Moe` | `Transfer`、`Shape`、`Elementwise`、`Reduce`、`Norm`、`Position`、`Sampling` |
+| `Matmul`、`Attention`、`Quant`（量化 GEMM）、将来 `Moe` | `Transfer`、`Transform`、`Elementwise`、`Reduce`、`Norm`、`Position`、`Sampling` |
 
 不带 plan 的组，行为由参数完全决定，后端内部即便有微选择（向量化宽度）也便宜到可以 launch 时现判；给它们加 plan 只会让签名和启动期逻辑变重。带 plan 的组，其原本的 `*_workspace_size()` 自由函数查询**取消**，由 `OpPlan::workspace_size` 替代（消灭两条路径）。
 

@@ -546,7 +546,7 @@ pub struct FeatureSet {
 | 组 | 是否必需 | 职责 | 为什么在这一层 |
 | --- | --- | --- | --- |
 | `Transfer` | 必需 | H2D / D2H / D2D / peer 拷贝、memset、strided 张量拷贝 | 每种 runtime 的拷贝语义和 pinned 要求都不同 |
-| `Shape` | 必需 | contiguous 物化、dtype cast、concat / split、gather / scatter、index_select、repeat_interleave | 访存模式与硬件强相关 |
+| `Transform` | 必需 | contiguous 物化、dtype cast、concat / split、gather / scatter、index_select、repeat_interleave | 访存模式与硬件强相关 |
 | `Elementwise` | 必需 | 一元 / 二元 / 比较、`axpby`、`glu`、clamp、fill、select | 带宽瓶颈算子，向量化方式各硬件不同 |
 | `Reduce` | 必需 | reduce、argmax/argmin、softmax、log_softmax、sort、top_k | 归约的并行策略是硬件特有的 |
 | `Matmul` | 必需 | GEMM / batched / grouped，带 epilogue 融合 | 这是厂商库价值最大的地方 |
@@ -640,6 +640,6 @@ k.matmul(attn_out.as_mut(), ctx_states.as_ref(), wo.as_ref(), None, &plan.o_gemm
 
 ## 10. 下一步
 
-按你确认的结论，下一步只做一件事：**声明 §5 表格里必需的五个组（`Transfer` / `Shape` / `Elementwise` / `Reduce` / `Matmul`）的 trait，仍然不写实现**，并把它们挂到 `Kernels` 上。确认后再往下推进 `Norm` / `Position` / `Attention`。
+按你确认的结论，下一步只做一件事：**声明 §5 表格里必需的五个组（`Transfer` / `Transform` / `Elementwise` / `Reduce` / `Matmul`）的 trait，仍然不写实现**，并把它们挂到 `Kernels` 上。确认后再往下推进 `Norm` / `Position` / `Attention`。
 
 （进展注记：`Norm` 组的 `rms_norm` 已提前落地为端到端探路者——`ops::norm::NormOps` 挂上 `Kernels`、`exec::Executor` 长出配对转发方法，算子实现归厂商后端所有：`crates/backends/cpu`（参考实现，标量 + NEON 变体、内联执行）与 `crates/backends/cuda`（结构骨架，kernel 本体随 FFI 落地）。变体选择政策已定：**一律 launch 期查表分发**，键为每个算子自定义的小 struct（永不启发式、永不实测）；启动期 `plan_*` + `OpPlan` 句柄机制已移除，理由见 `exec-layer.md` 顶部的决策变更说明。可运行示例 `cargo run -p hal_api_cpu --example end_to_end` 验证整条链路。后端 crate 的文件布局即模板：`src/ops/` 每组一个文件，`context.rs` 的能力上报与 `ops/` 的实现同一次变更内保持一致。同功能多实现（变体）的注册与 launch 期分发骨架是跨厂商公共机制，提供在 `hal_api::variant`（`VariantSet`，可选用）；主机侧计算的 dtype 泛型辅助提供在 `hal_api::element`（`Element` trait + `half` 重导出，candle `Map1`/`UnaryOpT` 同款模式）——CPU 后端的 `ops/norm.rs` 同时是两者的用例：一份泛型标量实现按 `(dtype, hidden)` 键注册 f32/f16/bf16 三个单态化 + NEON 快路径。）

@@ -112,7 +112,7 @@ pub enum OpGroup {
     Transfer,
     /// Layout materialisation, dtype casts, concat/split, gather/scatter.
     /// Mandatory.
-    Shape,
+    Transform,
     /// Element-wise arithmetic, activations, and the small set of fusions worth
     /// having (residual add, gated linear unit). Mandatory.
     Elementwise,

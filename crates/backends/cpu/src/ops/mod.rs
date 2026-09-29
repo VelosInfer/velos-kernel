@@ -17,6 +17,7 @@ mod elementwise;
 mod matmul;
 mod norm;
 mod position;
+mod transform;
 
 pub(crate) use collective::CpuCommProvider;
 
