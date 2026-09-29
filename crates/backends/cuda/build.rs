@@ -10,9 +10,52 @@ use std::path::PathBuf;
 
 fn main() {
     link_flashinfer();
+    link_native_kernels();
     link_velos_kernels();
     link_deepgemm();
     link_nccl();
+}
+
+/// Links the archive produced by `scripts/build_cuda_kernels.sh`.  This is
+/// separate from the older `velos_kernels` feature: the upstream archive only
+/// contains the elementwise/transform/quant shim, while this archive also
+/// contains the native Gated Delta and RMSNorm translation units.
+fn link_native_kernels() {
+    if std::env::var_os("CARGO_FEATURE_NATIVE_KERNELS").is_none() {
+        return;
+    }
+
+    let arch = std::env::var("VELOS_CUDA_ARCH")
+        .or_else(|_| std::env::var("FLASHINFER_ARCH"))
+        .unwrap_or_else(|_| "sm90".to_string());
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let prebuilt_dir = std::env::var_os("VELOS_PREBUILT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("prebuilt").join(&arch));
+    let lib = prebuilt_dir.join("libvelos_gdn_kernels.a");
+    let stamp = prebuilt_dir.join("stamp.gdn.txt");
+
+    println!("cargo:rerun-if-changed={}", stamp.display());
+    println!("cargo:rerun-if-env-changed=VELOS_PREBUILT_DIR");
+    println!("cargo:rerun-if-env-changed=VELOS_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=FLASHINFER_ARCH");
+    if !lib.exists() {
+        panic!(
+            "\n\
+             native-kernels feature is on but the prebuilt library is missing:\n  \
+             {}\n\n\
+             Build it once (needs the CUDA toolkit):\n  \
+             ./scripts/build_cuda_kernels.sh {arch}\n\n\
+             It caches the result under prebuilt/{arch}/.\n",
+            lib.display()
+        );
+    }
+
+    println!("cargo:rustc-link-search=native={}", prebuilt_dir.display());
+    println!("cargo:rustc-link-lib=static=velos_gdn_kernels");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    link_cuda_runtime_dir();
 }
 
 /// Links the offline-compiled FlashInfer attention archive under the

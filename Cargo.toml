@@ -50,6 +50,18 @@ flashinfer = ["dep:hal_api_cuda", "hal_api_cuda/flashinfer"]
 velos_kernels = ["dep:hal_api_cuda", "hal_api_cuda/velos_kernels"]
 deepgemm = ["dep:hal_api_cuda", "hal_api_cuda/deepgemm"]
 nccl = ["dep:hal_api_cuda", "hal_api_cuda/nccl"]
+native-kernels = ["dep:hal_api_cuda", "hal_api_cuda/native-kernels"]
+flashinfer-gdn = [
+    "native-kernels",
+    "dep:hal_api_cuda",
+    "hal_api_cuda/flashinfer-gdn",
+    "hal_api_cuda/native-kernels",
+]
+
+[[bench]]
+name = "gated_delta"
+harness = false
+required-features = ["native-kernels"]
 
 [workspace.package]
 version = "0.0.1"

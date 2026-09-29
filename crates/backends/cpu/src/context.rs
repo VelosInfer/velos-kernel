@@ -68,6 +68,7 @@ fn capabilities() -> Capabilities {
             OpGroup::Position,
             OpGroup::Transform,
             OpGroup::Quant,
+            OpGroup::LinearAttention,
         ],
         features: FeatureSet::default(), // inline execution: no concurrency features
         layout_requirements: vec![
@@ -82,6 +83,7 @@ fn capabilities() -> Capabilities {
             // The activation quantizer packs a contiguous src; a strided view is
             // `materialize`d first (same division of labour as every non-Transform group).
             (OpGroup::Quant, LayoutRequirement::Contiguous),
+            (OpGroup::LinearAttention, LayoutRequirement::Contiguous),
         ],
     }
 }

@@ -14,6 +14,7 @@
 mod attention;
 mod collective;
 mod elementwise;
+mod gated_delta;
 mod fp8;
 mod matmul;
 mod norm;

@@ -1,0 +1,1072 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSM 算子接入流程 · VelosInfer</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-0: #f4f4f2;
+    --surface-1: #fcfcfb;
+    --surface-2: #f0efec;
+    --border:    #dedcd6;
+    --border-strong: #c6c3ba;
+    --text-primary:   #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted:     #78766f;
+    --series-1: #2a78d6;
+    --series-2: #eb6834;
+    --good:     #0ca30c;
+    --critical: #d03b3b;
+    --code-bg:  #f0efec;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+            "Microsoft YaHei", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --surface-0: #111110;
+      --surface-1: #1a1a19;
+      --surface-2: #232322;
+      --border:    #34342f;
+      --border-strong: #4a4943;
+      --text-primary:   #ffffff;
+      --text-secondary: #c3c2b7;
+      --text-muted:     #8f8d84;
+      --series-1: #3987e5;
+      --series-2: #d95926;
+      --good:     #0ca30c;
+      --critical: #d03b3b;
+      --code-bg:  #232322;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface-0: #111110;
+    --surface-1: #1a1a19;
+    --surface-2: #232322;
+    --border:    #34342f;
+    --border-strong: #4a4943;
+    --text-primary:   #ffffff;
+    --text-secondary: #c3c2b7;
+    --text-muted:     #8f8d84;
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --good:     #0ca30c;
+    --critical: #d03b3b;
+    --code-bg:  #232322;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--surface-0);
+    color: var(--text-primary);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.75;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 64px 24px 120px; }
+
+  /* ── masthead ─────────────────────────────────────────── */
+  .masthead { margin-bottom: 56px; }
+  .eyebrow {
+    font-family: var(--mono); font-size: 12px; letter-spacing: .1em;
+    text-transform: uppercase; color: var(--text-muted); margin-bottom: 14px;
+  }
+  h1 { font-size: 40px; line-height: 1.2; margin: 0 0 16px; letter-spacing: -.02em; font-weight: 650; }
+  .standfirst { font-size: 18px; color: var(--text-secondary); margin: 0; max-width: 62ch; }
+  .meta {
+    margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12.5px; color: var(--text-muted);
+    display: flex; flex-wrap: wrap; gap: 8px 22px;
+  }
+
+  h2 {
+    font-size: 25px; margin: 64px 0 8px; letter-spacing: -.01em; font-weight: 640;
+    padding-top: 26px; border-top: 1px solid var(--border);
+  }
+  h2 .num {
+    font-family: var(--mono); font-size: 13px; color: var(--series-1);
+    margin-right: 12px; font-weight: 500; vertical-align: 2px;
+  }
+  h3 { font-size: 17px; margin: 32px 0 6px; font-weight: 620; }
+  p { margin: 12px 0; }
+  .lede { color: var(--text-secondary); margin: 14px 0 26px; max-width: 66ch; }
+
+  code {
+    font-family: var(--mono); font-size: .875em;
+    background: var(--code-bg); padding: 2px 6px; border-radius: 5px;
+    border: 1px solid var(--border);
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 16px 18px; overflow-x: auto;
+    font-family: var(--mono); font-size: 13px; line-height: 1.65; margin: 16px 0;
+  }
+  pre code { background: none; border: none; padding: 0; font-size: inherit; }
+  .cmt { color: var(--text-muted); }
+
+  /* ── call chain schematic ─────────────────────────────── */
+  .chain { margin: 30px 0 10px; }
+  .chain-row {
+    display: grid; grid-template-columns: 132px 1fr; gap: 18px; align-items: center;
+    padding: 13px 16px; background: var(--surface-1);
+    border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .chain-row + .chain-row { margin-top: 10px; }
+  .chain-crate {
+    font-family: var(--mono); font-size: 11.5px; color: var(--text-muted);
+    letter-spacing: .03em; line-height: 1.4;
+  }
+  .chain-what { font-size: 14.5px; }
+  .chain-what b { font-weight: 620; }
+  .chain-what span { color: var(--text-secondary); }
+  .chain-row.accent { border-color: var(--series-1); border-width: 1.5px; }
+  .chain-arrow {
+    text-align: center; color: var(--border-strong); font-size: 13px;
+    line-height: 1; margin: 7px 0; font-family: var(--mono);
+  }
+
+  /* ── step cards ───────────────────────────────────────── */
+  .step {
+    background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 22px 24px; margin: 18px 0;
+  }
+  .step-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 4px; }
+  .step-n {
+    font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--surface-1);
+    background: var(--series-1); border-radius: 5px; padding: 3px 8px;
+    flex: none; letter-spacing: .04em;
+  }
+  .step-title { font-size: 17px; font-weight: 620; margin: 0; }
+  .step-where {
+    font-family: var(--mono); font-size: 12px; color: var(--text-muted);
+    margin: 8px 0 12px; display: block; word-break: break-all;
+  }
+  .step p:last-child { margin-bottom: 0; }
+  .why {
+    border-left: 2.5px solid var(--series-1); padding-left: 14px;
+    color: var(--text-secondary); font-size: 14.5px; margin: 14px 0 0;
+  }
+  .why b { color: var(--text-primary); font-weight: 620; }
+
+  /* ── pitfall cards ────────────────────────────────────── */
+  .pit {
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--surface-1); padding: 20px 22px; margin: 14px 0;
+    border-left: 3px solid var(--critical);
+  }
+  .pit-head { font-weight: 620; font-size: 16px; margin-bottom: 2px; }
+  .pit-tag {
+    font-family: var(--mono); font-size: 11px; color: var(--text-muted);
+    letter-spacing: .04em; display: block; margin-bottom: 10px;
+  }
+  .pit p { font-size: 14.5px; margin: 10px 0; }
+  .pit p:last-child { margin-bottom: 0; }
+
+  /* ── chart ────────────────────────────────────────────── */
+  figure { margin: 26px 0; }
+  .viz-root { background: var(--surface-1); border: 1px solid var(--border);
+              border-radius: var(--radius); padding: 22px 20px 14px; }
+  .viz-title { font-size: 15px; font-weight: 620; margin: 0 0 3px; }
+  .viz-sub { font-size: 13px; color: var(--text-secondary); margin: 0 0 18px; }
+  .legend { display: flex; gap: 20px; margin: 0 0 12px; font-size: 13px;
+            color: var(--text-secondary); }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .swatch { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+  svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .grid-line { stroke: var(--border); stroke-width: 1; }
+  .axis-text { fill: var(--text-muted); font-size: 11px; font-family: var(--mono); }
+  .cat-text  { fill: var(--text-secondary); font-size: 12px; }
+  .val-text  { fill: var(--text-primary); font-size: 11.5px; font-family: var(--mono); font-weight: 500; }
+  .bar { transition: opacity .12s; }
+  .bar-group:hover .bar { opacity: .55; }
+  .bar-group:hover .bar.hot { opacity: 1; }
+  figcaption { font-size: 13px; color: var(--text-secondary); margin-top: 14px;
+               padding-top: 12px; border-top: 1px solid var(--border); }
+  .table-toggle {
+    font-family: var(--mono); font-size: 12px; color: var(--series-1);
+    background: none; border: none; padding: 0; cursor: pointer; margin-top: 10px;
+    text-decoration: underline; text-underline-offset: 3px;
+  }
+  table { border-collapse: collapse; width: 100%; margin-top: 14px; font-size: 13.5px; }
+  th, td { text-align: right; padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-weight: 600; color: var(--text-secondary); font-size: 12.5px; }
+  td.num { font-family: var(--mono); font-size: 12.5px; }
+  [hidden] { display: none !important; }
+
+  /* ── checklist ────────────────────────────────────────── */
+  ul.check { list-style: none; padding: 0; margin: 18px 0; }
+  ul.check li {
+    padding: 11px 0 11px 30px; border-bottom: 1px solid var(--border);
+    position: relative; font-size: 15px;
+  }
+  ul.check li::before {
+    content: "□"; position: absolute; left: 4px; top: 10px;
+    color: var(--series-1); font-size: 15px;
+  }
+  ul.check li:last-child { border-bottom: none; }
+  ul.check code { font-size: .85em; }
+
+  ul.plain { padding-left: 22px; }
+  ul.plain li { margin: 7px 0; }
+
+
+  /* ── code excerpts ────────────────────────────────────── */
+  .code { margin: 18px 0 0; border: 1px solid var(--border); border-radius: var(--radius);
+          overflow: hidden; background: var(--code-bg); }
+  .code summary { cursor: pointer; list-style: none; padding: 9px 14px; display: flex;
+                  align-items: baseline; gap: 10px; font-family: var(--mono); font-size: 12px;
+                  color: var(--text-secondary); background: var(--surface-2); user-select: none; }
+  .code summary::-webkit-details-marker { display: none; }
+  .code summary::before { content: "▸"; color: var(--text-muted); transition: transform .15s; flex: none; }
+  .code[open] summary::before { transform: rotate(90deg); }
+  .code summary:hover { color: var(--text-primary); }
+  .code summary .cpath { flex: 1; word-break: break-all; }
+  .code summary .clines { color: var(--text-muted); white-space: nowrap; }
+  .code summary .ccopy { font-family: var(--mono); font-size: 11px; color: var(--text-muted);
+                         border: 1px solid var(--border); background: var(--surface-1);
+                         border-radius: 5px; padding: 2px 7px; cursor: pointer; flex: none; }
+  .code summary .ccopy:hover { color: var(--text-primary); border-color: var(--border-strong); }
+  .code pre { margin: 0; border: none; border-radius: 0; padding: 14px 16px; max-height: 460px;
+              overflow: auto; font-size: 12.5px; line-height: 1.6; }
+  .code .cnote { font-size: 12.5px; color: var(--text-secondary); padding: 0 16px 12px; margin: 0; }
+  /* token colours — one hue family per role, legible in both modes */
+  .tok-com { color: var(--text-muted); font-style: italic; }
+  .tok-str { color: #1baf7a; }
+  .tok-num { color: #eb6834; }
+  .tok-kw  { color: #4a3aa7; font-weight: 600; }
+  .tok-ty  { color: #2a78d6; }
+  .tok-mac { color: #e87ba4; }
+  :root[data-theme="dark"] .tok-str { color: #4fd1a5; }
+  :root[data-theme="dark"] .tok-num { color: #f0895c; }
+  :root[data-theme="dark"] .tok-kw  { color: #a99cf0; }
+  :root[data-theme="dark"] .tok-ty  { color: #6da7ec; }
+  :root[data-theme="dark"] .tok-mac { color: #f0a3c0; }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .tok-str { color: #4fd1a5; }
+    :root:where(:not([data-theme="light"])) .tok-num { color: #f0895c; }
+    :root:where(:not([data-theme="light"])) .tok-kw  { color: #a99cf0; }
+    :root:where(:not([data-theme="light"])) .tok-ty  { color: #6da7ec; }
+    :root:where(:not([data-theme="light"])) .tok-mac { color: #f0a3c0; }
+  }
+
+
+  /* ── the six hops to a launch ─────────────────────────── */
+  .hops { margin: 28px 0 8px; }
+  .hop { display: grid; grid-template-columns: 34px 1fr; gap: 14px; align-items: start;
+         padding: 12px 0; position: relative; }
+  .hop + .hop { border-top: 1px dashed var(--border); }
+  .hop-n { font-family: var(--mono); font-size: 13px; color: var(--series-1);
+           font-weight: 600; padding-top: 2px; }
+  .hop-what { font-size: 15px; }
+  .hop-what b { font-weight: 620; }
+  .hop-loc { font-family: var(--mono); font-size: 11.5px; color: var(--text-muted);
+             display: inline-block; margin-top: 3px; }
+  .hop p { font-size: 14px; color: var(--text-secondary); margin: 6px 0 0; max-width: 62ch; }
+  .hop.cross { background: color-mix(in srgb, var(--series-1) 7%, transparent);
+               border-radius: 8px; padding: 12px 14px; margin: 2px -14px; }
+  .hop.cross + .hop { border-top: none; }
+  .boundary { margin: 22px 0; padding: 18px 20px; border-radius: var(--radius);
+              border: 1.5px solid var(--series-1);
+              background: color-mix(in srgb, var(--series-1) 6%, transparent); }
+  .boundary .bt { font-weight: 640; font-size: 15.5px; margin-bottom: 8px; }
+  .boundary p { font-size: 14.5px; color: var(--text-secondary); margin: 8px 0 0; }
+  .boundary code { background: var(--surface-1); }
+  .pts { margin: 26px 0 0; }
+  .pts li { margin: 14px 0; font-size: 15px; }
+  .pts li b { font-weight: 620; }
+  .pts li p { font-size: 14.5px; color: var(--text-secondary); margin: 5px 0 0; }
+
+
+  /* ── jump nav ─────────────────────────────────────────── */
+  html { scroll-behavior: smooth; }
+  h2 { scroll-margin-top: 64px; }
+  .toc {
+    position: sticky; top: 0; z-index: 30;
+    background: color-mix(in srgb, var(--surface-0) 88%, transparent);
+    backdrop-filter: saturate(150%) blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .toc-inner {
+    max-width: 860px; margin: 0 auto; padding: 8px 24px;
+    display: flex; align-items: center; gap: 3px;
+    overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none;
+  }
+  .toc-inner::-webkit-scrollbar { display: none; }
+  .toc a {
+    font-size: 13px; color: var(--text-muted); text-decoration: none;
+    padding: 5px 10px; border-radius: 7px; white-space: nowrap; flex: none;
+    transition: color .12s, background .12s;
+  }
+  .toc a:hover { color: var(--text-primary); background: var(--surface-2); }
+  .toc a.active { color: var(--text-primary); background: var(--surface-2); font-weight: 600; }
+  .toc .toc-mark { font-family: var(--mono); font-size: 11px; color: var(--text-muted);
+                   padding-right: 6px; flex: none; user-select: none; }
+  @media (max-width: 620px) {
+    .toc-inner { padding: 7px 14px; }
+    .toc .toc-mark { display: none; }
+  }
+
+  .footer {
+    margin-top: 72px; padding-top: 22px; border-top: 1px solid var(--border);
+    font-size: 13px; color: var(--text-muted); font-family: var(--mono);
+  }
+  .theme-btn {
+    position: fixed; bottom: 18px; right: 18px; z-index: 10;
+    font-family: var(--mono); font-size: 12px; padding: 7px 12px;
+    background: var(--surface-1); color: var(--text-secondary);
+    border: 1px solid var(--border-strong); border-radius: 8px; cursor: pointer;
+    box-shadow: 0 2px 10px rgba(0,0,0,.10);
+  }
+  .theme-btn:hover { color: var(--text-primary); }
+  /* Long commands must be able to break rather than overflow their line. */
+  /* Long paths and symbol names must break rather than widen the page: this is
+     read on a phone as often as on a desktop, and a single unbreakable file path
+     is enough to give the whole document a horizontal scrollbar. */
+  code, .hop-loc, .step-where, ul.check code, .why code, .pit code { overflow-wrap: anywhere; }
+  /* A grid track is min-content-sized by default, so a long child widens the
+     track instead of wrapping inside it. */
+  .hop > *:last-child { min-width: 0; }
+  @media (max-width: 620px) {
+    .wrap { padding: 40px 18px 80px; }
+    h1 { font-size: 30px; }
+    .chain-row { grid-template-columns: 1fr; gap: 5px; }
+    .chain-crate { font-size: 11px; }
+  }
+</style>
+</head>
+<body>
+<nav class="toc" id="toc" aria-label="章节导航">
+  <div class="toc-inner"><span class="toc-mark">§</span></div>
+</nav>
+<button class="theme-btn" id="theme">◐ 主题</button>
+<div class="wrap">
+
+<div class="masthead">
+  <div class="eyebrow">VelosInfer · 后端接入</div>
+  <h1>SSM 算子接入流程</h1>
+  <p class="standfirst">
+    状态空间模型类算子（线性注意力、gated delta rule）在这套代码库里从零到上线的完整路径。
+    以 <code>LinearAttention</code>（gated delta rule）为实例，每一步都标注了产物文件和它存在的理由。
+  </p>
+  <div class="meta">
+    <span>实例：gated delta rule</span>
+    <span>后端：CPU（参考）· CUDA / H20 sm90</span>
+    <span>阶段：7</span>
+  </div>
+</div>
+
+<p class="lede">
+  这套代码库把「接入一个算子」定义为：<b>让同一个契约在多个后端上都有实现，且它们逐位可对账</b>。
+  所以流程不是从写 kernel 开始，而是从写契约开始——kernel 是最后一步，也是最不重要的那一步。
+</p>
+
+<h2>调用链</h2>
+<p class="lede">
+  引擎永远走这条路。每一层只认识它下面那一层，所以新增一个算子不需要改动上层任何东西——
+  这也是为什么契约（<code>Kernels</code> 的 supertrait）必须由所有后端一起满足。
+</p>
+
+<div class="chain">
+  <div class="chain-row">
+    <div class="chain-crate">hal_api</div>
+    <div class="chain-what"><b>Registry</b> <span>— 按优先级选出一个可用后端</span></div>
+  </div>
+  <div class="chain-arrow">↓</div>
+  <div class="chain-row">
+    <div class="chain-crate">hal_api</div>
+    <div class="chain-what"><b>DeviceContext</b> <span>— 打开的设备和它的能力清单</span></div>
+  </div>
+  <div class="chain-arrow">↓</div>
+  <div class="chain-row">
+    <div class="chain-crate">hal_api</div>
+    <div class="chain-what"><b>Executor</b> <span>— 引擎的入口，在这里收 trace 操作数</span></div>
+  </div>
+  <div class="chain-arrow">↓</div>
+  <div class="chain-row accent">
+    <div class="chain-crate">hal_api</div>
+    <div class="chain-what"><b>Kernels</b> <span>— NormOps + AttentionOps + <b>GatedDeltaOps</b>　契约在这一层</span></div>
+  </div>
+  <div class="chain-arrow">↓</div>
+  <div class="chain-row">
+    <div class="chain-crate">backends/*</div>
+    <div class="chain-what"><b>CpuKernels</b> / <b>CudaKernels</b> <span>— 每个后端一份实现，都要满足同一份契约</span></div>
+  </div>
+  <div class="chain-arrow">↓</div>
+  <div class="chain-row">
+    <div class="chain-crate">backends/*</div>
+    <div class="chain-what"><span>标量变体（CPU） / CUDA kernel（nvcc 离线编译）</span></div>
+  </div>
+</div>
+
+<h2>落到 GPU 上的六跳</h2>
+<p class="lede">
+  上面那条链是概念上的分层。真正把一次调用送到 GPU 上的是下面六跳 —— 以
+  <code>gated_delta_decode</code> 为例。<b>其中只有一格是跨语言的</b>，其余都是普通的 Rust 调用。
+</p>
+
+<div class="hops">
+  <div class="hop">
+    <span class="hop-n">①</span>
+    <div>
+      <div class="hop-what"><b>Executor::gated_delta_decode</b></div>
+      <code class="hop-loc">hal_api/src/executor/gated_delta_wrapper.rs:74</code>
+      <p>引擎的入口。收集 trace 用的操作数，然后 <code>self.kernels()</code> ——
+         这里拿到的是 <code>dyn Kernels</code>，运行期才知道是 CudaKernels。</p>
+    </div>
+  </div>
+
+  <div class="hop">
+    <span class="hop-n">②</span>
+    <div>
+      <div class="hop-what"><b>impl GatedDeltaOps for CudaKernels</b></div>
+      <code class="hop-loc">backends/cuda/src/ops/gated_delta.rs:416</code>
+      <p>校验操作数、算 grid 分块、组装 <code>DecodeArgs</code>。到这一步为止全是 host 侧的事，
+         还没有任何 CUDA 调用。</p>
+    </div>
+  </div>
+
+  <div class="hop">
+    <span class="hop-n">③</span>
+    <div>
+      <div class="hop-what"><b>取裸流 → crate::kernels::gated_delta_decode</b></div>
+      <code class="hop-loc">backends/cuda/src/ops/gated_delta.rs:515</code>
+      <p>先把接口层的 <code>&amp;dyn Stream</code> 打回厂商类型取出裸 <code>CUstream</code>，
+         再连同一份参数表交给 FFI 包装。</p>
+    </div>
+  </div>
+
+  <div class="hop cross">
+    <span class="hop-n">④</span>
+    <div>
+      <div class="hop-what"><b>unsafe { velos_gated_delta_decode(...) }</b> ← 跨语言边界</div>
+      <code class="hop-loc">backends/cuda/src/kernels.rs:201</code>
+      <p>Rust 侧只是声明了这个符号（<code>kernels.rs:24</code>），函数体不存在于 Rust 里。
+         名字和参数顺序对上 .cu 里的定义，由链接器接上。</p>
+    </div>
+  </div>
+
+  <div class="hop cross">
+    <span class="hop-n">⑤</span>
+    <div>
+      <div class="hop-what"><b>extern "C" int velos_gated_delta_decode</b> ← 定义在这里</div>
+      <code class="hop-loc">backends/cuda/csrc/gated_delta.cu:391</code>
+      <p>参数以 <code>void*</code> 和裸整数跨过来。函数体做两件事：把 grid 算出来，
+         然后启动内核。</p>
+    </div>
+  </div>
+
+  <div class="hop">
+    <span class="hop-n">⑥</span>
+    <div>
+      <div class="hop-what"><b>gated_delta_decode_kernel&lt;float, P&gt;&lt;&lt;&lt;grid, kThreads, 0, s&gt;&gt;&gt;</b></div>
+      <code class="hop-loc">backends/cuda/csrc/gated_delta.cu:404</code>
+      <p>真正的 CUDA 启动。下面第 ⑥ 块代码就是这一行，以及它启动的内核本体。</p>
+    </div>
+  </div>
+</div>
+
+<div data-code="call"></div>
+
+<div class="boundary">
+  <div class="bt">★ 为什么只有第 ④–⑤ 跳特殊</div>
+  <p>
+    两侧各写一遍参数表，没有头文件、没有 bindgen，靠 <code>libvelos_kernels.a</code>
+    的链接器把同名符号接上。代价是<b>参数写反了编译器不会报错</b>，只有跑起来才错 ——
+    换来的是默认构建完全不碰 nvcc，没有 toolkit 的机器照样能编译。
+  </p>
+  <p>
+    另外：启动用的是 runtime 的 <code>&lt;&lt;&lt;&gt;&gt;&gt;</code> 语法，不是 driver 的
+    <code>cuLaunchKernel</code>。整个 crate 只依赖 cudarc 的 <b>driver</b> 绑定，
+    runtime 只存在于 <code>.cu</code> 那一侧 —— 所以 <code>build.rs</code> 链接时要额外拉
+    <code>cudart</code>。
+  </p>
+</div>
+
+<h3>四个值得知道的点</h3>
+<ul class="pts">
+  <li><b>stream 是唯一被打回厂商类型的东西。</b>
+    <p>接口层只有 <code>&amp;dyn Stream</code>，不知道厂商。到启动这一步必须 downcast 成
+       <code>CudaStreamHandle</code> 取出裸 <code>CUstream</code>，以 <code>void*</code>
+       跨过去，在 <code>.cu</code> 里 cast 回 <code>cudaStream_t</code>。
+       这是整条链上唯一一处抽象泄漏 —— 而且是有意的，别的后端不需要知道。</p></li>
+
+  <li><b>地址是裸设备地址。</b>
+    <p><code>addr(p) = base + byte_offset</code>，因为本后端在 <code>DevicePtr::base</code>
+       里存的就是设备地址。跨边界时是 <code>u64</code> → <code>*const c_void</code>，
+       没有描述符、没有 strides —— 操作数连续性已在第 ② 步校验过。</p></li>
+
+  <li><b>整条链不同步。</b>
+    <p><code>&lt;&lt;&lt;&gt;&gt;&gt;</code> 只是入队。<code>cudaGetLastError()</code>
+       只报<b>启动期</b>错误（参数非法、grid 超限）；内核内部的失败要到下一次
+       <code>synchronize</code> 才暴露。这就是契约里 §3.4 的 enqueue-only，
+       也是为什么测试里每处 <code>download()</code> 后面都跟着一次
+       <code>stream.synchronize()</code>。</p></li>
+
+  <li><b>rms_norm 走的是完全一样的形状。</b>
+    <p>只是符号名换成 <code>velos_rms_norm</code>，内核换成
+       <code>csrc/norm.cu</code> 里的 <code>rms_norm_kernel</code>。
+       两个算子共用 <code>kernels.rs</code> 的派发表和同一个 <code>.a</code>。</p></li>
+</ul>
+
+<h2>七个阶段</h2>
+
+<div class="step" data-code="01">
+  <div class="step-head"><span class="step-n">01</span><p class="step-title">契约先行</p></div>
+  <code class="step-where">crates/hal_api/src/ops/gated_delta.rs</code>
+  <p>
+    定义 trait、shape 结构、操作数结构，以及<b>写在文档里的数学</b>：递推的四步（decay → 预测误差 → rank-1 写入 → 读出）、
+    gate 的两种约定（prefill 收预计算的 α/β，decode 收原始投影在 kernel 内成形）、head grouping 规则、state pool 的布局。
+  </p>
+  <p>
+    操作数结构里同时带 host 副本和 device 指针（比如 <code>cu_seqlens_host</code> 与 <code>cu_seqlens</code>）——
+    前者让后端能在 host 上校验，后者给在 device 上取值的后端。
+  </p>
+  <p class="why">
+    <b>为什么先做这个：</b>契约是两个后端之间唯一共享的东西。写 kernel 之前先写清楚「算什么」，
+    后面所有分歧都是实现问题而不是理解问题。这份文档也是后面测试的判据来源。
+  </p>
+</div>
+
+<div class="step" data-code="02">
+  <div class="step-head"><span class="step-n">02</span><p class="step-title">CPU 参考实现 —— 精确 oracle</p></div>
+  <code class="step-where">crates/backends/cpu/src/ops/gated_delta.rs</code>
+  <p>
+    逐 token 的标量递推，f32 累加，只在写回存储类型时舍入。按 dtype 建一张变体表（f32 / f16 / bf16），
+    入口做完整校验：操作数一致性、shape、head grouping、槽位越界、ragged 布局。
+  </p>
+  <p class="why">
+    <b>为什么这一步不能省：</b>它就是「正确」的定义。GPU 实现不需要另写一个 oracle——对照它即可。
+    而且标量实现能跑在任何机器上，CI 里没有 GPU 也能验证契约本身。
+  </p>
+</div>
+
+<div class="step" data-code="03">
+  <div class="step-head"><span class="step-n">03</span><p class="step-title">Executor 转发</p></div>
+  <code class="step-where">crates/hal_api/src/executor/gated_delta_wrapper.rs</code>
+  <p>
+    引擎不直接碰 <code>Kernels</code>，走 <code>Executor</code>。这里收集 trace 用的操作数描述符，然后转发。
+  </p>
+  <p class="why">
+    <b>为什么 SSM 类算子在这里最简单：</b>它没有 host 侧的 prepare 步骤——它的「工作区」是调用方持有的 state pool，
+    跨整个 prefill→decode 生命周期，而不是每次启动现算。所以两个入口都直接转发，不像 attention 需要先 prepare 计划。
+  </p>
+</div>
+
+<div class="step" data-code="04">
+  <div class="step-head"><span class="step-n">04</span><p class="step-title">能力上报</p></div>
+  <code class="step-where">crates/backends/*/src/context.rs → capabilities()</code>
+  <p>
+    在 <code>op_groups</code> 里声明这个后端真的能跑哪些算子组。
+  </p>
+  <p class="why">
+    <b>为什么这条是硬规则：</b>上报一个跑不了的 group，会把<b>启动期的配置错误</b>变成<b>推理中途的失败</b>。
+    所以 gate 很严：<code>LinearAttention</code> 只有在 prefill 和 decode 两个入口都能真正运行时才上报——
+    半个 group 不算数。同理，它挂在 feature 上，因为 feature 没开时内核根本没链接进来。
+  </p>
+</div>
+
+<div class="step" data-code="05">
+  <div class="step-head"><span class="step-n">05</span><p class="step-title">集中式单元测试</p></div>
+  <code class="step-where">tests/gated_delta.rs</code>
+  <p>
+    每个操作数都是真实的 device 分配，用公开的 <code>TensorRef</code> / <code>TensorMut</code> 描述，
+    走完整的 <code>Registry → Executor → Kernels → op</code> 链，最后 copy 回来比对。
+  </p>
+  <p class="why">
+    <b>为什么后端自己的单测不够：</b>后端单测直接调 raw 参数结构，绕过了入口的校验和 host→raw 的组装——
+    而这两处正是最容易接错的地方（操作数写反、漏一个检查）。只有走完整链条才能抓到。
+  </p>
+</div>
+
+<div class="step" data-code="06">
+  <div class="step-head"><span class="step-n">06</span><p class="step-title">CUDA 后端：先 stub，后内核</p></div>
+  <code class="step-where">ops/gated_delta.rs（stub）→ csrc/*.cu + src/kernels.rs + scripts/build_cuda_kernels.sh</code>
+  <p>
+    先把入口写成返回 <code>Unsupported</code> 的桩。它让 <code>Kernels</code> 的 supertrait 得到满足、
+    workspace 始终可构建，同时诚实地表示「还没实现」。
+  </p>
+  <p>然后才是真内核。四件东西：</p>
+  <ul class="plain">
+    <li><b>内核</b> — <code>csrc/&lt;op&gt;.cu</code>，一个 C ABI 符号，返回 <code>cudaError_t</code> 作为 <code>int</code>，负数做哨兵值。</li>
+    <li><b>FFI</b> — <code>src/kernels.rs</code>，声明 + 把 <code>int</code> 状态映射成带类型的 <code>KernelError</code>。</li>
+    <li><b>构建</b> — <code>scripts/build_cuda_kernels.sh</code>，nvcc 离线编译成 <code>.a</code> 并缓存。</li>
+    <li><b>feature</b> — <code>native-kernels</code>，与 <code>cuda</code> 分开。</li>
+  </ul>
+  <p class="why">
+    <b>为什么 nvcc 在构建脚本里而不是 build.rs：</b><code>cargo build</code> 绝不该悄悄触发几分钟的 CUDA 编译，
+    没有 toolkit 的机器（macOS、纯 CI）必须仍然能构建。默认构建完全不碰 nvcc。
+  </p>
+</div>
+
+<div class="step" data-code="07">
+  <div class="step-head"><span class="step-n">07</span><p class="step-title">跨后端等价性</p></div>
+  <code class="step-where">tests/cuda_ops.rs · tests/gated_delta.rs 的 cuda_equivalence 模块</code>
+  <p>
+    同一份操作数生成一次，分别上传给 CPU 和 CUDA 两个后端，走<b>同一条</b>调用链，比对输出和最终状态。
+  </p>
+  <p class="why">
+    <b>为什么是这个形态而不是再写一个 GPU oracle：</b>再写一个 oracle 就有了三个实现要互相对账。
+    跨后端比对里两次运行之间<b>只有实现不同</b>——这正好就是被检验的那个命题。
+    比对必须包含<b>最终 state</b> 而不只是输出行：decode 读的是 state，输出对而 state 错，下一步生成就错了。
+  </p>
+</div>
+
+<h2>踩过的坑</h2>
+<p class="lede">
+  下面每一条都是这次接入过程中真实发生的。它们不是理论风险，是已经付过代价的。
+</p>
+
+<div class="pit">
+  <div class="pit-head">校验顺序也是契约的一部分</div>
+  <span class="pit-tag">测试 rejects_bad_cu_seqlens</span>
+  <p>
+    我把 <code>state_indices</code> 的长度检查放在了 <code>cu_seqlens</code> 内容检查之前，
+    于是一个畸形的 ragged 布局报出来的是「state_indices 长度不对」——错误的错。
+  </p>
+  <p>
+    顺序要按<b>后果</b>排：<code>cu_seqlens</code> 是 kernel 用来索引 token 行的，
+    它错了是越界读；槽位错了只是答错。越危险的先报。
+  </p>
+</div>
+
+<div class="pit">
+  <div class="pit-head">并行化会暴露串行时看不见的竞态</div>
+  <span class="pit-tag">契约决策：一个槽位一行</span>
+  <p>
+    一个 CTA 独占一个 <code>(行, 头)</code> 的 state slab 并原地读写。两行共用同一个槽位，
+    就是两个 CTA 无序地写同一块 state——静默地污染数据，而不是报错。
+  </p>
+  <p>
+    CPU 版因为逐行串行，看起来「能跑」，所以这个输入在 CPU 上一直是被接受的。
+    到了 GPU 上才炸。处理方式：<b>把它变成显式前置条件</b>，直接拒绝。
+    CPU 会接受一个 CUDA 会拒绝的输入，这是有意的——重复槽位对两边都没有良定义语义，
+    而静默串扰比报错糟得多。
+  </p>
+</div>
+
+<div class="pit">
+  <div class="pit-head">先测，再优化</div>
+  <span class="pit-tag">17× 的访存问题</span>
+  <p>
+    第一版 kernel 所有形状都卡在峰值带宽的 <b>5.6%</b>。看起来像带宽墙，其实是访存模式：
+    每个线程独占一整条 v-row，于是同一 warp 内相邻 lane 相隔 <b>512 字节</b>——
+    每条 128B cache line 只用得上 4 字节，<b>32 倍过取</b>。
+  </p>
+  <p>
+    改成 warp 独占一条 v-row、lane 分摊 k 轴之后完全合并。同一次改动里还用代数消掉了一趟扫描：
+    <code>o = (αS + β·u⊗k)·q = α(S·q) + β·u·(k·q)</code>，而 <code>k·q</code> 与 v 行无关，
+    每个 (token, head) 只算一次——于是一趟同时得到两个点积，state 只读一次写一次。
+  </p>
+  <p>
+    <b>如果先动手写「更高级」的算法（当时计划的是分块扫描），会在一堵 17 倍的墙上雕花。</b>
+  </p>
+</div>
+
+<div class="pit">
+  <div class="pit-head">分母错了会伪装成好消息</div>
+  <span class="pit-tag">110% of peak</span>
+  <p>
+    我一度把 state 流量按<b>每 token</b> 计费，算出 <b>110% 的 datasheet 峰值</b>。
+    超过 100% 的峰值不是「很快」，是「分母错了」。
+  </p>
+  <p>
+    后来用 Nsight Compute 计数器定案：真实 DRAM 流量 <b>643 MB</b>，
+    按每-slab-一次计费是 538 MB（差 20%），按每-token 计费是 17.45 GB（<b>27 倍过高</b>）。
+    顺带纠正了我文档里的一处错误说法——state 是驻留 <b>L2</b> 而不是 L1（L1 命中率只有 56.7%）。
+  </p>
+</div>
+
+<figure>
+  <div class="viz-root">
+    <p class="viz-title">访存修复前后</p>
+    <p class="viz-sub">单次调用延迟，毫秒，越低越好。H20，HV=32，K=V=128。</p>
+    <div class="legend">
+      <span><i class="swatch" style="background:var(--series-1)"></i>修复前</span>
+      <span><i class="swatch" style="background:var(--series-2)"></i>修复后</span>
+    </div>
+    <svg id="chart" viewBox="0 0 720 300" role="img"
+         aria-label="访存修复前后的单次调用延迟对比：decode batch=256 保持 0.390 毫秒不变；prefill 16 序列×256 token 从 5.045 降到 3.834；64×64 从 4.267 降到 3.682；512×8 从 4.184 降到 3.915。">
+    </svg>
+    <button class="table-toggle" id="tt">显示数据表</button>
+    <div id="tbl" hidden>
+      <table>
+        <thead><tr><th>用例</th><th>修复前 (ms)</th><th>修复后 (ms)</th><th>变化</th></tr></thead>
+        <tbody>
+          <tr><td>decode batch=256</td><td class="num">0.390</td><td class="num">0.390</td><td class="num">—</td></tr>
+          <tr><td>prefill 16 序列 × 256 token</td><td class="num">5.045</td><td class="num">3.834</td><td class="num">−24.0%</td></tr>
+          <tr><td>prefill 64 序列 × 64 token</td><td class="num">4.267</td><td class="num">3.682</td><td class="num">−13.7%</td></tr>
+          <tr><td>prefill 512 序列 × 8 token</td><td class="num">4.184</td><td class="num">3.915</td><td class="num">−6.4%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <figcaption>
+      decode 一行没动，是有意的——改动只针对 prefill 的分块策略，decode 的路径不该被牵连。
+      prefill 三行的增益来自「让一个 block 的 state 切片塞进缓存」，把 DRAM 流量从 643 MB 降到 344 MB，
+      L1 命中率从 56.7% 提到 95.7%。
+    </figcaption>
+  </div>
+</figure>
+
+<div class="pit">
+  <div class="pit-head">否定结果也要记下来</div>
+  <span class="pit-tag">float4 · row-loop unroll</span>
+  <p>
+    访存合并之后，我又试了两件看起来该有用的事，都没用：
+    <b>float4 向量化</b>（decode 70.0% → 70.7%，prefill 完全没动）和
+    <b>行循环部分展开</b>（decode 掉 3–6%）。
+  </p>
+  <p>
+    原因是同一个：lane 一旦连续，每个 warp 访存就已经是一次 128B transaction，
+    向量化只减少指令条数——而这个 kernel 在等内存系统，不是在等发射。
+    <b>这两条都写进了 <code>.cu</code> 头部</b>，免得下一个人重跑一遍。
+  </p>
+</div>
+
+<div class="pit">
+  <div class="pit-head">构建脚本失败时不能留下旧归档</div>
+  <span class="pit-tag">编译失败会表现成「测试通过」</span>
+  <p>
+    <code>set -e</code> 在 <code>ar</code> 之前就中止了，旧的 <code>.a</code> 还留在原地，
+    下一次 <code>cargo build</code> 高高兴兴链上去——<b>一个编译错误的表现是测试全绿</b>。
+  </p>
+  <p>
+    加 <code>trap</code> 在失败时清掉归档和 stamp，并且<b>显式检查构建脚本的 exit code</b>，
+    不要只看输出末尾。
+  </p>
+</div>
+
+<div class="pit">
+  <div class="pit-head">feature-gate 的 import 也要 gate</div>
+  <span class="pit-tag">只在默认配置下编译失败</span>
+  <p>
+    共享的校验函数是 <code>#[cfg(feature = "native-kernels")]</code> 的，
+    但 <code>use</code> 语句没有 gate。带 feature 构建一切正常，<b>默认配置编译失败</b>。
+  </p>
+  <p>两种配置都要跑。这不是多余的谨慎——这次它真的抓到了一个只在一种配置下存在的错误。</p>
+</div>
+
+<div class="pit">
+  <div class="pit-head">文档写了，代码没写</div>
+  <span class="pit-tag">max|d| ≈ 10</span>
+  <p>
+    rms_norm 里我写了「蝶形规约」的注释，<b>代码里却没调用它</b>——每个 lane 用自己的部分和，
+    于是每个元素拿到不同的 <code>inv_rms</code>。测试报出 max|d| ≈ 10（不是舍入误差的量级）。
+  </p>
+  <p>
+    这类错误只有「拿真实数字和参考对账」才能抓到，代码审查看不出来——注释和代码都自洽，只是互相矛盾。
+  </p>
+</div>
+
+<h2>交付前的检查单</h2>
+
+<ul class="check">
+  <li><b>两种 feature 配置都跑测试</b> —— 默认配置一遍，带 <code>native-kernels</code> 一遍</li>
+  <li><b>构建脚本的 exit code 显式检查</b> —— 不要从输出末尾推断成功</li>
+  <li><b>clippy 在改动的 crate 上 0 命中</b> —— 两种配置各查一次</li>
+  <li><b>能力上报与实际实现一致</b> —— 两个入口都能跑，才上报那个 group</li>
+  <li><b>跨后端等价性覆盖最终 state</b>，不只是输出行</li>
+  <li><b>性能数字要重复确认</b> —— 共享机器上单次运行不可信，取多轮最优</li>
+  <li><b>失败的尝试写进注释</b> —— 否定结果和正面结果一样值钱</li>
+  <li><b>文档里的每个数量级都有实测支撑</b> —— 尤其是「驻留 L1」这类想当然的说法</li>
+</ul>
+
+<h2>一句话总结</h2>
+<p class="lede" style="max-width:70ch">
+  契约 → 参考实现 → 转发 → 能力上报 → 集中式测试 → 先 stub 再内核 → 跨后端对账。
+  <b>其中只有第六步是「写 kernel」</b>；前五步决定它算得对不对，第七步决定你敢不敢信。
+  而这次真正的性能收益（12.5×）来自一个访存模式的错误，不是来自任何更聪明的算法——
+  <b>先测量，再动手。</b>
+</p>
+
+<div class="footer">
+  VelosInfer · velos-kernel　|　实例：gated delta rule（<code>OpGroup::LinearAttention</code>）<br>
+  CPU 参考后端 · CUDA / H20 (sm90) 原生内核　|　数据来自 H20 实测，min-of-5
+</div>
+
+</div>
+
+<script>
+// ── theme toggle ────────────────────────────────────────────
+(function () {
+  var btn = document.getElementById('theme');
+  var root = document.documentElement;
+  var stored = null;
+  try { stored = localStorage.getItem('ssm-doc-theme'); } catch (e) {}
+  if (stored) root.setAttribute('data-theme', stored);
+  btn.addEventListener('click', function () {
+    var dark = getComputedStyle(document.body).backgroundColor;
+    // Determine current effective mode by the resolved custom property.
+    var cur = getComputedStyle(root).getPropertyValue('--surface-1').trim();
+    var isDark = cur === '#1a1a19';
+    var next = isDark ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem('ssm-doc-theme', next); } catch (e) {}
+    draw();
+  });
+})();
+
+// ── jump nav ────────────────────────────────────────────────
+// The links are built from the document's own <h2>s rather than written out, so
+// adding or renaming a section cannot leave a dead or stale entry behind. The
+// active one is decided by geometry (which heading has passed the bar), not by
+// scroll offsets, so it stays correct if a section's height changes.
+(function () {
+  var nav = document.getElementById('toc');
+  if (!nav) return;
+  var inner = nav.querySelector('.toc-inner');
+  var heads = Array.prototype.slice.call(document.querySelectorAll('h2'));
+  if (!heads.length) { nav.remove(); return; }
+
+  heads.forEach(function (h, i) {
+    if (!h.id) h.id = 'sec-' + i;
+    var a = document.createElement('a');
+    a.href = '#' + h.id;
+    a.textContent = h.textContent.trim();
+    inner.appendChild(a);
+  });
+  var links = Array.prototype.slice.call(inner.querySelectorAll('a'));
+
+  function sync() {
+    var cur = heads[0].id;
+    for (var i = 0; i < heads.length; i++) {
+      // 80px ≈ the bar's own height plus a little breathing room.
+      if (heads[i].getBoundingClientRect().top <= 80) cur = heads[i].id;
+    }
+    links.forEach(function (a) {
+      var on = a.getAttribute('href') === '#' + cur;
+      a.classList.toggle('active', on);
+      // Keep the active chip visible when the bar itself scrolls.
+      if (on && a.scrollIntoView) {
+        a.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    });
+  }
+  window.addEventListener('scroll', sync, { passive: true });
+  window.addEventListener('resize', sync);
+  sync();
+})();
+
+// ── code excerpts ───────────────────────────────────────────
+// The excerpts are injected by build_ssm_doc.py straight from the source files,
+// each carrying its path and line range. Nothing here is retyped: a block that
+// disagrees with the tree means the generator was not re-run.
+const CODE = __CODE_DATA__;
+
+const CODE_BY_STAGE = {
+  '01': ['contract-math', 'contract-trait'],
+  '02': ['cpu-step', 'cpu-gates'],
+  '03': ['executor'],
+  '04': ['caps'],
+  '05': ['ut-assembly', 'ut-flake'],
+  '06': ['cuda-validate', 'cuda-blocks', 'cuda-kernel', 'cuda-dispatch', 'build-trap'],
+  '07': ['equiv'],
+  'call': ['call-launch', 'call-decl', 'call-ffi', 'call-rawstream', 'call-cabi'],
+};
+
+// One alternation, leftmost match wins: comments before strings so a `//` inside
+// a path literal is not the common case here, and identifiers before punctuation
+// so `foo!` reads as a macro rather than `foo` + `!`.
+const RUST_KW = new Set(('as async await break const continue crate dyn else enum extern false fn for ' +
+  'if impl in let loop match mod move mut pub ref return self Self static struct super trait true type ' +
+  'unsafe use where while ' +
+  'template typename namespace constexpr class public private protected switch case default ' +
+  'int void float double bool char auto register volatile inline goto sizeof typedef union ' +
+  '__global__ __device__ __host__ __forceinline__ __restrict__ __shared__ extern ' +
+  'uint8_t uint32_t int32_t int64_t size_t nullptr').split(/\s+/));
+
+function esc(t) {
+  return t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function highlight(text) {
+  const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)')|(\b\d[\w.]*\b)|([A-Za-z_]\w*!?)/g;
+  let out = '', last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    out += esc(text.slice(last, m.index));
+    const tok = m[0];
+    if (m[1]) out += '<span class="tok-com">' + esc(tok) + '</span>';
+    else if (m[2]) out += '<span class="tok-str">' + esc(tok) + '</span>';
+    else if (m[3]) out += '<span class="tok-num">' + esc(tok) + '</span>';
+    else if (tok.endsWith('!')) out += '<span class="tok-mac">' + esc(tok) + '</span>';
+    else if (RUST_KW.has(tok)) out += '<span class="tok-kw">' + esc(tok) + '</span>';
+    else if (/^[A-Z]/.test(tok)) out += '<span class="tok-ty">' + esc(tok) + '</span>';
+    else out += esc(tok);
+    last = m.index + tok.length;
+  }
+  return out + esc(text.slice(last));
+}
+
+function renderCode() {
+  document.querySelectorAll('[data-code]').forEach(function (stage) {
+    const keys = CODE_BY_STAGE[stage.getAttribute('data-code')] || [];
+    keys.forEach(function (key) {
+      const c = CODE[key];
+      if (!c) return;
+      const det = document.createElement('details');
+      det.className = 'code';
+      // Long blocks start folded so the prose stays scannable; short ones are
+      // the point of the section and start open.
+      if (c.text.split('\n').length <= 22) det.open = true;
+
+      const sum = document.createElement('summary');
+      const path = document.createElement('span');
+      path.className = 'cpath';
+      path.textContent = c.path;
+      const lines = document.createElement('span');
+      lines.className = 'clines';
+      lines.textContent = 'L' + c.from + '–' + c.to;
+      const copy = document.createElement('button');
+      copy.className = 'ccopy';
+      copy.type = 'button';
+      copy.textContent = '复制';
+      copy.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        navigator.clipboard.writeText(c.text).then(function () {
+          copy.textContent = '已复制';
+          setTimeout(function () { copy.textContent = '复制'; }, 1200);
+        });
+      });
+      sum.appendChild(path); sum.appendChild(lines); sum.appendChild(copy);
+
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.innerHTML = highlight(c.text);
+      pre.appendChild(code);
+      det.appendChild(sum); det.appendChild(pre);
+
+      if (c.note) {
+        const note = document.createElement('p');
+        note.className = 'cnote';
+        note.textContent = c.note;
+        det.appendChild(note);
+      }
+      stage.appendChild(det);
+    });
+  });
+}
+renderCode();
+
+// ── chart ───────────────────────────────────────────────────
+var DATA = [
+  { cat: 'decode\nbatch=256', before: 0.390, after: 0.390 },
+  { cat: 'prefill\n16×256',   before: 5.045, after: 3.834 },
+  { cat: 'prefill\n64×64',    before: 4.267, after: 3.682 },
+  { cat: 'prefill\n512×8',    before: 4.184, after: 3.915 }
+];
+
+function draw() {
+  var svg = document.getElementById('chart');
+  if (!svg) return;
+  var cs = getComputedStyle(document.documentElement);
+  var C1 = cs.getPropertyValue('--series-1').trim();
+  var C2 = cs.getPropertyValue('--series-2').trim();
+  var GRID = cs.getPropertyValue('--border').trim();
+  var GRID2 = cs.getPropertyValue('--text-muted').trim();
+
+  var W = 720, H = 300;
+  var M = { t: 16, r: 14, b: 58, l: 46 };
+  var pw = W - M.l - M.r, ph = H - M.t - M.b;
+  var YMAX = 5.4;
+  var y = function (v) { return M.t + ph - (v / YMAX) * ph; };
+
+  var groups = DATA.length;
+  var slot = pw / groups;
+  var bw = 26, gap = 2;             // 2px surface gap between adjacent bars
+  var pairW = bw * 2 + gap;
+  var parts = [];
+
+  // Rounded data-end only: the mark is anchored to the baseline, so its foot
+  // stays square and only the top corners take the radius.
+  function barPath(x, yy, w, h, r) {
+    r = Math.min(r, h, w / 2);
+    return 'M' + x + ',' + (yy + h) +
+           'V' + (yy + r) +
+           'Q' + x + ',' + yy + ' ' + (x + r) + ',' + yy +
+           'H' + (x + w - r) +
+           'Q' + (x + w) + ',' + yy + ' ' + (x + w) + ',' + (yy + r) +
+           'V' + (yy + h) + 'Z';
+  }
+
+  // recessive gridlines
+  [0, 1, 2, 3, 4, 5].forEach(function (v) {
+    parts.push('<line class="grid-line" x1="' + M.l + '" y1="' + y(v) +
+               '" x2="' + (W - M.r) + '" y2="' + y(v) + '"/>');
+    parts.push('<text class="axis-text" x="' + (M.l - 9) + '" y="' + (y(v) + 4) +
+               '" text-anchor="end">' + v + '</text>');
+  });
+
+  DATA.forEach(function (d, i) {
+    var cx = M.l + slot * i + slot / 2;
+    var x0 = cx - pairW / 2;
+    var x1 = x0 + bw + gap;
+    var pct = d.before === d.after ? '未变'
+            : '−' + ((1 - d.after / d.before) * 100).toFixed(1) + '%';
+
+    var h0 = (d.before / YMAX) * ph, h1 = (d.after / YMAX) * ph;
+    var y0 = y(d.before), y1 = y(d.after);
+
+    parts.push('<g class="bar-group">');
+    // before
+    parts.push('<path class="bar hot" d="' + barPath(x0, y0, bw, Math.max(h0, 2), 4) +
+               '" fill="' + C1 + '"><title>' +
+               d.cat.replace('\n', ' ') + ' · 修复前 ' + d.before.toFixed(3) + ' ms</title></path>');
+    // after
+    parts.push('<path class="bar hot" d="' + barPath(x1, y1, bw, Math.max(h1, 2), 4) +
+               '" fill="' + C2 + '"><title>' +
+               d.cat.replace('\n', ' ') + ' · 修复后 ' + d.after.toFixed(3) + ' ms</title></path>');
+    // direct labels (values in text ink, never the series colour). When the two
+    // values are equal the pair is one fact, not two — labelling both would jam
+    // two labels into the width of one pair and read as a typo.
+    var unchanged = Math.abs(d.before - d.after) < 0.005;
+    if (unchanged) {
+      parts.push('<text class="val-text" x="' + cx + '" y="' + (y0 - 6) +
+                 '" text-anchor="middle">' + d.before.toFixed(2) + '</text>');
+    } else {
+      parts.push('<text class="val-text" x="' + (x0 + bw / 2) + '" y="' + (y0 - 6) +
+                 '" text-anchor="middle">' + d.before.toFixed(2) + '</text>');
+      parts.push('<text class="val-text" x="' + (x1 + bw / 2) + '" y="' + (y1 - 6) +
+                 '" text-anchor="middle">' + d.after.toFixed(2) + '</text>');
+    }
+    // delta above the pair
+    parts.push('<text class="val-text" x="' + cx + '" y="' + (Math.min(y0, y1) - 22) +
+               '" text-anchor="middle" fill="' + (unchanged ? GRID2 : C2) + '">' + pct + '</text>');
+    parts.push('</g>');
+
+    // category label
+    var lines = d.cat.split('\n');
+    lines.forEach(function (ln, k) {
+      parts.push('<text class="cat-text" x="' + cx + '" y="' + (H - M.b + 20 + k * 15) +
+                 '" text-anchor="middle">' + ln + '</text>');
+    });
+  });
+
+  // axis line
+  parts.push('<line x1="' + M.l + '" y1="' + (M.t + ph) + '" x2="' + (W - M.r) +
+             '" y2="' + (M.t + ph) + '" stroke="' + GRID + '" stroke-width="1"/>');
+
+  svg.innerHTML = parts.join('');
+}
+
+document.getElementById('tt').addEventListener('click', function () {
+  var t = document.getElementById('tbl');
+  t.hidden = !t.hidden;
+  this.textContent = t.hidden ? '显示数据表' : '隐藏数据表';
+});
+
+draw();
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: dark)')
+        .addEventListener('change', draw);
+}
+</script>
+</body>
+</html>

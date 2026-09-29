@@ -130,6 +130,17 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
     if cfg!(feature = "nccl") {
         op_groups.push(OpGroup::Collective);
     }
+    if cfg!(feature = "native-kernels") {
+        // Native RMSNorm is available from our hand-written CUDA archive.
+        if !cfg!(feature = "flashinfer") {
+            op_groups.push(OpGroup::Norm);
+            layout_requirements.push((OpGroup::Norm, LayoutRequirement::Contiguous));
+        }
+    }
+    if cfg!(any(feature = "native-kernels", feature = "flashinfer-gdn")) {
+        op_groups.push(OpGroup::LinearAttention);
+        layout_requirements.push((OpGroup::LinearAttention, LayoutRequirement::Contiguous));
+    }
 
     let mut storage_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
     let mut compute_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
@@ -255,12 +266,22 @@ impl CudaCtx {
             None
         };
 
+        // Read before `props` is moved into `Self`; native kernel grid sizing
+        // and the FlashInfer GDN bridge use these cached device facts.
+        let compute_units = props.compute_units;
+        let arch_major = props
+            .arch
+            .strip_prefix("sm")
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|cc| cc / 10)
+            .unwrap_or(0);
+
         Ok(Self {
             device,
             caps: capabilities(vmem.is_some(), partitioning.is_some()),
             props,
             allocator: CudaAllocator::new(device, ctx.clone()),
-            kernels: CudaKernels::new(device, ctx.clone()),
+            kernels: CudaKernels::new(device, ctx.clone(), compute_units, arch_major),
             default_stream,
             priorities,
             vmem,

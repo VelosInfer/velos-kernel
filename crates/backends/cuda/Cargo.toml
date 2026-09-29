@@ -38,6 +38,8 @@ cudarc = { version = "0.19", default-features = false, optional = true, features
     "cuda-12080",
 ] }
 
+pyo3 = { version = "0.23", optional = true, features = ["auto-initialize"] }
+
 [features]
 # Turn on the real CUDA backend. Off by default on purpose (see above).
 cuda = ["dep:cudarc"]
@@ -68,6 +70,14 @@ deepgemm = ["cuda"]
 # links `libnccl.so.2` (build.rs finds the pip-installed lib). Off by default:
 # it pulls in the NCCL shared library and only matters for multi-GPU (TP) runs.
 nccl = ["cuda"]
+
+# Prefer FlashInfer's Python/CuTe-DSL Gated Delta kernels when their SM90
+# contract is met; native kernels remain the deterministic fallback.
+flashinfer-gdn = ["cuda", "dep:pyo3", "native-kernels"]
+
+# Link this backend's hand-written CUDA kernels (`csrc/`, including the native
+# gated-delta and RMSNorm implementations).
+native-kernels = ["cuda"]
 
 # Plumbing smoke test — runs on a real GPU host, compiles anywhere with the
 # feature. Harmless (prints "no device") when no CUDA device is present.

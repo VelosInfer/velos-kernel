@@ -74,6 +74,11 @@
 
 mod ops;
 
+#[cfg(feature = "flashinfer-gdn")]
+mod flashinfer_gdn;
+#[cfg(feature = "native-kernels")]
+mod kernels;
+
 // Raw FFI bindings, one submodule per external kernel source; each is gated on
 // the feature that links its artifact (see `ffi/mod.rs`).
 mod ffi;
