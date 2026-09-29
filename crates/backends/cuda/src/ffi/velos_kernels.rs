@@ -15,6 +15,7 @@ use core::ffi::c_void;
 use cudarc::driver::sys;
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
+use hal_api::quant::ScaleLayout;
 use hal_api::tensor::DevicePtr;
 
 unsafe extern "C" {
@@ -43,6 +44,19 @@ unsafe extern "C" {
         strides: *const i64,
         rank: i32,
         n: usize,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_quantize_fp8(
+        src: *const c_void,
+        packed_out: *mut c_void,
+        scale_out: *mut c_void,
+        m: i32,
+        k: i32,
+        block_rows: i32,
+        block_cols: i32,
+        scale_layout: i32,
         dtype: i32,
         stream: *mut c_void,
     ) -> i32;
@@ -167,4 +181,61 @@ pub(crate) fn materialize(
         )
     };
     check_ffi(op, dtype, status)
+}
+
+/// Maps a [`ScaleLayout`] to the C ABI's `scale_layout` selector (0 = row-major,
+/// 1 = MN-major TMA-aligned), or `None` for a layout the kernel cannot emit.
+fn scale_layout_code(layout: ScaleLayout) -> Option<i32> {
+    match layout {
+        ScaleLayout::RowMajor => Some(0),
+        ScaleLayout::MnMajorTmaAligned => Some(1),
+        _ => None,
+    }
+}
+
+/// Enqueues the dynamic activation quantizer: packs `src[m,k]` of `dtype` into
+/// FP8 e4m3 `packed` (byte storage) plus one f32 scale per `rows × cols` block
+/// in `scales`, arranged per `layout` (`RowMajor` = `⌈m/rows⌉·⌈k/cols⌉` entries
+/// row-major over the block grid; `MnMajorTmaAligned` = the DeepGEMM SM90 `sfa`
+/// layout, `⌈k/cols⌉·align(⌈m/rows⌉,4)` entries m-contiguous with the pad
+/// zeroed). `scale = block_amax / 448`; elements are rounded to nearest-even and
+/// saturated to ±448 — the CPU reference semantics. `dtype` selects the *source*
+/// element type (`packed`/`scales` are always F8E4M3/F32).
+pub(crate) fn quantize_fp8(
+    op: &'static str,
+    packed: DevicePtr,
+    scales: DevicePtr,
+    src: DevicePtr,
+    m: usize,
+    k: usize,
+    rows: usize,
+    cols: usize,
+    layout: ScaleLayout,
+    src_dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(src_dtype) else {
+        return check_ffi(op, src_dtype, -3);
+    };
+    let Some(layout_code) = scale_layout_code(layout) else {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("velos_quantize_fp8 cannot emit {layout:?} scales"),
+        });
+    };
+    let status = unsafe {
+        velos_quantize_fp8(
+            addr(src) as *const c_void,
+            addr(packed) as *mut c_void,
+            addr(scales) as *mut c_void,
+            m as i32,
+            k as i32,
+            rows as i32,
+            cols as i32,
+            layout_code,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, src_dtype, status)
 }

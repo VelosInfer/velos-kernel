@@ -14,9 +14,11 @@
 mod attention;
 mod collective;
 mod elementwise;
+mod fp8;
 mod matmul;
 mod norm;
 mod position;
+mod quant;
 mod transform;
 
 pub(crate) use collective::CpuCommProvider;

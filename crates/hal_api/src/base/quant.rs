@@ -86,6 +86,63 @@ pub enum PackFormat {
     },
 }
 
+/// Physical arrangement of a quantized tensor's block scales.
+///
+/// The scale *values* are the same either way; this changes only where block
+/// `(mb, kb)` — the `mb`-th block along the outer/token axis, `kb`-th along the
+/// reduction axis — is written in the flat `scales` buffer. It is an **explicit**
+/// part of the operand contract: a quantizer writes the layout the caller asks
+/// for, and the consuming GEMM validates the layout it needs, so the producer
+/// and consumer never diverge silently across backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ScaleLayout {
+    /// Row-major over the block grid: block `(mb, kb)` at `mb · ⌈k/cols⌉ + kb`,
+    /// buffer length `⌈m/rows⌉ · ⌈k/cols⌉`. Derivable from the logical shape
+    /// alone and portable across backends — the reference (CPU) `quant_gemm`
+    /// reads scales in this layout, and it is the default a caller assumes
+    /// unless a kernel documents otherwise.
+    RowMajor,
+    /// MN-major, m-contiguous, padded to the FP8 TMA alignment: block `(mb, kb)`
+    /// at `kb · align(⌈m/rows⌉, 4) + mb`, buffer length
+    /// `⌈k/cols⌉ · align(⌈m/rows⌉, 4)`, with the pad rows
+    /// `mb ∈ [⌈m/rows⌉, align(⌈m/rows⌉, 4))` **zero-filled**.
+    ///
+    /// This is the `sfa` layout DeepGEMM's SM90 FP8 kernel loads by TMA (upstream
+    /// `get_mn_major_tma_aligned_tensor`). Only the per-token (`rows == 1`)
+    /// activation scale needs it; the `128×128` weight scale (`sfb`) stays
+    /// [`RowMajor`](Self::RowMajor). The alignment factor is `4` because the
+    /// 16-byte TMA granule holds four f32 scales.
+    MnMajorTmaAligned,
+}
+
+impl ScaleLayout {
+    /// f32 scales per 16-byte TMA granule — the [`MnMajorTmaAligned`](Self::MnMajorTmaAligned)
+    /// outer-block-count alignment.
+    pub const TMA_F32_ALIGN: usize = 4;
+
+    /// Number of f32 scale entries this layout needs for a block grid of
+    /// `nblocks = ⌈m/rows⌉` outer blocks by `kblocks = ⌈k/cols⌉` reduction blocks.
+    pub const fn num_scales(self, nblocks: usize, kblocks: usize) -> usize {
+        match self {
+            ScaleLayout::RowMajor => nblocks * kblocks,
+            ScaleLayout::MnMajorTmaAligned => {
+                kblocks * nblocks.next_multiple_of(Self::TMA_F32_ALIGN)
+            }
+        }
+    }
+
+    /// Flat index of block `(mb, kb)` in this layout, given the grid dims.
+    pub const fn index(self, mb: usize, kb: usize, nblocks: usize, kblocks: usize) -> usize {
+        match self {
+            ScaleLayout::RowMajor => mb * kblocks + kb,
+            ScaleLayout::MnMajorTmaAligned => {
+                kb * nblocks.next_multiple_of(Self::TMA_F32_ALIGN) + mb
+            }
+        }
+    }
+}
+
 /// A read-only view of a quantized tensor.
 #[derive(Debug, Clone, Copy)]
 pub struct QuantizedTensorRef<'a> {
@@ -101,6 +158,8 @@ pub struct QuantizedTensorRef<'a> {
     pub scheme: QuantScheme,
     /// Payload packing.
     pub pack: PackFormat,
+    /// Physical arrangement of `scales` over the block grid.
+    pub scale_layout: ScaleLayout,
     /// Logical (dequantized) extents, which `packed.desc.shape` does not carry.
     pub logical_shape: Shape,
 }
@@ -119,6 +178,8 @@ pub struct QuantizedTensorMut<'a> {
     pub scheme: QuantScheme,
     /// Target packing.
     pub pack: PackFormat,
+    /// Physical arrangement to write `scales` in over the block grid.
+    pub scale_layout: ScaleLayout,
     /// Logical (dequantized) extents.
     pub logical_shape: Shape,
 }

@@ -67,6 +67,7 @@ fn capabilities() -> Capabilities {
             OpGroup::Collective,
             OpGroup::Position,
             OpGroup::Transform,
+            OpGroup::Quant,
         ],
         features: FeatureSet::default(), // inline execution: no concurrency features
         layout_requirements: vec![
@@ -78,6 +79,9 @@ fn capabilities() -> Capabilities {
             (OpGroup::Position, LayoutRequirement::Contiguous),
             // `materialize` is the one op that accepts a strided operand.
             (OpGroup::Transform, LayoutRequirement::Any),
+            // The activation quantizer packs a contiguous src; a strided view is
+            // `materialize`d first (same division of labour as every non-Transform group).
+            (OpGroup::Quant, LayoutRequirement::Contiguous),
         ],
     }
 }

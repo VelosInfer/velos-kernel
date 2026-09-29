@@ -40,7 +40,9 @@ use hal_api::backend::DeviceContext;
 use hal_api::device::{DeviceId, OpGroup};
 use hal_api::dtype::DType;
 use hal_api::memory::{Allocation, MemoryKind};
-use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorRef};
+use hal_api::quant::{
+    PackFormat, QuantGranularity, QuantScheme, QuantizedTensorRef, ScaleLayout,
+};
 use hal_api::shape::{Layout, Shape, MAX_RANK};
 use hal_api::tensor::{TensorDesc, TensorMut, TensorRef};
 use hal_api::{Executor, GroupedForm, Registry};
@@ -104,6 +106,10 @@ fn view_mut(alloc: &Allocation, d: TensorDesc, device: DeviceId) -> TensorMut<'s
 }
 
 /// Assembles an FP8 e4m3 quantized view with the given block-scale granularity.
+///
+/// The scale layout follows the SM90 kernel's split: the per-token activation
+/// (`sfa`, `rows == 1`) is [`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned),
+/// the `128×128` weight (`sfb`) stays [`RowMajor`](ScaleLayout::RowMajor).
 fn fp8(
     packed: &Allocation,
     scales: &Allocation,
@@ -112,6 +118,10 @@ fn fp8(
     granularity: QuantGranularity,
     device: DeviceId,
 ) -> QuantizedTensorRef<'static> {
+    let scale_layout = match granularity {
+        QuantGranularity::Block { rows: 1, .. } => ScaleLayout::MnMajorTmaAligned,
+        _ => ScaleLayout::RowMajor,
+    };
     QuantizedTensorRef {
         packed: view(packed, desc(DType::F8E4M3, packed_dims), device),
         scales: view(scales, desc(DType::F32, &[scales.size / size_of::<f32>()]), device),
@@ -119,6 +129,7 @@ fn fp8(
         group_bias: None,
         scheme: QuantScheme::Fp8E4M3 { granularity },
         pack: PackFormat::Linear,
+        scale_layout,
         logical_shape: shape(logical),
     }
 }

@@ -30,7 +30,7 @@ use cudarc::driver::sys;
 use hal_api::device::DeviceId;
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
-use hal_api::quant::{QuantGranularity, QuantScheme, QuantizedTensorRef};
+use hal_api::quant::{QuantGranularity, QuantScheme, QuantizedTensorRef, ScaleLayout};
 use hal_api::shape::{Layout, Shape};
 use hal_api::tensor::{DevicePtr, TensorMut, TensorRef};
 
@@ -192,13 +192,20 @@ fn check_device(op: &'static str, expected: DeviceId, operands: &[DeviceId]) -> 
     Ok(())
 }
 
-/// An `a`/`b` operand must be FP8 e4m3 with the expected block-scale shape and a
-/// K-major (row-major contiguous) packed payload.
+/// An `a`/`b` operand must be FP8 e4m3 with the expected block-scale shape, a
+/// K-major (row-major contiguous) packed payload, and its scales in the layout
+/// the SM90 kernel reads them from: the activation `a` (`sfa`) in
+/// [`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned) — the
+/// `get_mn_major_tma_aligned_tensor` layout our CUDA `quantize` emits directly —
+/// and the weight `b` (`sfb`) in [`RowMajor`](ScaleLayout::RowMajor) over the
+/// block grid. The scales are consumed verbatim (no transform on this path), so a
+/// mismatched layout is rejected rather than silently transposed.
 fn check_fp8(
     op: &'static str,
     name: &str,
     q: &QuantizedTensorRef<'_>,
     granularity: QuantGranularity,
+    scale_layout: ScaleLayout,
 ) -> Result<()> {
     match q.scheme {
         QuantScheme::Fp8E4M3 { granularity: g } if g == granularity => {}
@@ -220,6 +227,15 @@ fn check_fp8(
         return Err(KernelError::UnsupportedConfig {
             op,
             detail: format!("{name} must be K-major (row-major contiguous)"),
+        });
+    }
+    if q.scale_layout != scale_layout {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!(
+                "{name} scales must be {scale_layout:?} for the SM90 kernel, got {:?}",
+                q.scale_layout
+            ),
         });
     }
     Ok(())
@@ -295,8 +311,8 @@ pub(crate) fn grouped_contiguous(
             m_indices.device,
         ],
     )?;
-    check_fp8(op, "a", &a, QuantGranularity::Block { rows: 1, cols: 128 })?;
-    check_fp8(op, "b", &b, QuantGranularity::Block { rows: 128, cols: 128 })?;
+    check_fp8(op, "a", &a, QuantGranularity::Block { rows: 1, cols: 128 }, ScaleLayout::MnMajorTmaAligned)?;
+    check_fp8(op, "b", &b, QuantGranularity::Block { rows: 128, cols: 128 }, ScaleLayout::RowMajor)?;
     check_bf16_out(op, &out)?;
     check_i32(op, "m_indices", &m_indices)?;
 
@@ -365,8 +381,8 @@ pub(crate) fn grouped_masked(
             masked_m.device,
         ],
     )?;
-    check_fp8(op, "a", &a, QuantGranularity::Block { rows: 1, cols: 128 })?;
-    check_fp8(op, "b", &b, QuantGranularity::Block { rows: 128, cols: 128 })?;
+    check_fp8(op, "a", &a, QuantGranularity::Block { rows: 1, cols: 128 }, ScaleLayout::MnMajorTmaAligned)?;
+    check_fp8(op, "b", &b, QuantGranularity::Block { rows: 128, cols: 128 }, ScaleLayout::RowMajor)?;
     check_bf16_out(op, &out)?;
     check_i32(op, "masked_m", &masked_m)?;
 
@@ -432,8 +448,8 @@ pub(crate) fn dense(
             b.scales.device,
         ],
     )?;
-    check_fp8(op, "a", &a, QuantGranularity::Block { rows: 1, cols: 128 })?;
-    check_fp8(op, "b", &b, QuantGranularity::Block { rows: 128, cols: 128 })?;
+    check_fp8(op, "a", &a, QuantGranularity::Block { rows: 1, cols: 128 }, ScaleLayout::MnMajorTmaAligned)?;
+    check_fp8(op, "b", &b, QuantGranularity::Block { rows: 128, cols: 128 }, ScaleLayout::RowMajor)?;
     check_bf16_out(op, &out)?;
 
     require(op, a_m == m, format!("a rows {a_m} must equal out rows {m}"))?;

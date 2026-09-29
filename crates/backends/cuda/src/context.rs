@@ -114,6 +114,10 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
         // operand — the strided→contiguous repack — so it advertises `Any`.
         op_groups.push(OpGroup::Transform);
         layout_requirements.push((OpGroup::Transform, LayoutRequirement::Any));
+        // The dynamic activation quantizer (same archive) packs a contiguous src
+        // into FP8 e4m3 block-scale; a strided view is `materialize`d first.
+        op_groups.push(OpGroup::Quant);
+        layout_requirements.push((OpGroup::Quant, LayoutRequirement::Contiguous));
     }
     if cfg!(feature = "cuda") {
         // The float `gemm` (cuBLAS) is available on any `cuda` build; the FP8

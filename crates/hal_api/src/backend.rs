@@ -143,6 +143,7 @@ pub trait Kernels:
     + crate::ops::collective::CollectiveOps
     + crate::ops::position::PositionOps
     + crate::ops::transform::TransformOps
+    + crate::ops::quant::QuantOps
     + Send
     + Sync
 {

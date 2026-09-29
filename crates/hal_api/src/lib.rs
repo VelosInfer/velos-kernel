@@ -92,9 +92,10 @@ pub use crate::ops::collective::{CollectiveOps, CommId, CommProvider, Communicat
 pub use crate::ops::elementwise::ElementwiseOps;
 pub use crate::ops::matmul::{GroupedForm, MatmulOps};
 pub use crate::ops::norm::NormOps;
+pub use crate::ops::quant::QuantOps;
 pub use crate::ops::transform::TransformOps;
 pub use crate::quant::{
-    PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef,
+    PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout,
 };
 pub use crate::registry::Registry;
 pub use crate::shape::{DimRange, Layout, LayoutRequirement, Shape, Strides, MAX_RANK};

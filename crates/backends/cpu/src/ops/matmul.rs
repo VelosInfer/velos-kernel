@@ -24,30 +24,14 @@ use hal_api::dtype::DType;
 use hal_api::element::{bf16, f16, Element};
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::matmul::{GroupedForm, MatmulOps};
-use hal_api::quant::{QuantGranularity, QuantScheme, QuantizedTensorRef};
+use hal_api::quant::{QuantGranularity, QuantScheme, QuantizedTensorRef, ScaleLayout};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 
+use super::fp8::fp8_e4m3_to_f32;
 use super::{host_ptr, CpuKernels};
 
 const OP: &str = "grouped_gemm";
-
-/// Decodes one OCP `e4m3` byte (1 sign, 4 exponent bias-7, 3 mantissa) to f32.
-/// `S.1111.111` is NaN; there are no infinities.
-fn fp8_e4m3_to_f32(byte: u8) -> f32 {
-    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
-    let exp = ((byte >> 3) & 0x0F) as i32;
-    let mant = (byte & 0x07) as f32;
-    let mag = if exp == 0 {
-        // Subnormal: no implicit leading 1, exponent fixed at 1 - bias.
-        (mant / 8.0) * 2.0f32.powi(-6)
-    } else if exp == 0x0F && mant as u8 == 0x07 {
-        f32::NAN
-    } else {
-        (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
-    };
-    sign * mag
-}
 
 /// Block-scale `(rows, cols)` for an FP8 e4m3 scheme, or `None` for anything
 /// this reference does not accept.
@@ -58,6 +42,19 @@ fn fp8_block_dims(scheme: QuantScheme) -> Option<(usize, usize)> {
         } => Some((rows, cols)),
         _ => None,
     }
+}
+
+/// The reference indexes block scales row-major (`super`'s "Scale layout"),
+/// so it accepts only [`ScaleLayout::RowMajor`] operands and rejects a
+/// DeepGEMM-oriented MN-major `sfa` explicitly rather than mis-reading it.
+fn require_row_major(op: &'static str, name: &str, layout: ScaleLayout) -> Result<()> {
+    if layout != ScaleLayout::RowMajor {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{name} scales must be RowMajor for the CPU reference, got {layout:?}"),
+        });
+    }
+    Ok(())
 }
 
 impl MatmulOps for CpuKernels {
@@ -94,6 +91,8 @@ impl MatmulOps for CpuKernels {
                 detail: "grouped_gemm reference accepts only FP8 e4m3 block-scale operands".into(),
             });
         };
+        require_row_major(OP, "a", a.scale_layout)?;
+        require_row_major(OP, "b", b.scale_layout)?;
 
         // SAFETY: pointers are this backend's host addresses; the descriptors
         // and block dims below address in-bounds elements, and dtype dispatch
@@ -146,6 +145,8 @@ impl MatmulOps for CpuKernels {
                 detail: "quant_gemm reference accepts only FP8 e4m3 block-scale operands".into(),
             });
         };
+        require_row_major(OP, "a", a.scale_layout)?;
+        require_row_major(OP, "b", b.scale_layout)?;
 
         // SAFETY: pointers are this backend's host addresses; the descriptors
         // and block dims below address in-bounds elements, and dtype dispatch
@@ -428,6 +429,7 @@ mod tests {
             group_bias: None,
             scheme: QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows, cols } },
             pack: PackFormat::Linear,
+            scale_layout: ScaleLayout::RowMajor,
             logical_shape: { let mut s = Shape { rank: packed_dims.len() as u8, dims: [0; MAX_RANK] }; s.dims[..packed_dims.len()].copy_from_slice(packed_dims); s },
         }
     }

@@ -13,6 +13,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -162,6 +163,76 @@ cudaError_t launch_materialize(const T* src, T* out, const MaterializeParams& p,
   return cudaGetLastError();
 }
 
+// Dynamic activation quantizer: FP8 e4m3 block-scale pack (the numerical twin of
+// the CPU reference `quantize`). One thread per `rows × cols` block-tile of the
+// `[m, k]` row-major `src`: reduce the tile's max-abs, write `scale = amax / 448`
+// (1.0 for an all-zero tile), then encode every element as
+// `e4m3(src / scale)` — round-to-nearest-even, saturating to ±448 via
+// `__NV_SATFINITE` (e4m3 has no infinity), matching the CPU encoder bit-for-bit.
+// `packed` is always dense `[m, k]`; only the *scale* placement depends on
+// `scale_layout` (0 = row-major `scales[br·kblocks + bc]`, the layout the CPU
+// `quant_gemm` reads; 1 = MN-major TMA-aligned `scales[bc·aligned_nblocks + br]`
+// with `aligned_nblocks = align(⌈m/rows⌉, 4)`, the DeepGEMM SM90 `sfa` layout —
+// its pad rows are zeroed by the launcher before this runs).
+template <typename T>
+__global__ void QuantizeFp8Kernel(const T* __restrict__ src, __nv_fp8_storage_t* __restrict__ packed,
+                                  float* __restrict__ scales, int m, int k, int rows, int cols,
+                                  int kblocks, int scale_layout, int aligned_nblocks, size_t ntiles) {
+  for (size_t tile = blockIdx.x * blockDim.x + threadIdx.x; tile < ntiles;
+       tile += size_t(gridDim.x) * blockDim.x) {
+    int br = static_cast<int>(tile / static_cast<size_t>(kblocks));
+    int bc = static_cast<int>(tile % static_cast<size_t>(kblocks));
+    int r0 = br * rows;
+    int r1 = min(r0 + rows, m);
+    int c0 = bc * cols;
+    int c1 = min(c0 + cols, k);
+
+    float amax = 0.0f;
+    for (int r = r0; r < r1; ++r) {
+      for (int c = c0; c < c1; ++c) {
+        float v = fabsf(to_f32(src[static_cast<size_t>(r) * k + c]));
+        if (v > amax) amax = v;
+      }
+    }
+    float scale = (amax == 0.0f) ? 1.0f : amax / 448.0f;
+    size_t sidx = (scale_layout == 1)
+                      ? static_cast<size_t>(bc) * aligned_nblocks + br
+                      : static_cast<size_t>(br) * kblocks + bc;
+    scales[sidx] = scale;
+    for (int r = r0; r < r1; ++r) {
+      for (int c = c0; c < c1; ++c) {
+        float v = to_f32(src[static_cast<size_t>(r) * k + c]);
+        packed[static_cast<size_t>(r) * k + c] =
+            __nv_cvt_float_to_fp8(v / scale, __NV_SATFINITE, __NV_E4M3);
+      }
+    }
+  }
+}
+
+template <typename T>
+cudaError_t launch_quantize_fp8(const T* src, __nv_fp8_storage_t* packed, float* scales, int m,
+                                int k, int rows, int cols, int scale_layout, cudaStream_t stream) {
+  const int kblocks = (k + cols - 1) / cols;
+  const int nblocks = (m + rows - 1) / rows;
+  const int aligned_nblocks = ((nblocks + 3) / 4) * 4;  // 16-byte TMA granule / f32
+  const size_t ntiles = static_cast<size_t>(nblocks) * kblocks;
+  if (ntiles == 0) return cudaSuccess;  // empty tensor: nothing to pack
+  // MN-major carries alignment padding the tile loop never visits; zero the
+  // whole scale buffer first so those entries are defined (the row-major layout
+  // has no pad, and its every entry is written by the kernel).
+  if (scale_layout == 1) {
+    const size_t num_scales = static_cast<size_t>(kblocks) * aligned_nblocks;
+    cudaError_t err = cudaMemsetAsync(scales, 0, num_scales * sizeof(float), stream);
+    if (err != cudaSuccess) return err;
+  }
+  constexpr int kBlock = 256;
+  size_t grid = (ntiles + kBlock - 1) / kBlock;
+  if (grid > 65535) grid = 65535;  // grid-stride loop covers the overflow
+  QuantizeFp8Kernel<T><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(
+      src, packed, scales, m, k, rows, cols, kblocks, scale_layout, aligned_nblocks, ntiles);
+  return cudaGetLastError();
+}
+
 }  // namespace
 
 extern "C" {
@@ -238,6 +309,35 @@ int velos_materialize(const void* src, void* out, const int64_t* dims, const int
     case 2:
       return static_cast<int>(launch_materialize<nv_bfloat16>(
           static_cast<const nv_bfloat16*>(src), static_cast<nv_bfloat16*>(out), p, n, s));
+    default:
+      return -3;
+  }
+}
+
+// Dynamic activation quantizer: pack `src[m,k]` (`dtype` 0=f32,1=f16,2=bf16) into
+// FP8 e4m3 `packed_out` (byte storage, same `m·k` layout) with one f32 scale per
+// `block_rows × block_cols` tile written to `scale_out`. `scale = tile_amax / 448`,
+// elements rounded to nearest-even and saturated to ±448 — the exact CPU
+// reference semantics. `scale_layout` picks the scale arrangement: 0 = row-major
+// over the block grid (length `⌈m/block_rows⌉·⌈k/block_cols⌉`); 1 = MN-major
+// TMA-aligned (length `⌈k/block_cols⌉·align(⌈m/block_rows⌉,4)`, pad zeroed) — the
+// DeepGEMM SM90 `sfa` layout. Returns a cudaError_t as int; -3 for an unsupported
+// dtype.
+int velos_quantize_fp8(const void* src, void* packed_out, void* scale_out, int m, int k,
+                       int block_rows, int block_cols, int scale_layout, int dtype, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  auto* packed = static_cast<__nv_fp8_storage_t*>(packed_out);
+  auto* scales = static_cast<float*>(scale_out);
+  switch (dtype) {
+    case 0:
+      return static_cast<int>(launch_quantize_fp8<float>(
+          static_cast<const float*>(src), packed, scales, m, k, block_rows, block_cols, scale_layout, s));
+    case 1:
+      return static_cast<int>(launch_quantize_fp8<__half>(
+          static_cast<const __half*>(src), packed, scales, m, k, block_rows, block_cols, scale_layout, s));
+    case 2:
+      return static_cast<int>(launch_quantize_fp8<nv_bfloat16>(
+          static_cast<const nv_bfloat16*>(src), packed, scales, m, k, block_rows, block_cols, scale_layout, s));
     default:
       return -3;
   }

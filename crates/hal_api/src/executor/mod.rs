@@ -77,6 +77,7 @@ mod elementwise_wrapper;
 mod matmul_wrapper;
 mod norm_wrapper;
 mod position_wrapper;
+mod quant_wrapper;
 mod transform_wrapper;
 
 pub use attention_wrapper::PreparedAttn;
@@ -247,7 +248,7 @@ impl Executor {
                 backend: self.kernels().backend_name(),
                 device: self.ctx.device(),
                 operands,
-                variant: result.as_ref().ok().and_then(|value| variant(value)),
+                variant: result.as_ref().ok().and_then(variant),
             };
             for g in &self.post {
                 if g.gate.is_enabled() {

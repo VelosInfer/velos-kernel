@@ -21,4 +21,5 @@ pub mod elementwise;
 pub mod matmul;
 pub mod norm;
 pub mod position;
+pub mod quant;
 pub mod transform;

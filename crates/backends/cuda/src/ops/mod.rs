@@ -11,6 +11,7 @@ mod elementwise;
 mod matmul;
 mod norm;
 mod position;
+mod quant;
 mod transform;
 
 use hal_api::backend::Kernels;
