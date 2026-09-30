@@ -143,6 +143,31 @@ impl ScaleLayout {
     }
 }
 
+/// A quantization format a backend accepts, paired with the block-scale layout
+/// it requires for that format.
+///
+/// [`Capabilities::quant_schemes`](crate::device::Capabilities::quant_schemes)
+/// advertises one of these per accepted scheme, so the engine can *discover* the
+/// required scale placement instead of hardcoding a per-operand convention. The
+/// FP8 SM90 path, for instance, needs the per-token activation scale
+/// (`Block { rows: 1, .. }`) as [`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned)
+/// and the `128×128` weight scale as [`RowMajor`](ScaleLayout::RowMajor); a
+/// producer ([`QuantizedTensorMut::scale_layout`](QuantizedTensorMut)) writes,
+/// and the consuming quantized GEMM validates, exactly the layout named here.
+///
+/// The layout travels *with* the scheme rather than in a parallel list precisely
+/// so the two cannot drift apart: a backend cannot advertise a scheme without
+/// also committing to the layout it reads for it. This mirrors why
+/// [`PackFormat`] is explicit — the placement is a real part of the operand
+/// contract, not something the engine should infer from the arch or the shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QuantSchemeSupport {
+    /// The accepted quantization format.
+    pub scheme: QuantScheme,
+    /// The block-scale arrangement the backend requires for `scheme`.
+    pub scale_layout: ScaleLayout,
+}
+
 /// A read-only view of a quantized tensor.
 #[derive(Debug, Clone, Copy)]
 pub struct QuantizedTensorRef<'a> {

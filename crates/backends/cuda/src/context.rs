@@ -13,7 +13,7 @@ use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGr
 use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::{DeviceAllocator, VirtualMemory};
-use hal_api::quant::{QuantGranularity, QuantScheme};
+use hal_api::quant::{QuantGranularity, QuantScheme, QuantSchemeSupport, ScaleLayout};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
@@ -137,11 +137,25 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
     if cfg!(feature = "deepgemm") {
         storage_dtypes.push(DType::F8E4M3);
         compute_dtypes.push(DType::F8E4M3);
-        quant_schemes.push(QuantScheme::Fp8E4M3 {
-            granularity: QuantGranularity::Block {
-                rows: 128,
-                cols: 128,
+        // Advertise the exact (scheme, scale layout) pairs the SM90 FP8 kernel
+        // reads: the per-token activation scale (`sfa`, rows == 1) MN-major
+        // TMA-aligned (upstream `get_mn_major_tma_aligned_tensor`), the `128×128`
+        // weight scale (`sfb`) row-major. The CPU reference mirrors both, so the
+        // engine produces one layout that is correct on either backend.
+        quant_schemes.push(QuantSchemeSupport {
+            scheme: QuantScheme::Fp8E4M3 {
+                granularity: QuantGranularity::Block { rows: 1, cols: 128 },
             },
+            scale_layout: ScaleLayout::MnMajorTmaAligned,
+        });
+        quant_schemes.push(QuantSchemeSupport {
+            scheme: QuantScheme::Fp8E4M3 {
+                granularity: QuantGranularity::Block {
+                    rows: 128,
+                    cols: 128,
+                },
+            },
+            scale_layout: ScaleLayout::RowMajor,
         });
     }
 

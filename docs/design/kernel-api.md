@@ -181,6 +181,17 @@ pub struct QuantizedTensorRef<'a> {
 
 `PackFormat` 是单独一个字段而不是揉进 `QuantScheme`：两个后端可以都声称支持 `Int4 { PerGroup { 128 } }`，却在位交织方式上不兼容。把这个分歧显式化，engine 才能在加载权重时就选对格式，而不是静默算出垃圾结果。
 
+同理，block scale 的**物理摆放**（`ScaleLayout`）也是操作数契约的一部分，而不是能从 shape 或 arch 猜出来的东西：FP8 SM90 路径要求逐 token 激活 scale（`sfa`，`rows == 1`）是 MN-major、TMA 对齐的，而 `128×128` 权重 scale（`sfb`）是 row-major。因此后端不是只上报 `QuantScheme`，而是上报 `QuantSchemeSupport { scheme, scale_layout }`——每个接受的格式都**绑定**它要读的 scale 布局，两者无法各走各的：
+
+```rust
+pub struct QuantSchemeSupport {
+    pub scheme: QuantScheme,
+    pub scale_layout: ScaleLayout,
+}
+```
+
+engine 据此**产**出后端量化 GEMM 会读的那种摆放，而不是把布局约定硬编码在自己那侧。（CPU 参考后端严格镜像了 SM90 的操作数契约，所以两个后端上报的布局一致，engine 产一份即可。）
+
 ### 3.10 布局：默认 row-major contiguous，strided 是可选能力
 
 `Layout::Contiguous` 是唯一强制所有后端支持的布局。`Layout::Strided` 由 `Capabilities::strided_operands` 声明。
@@ -510,7 +521,7 @@ pub struct DeviceProperties {
 pub struct Capabilities {
     pub storage_dtypes: Vec<DType>,
     pub compute_dtypes: Vec<DType>,
-    pub quant_schemes: Vec<QuantScheme>,
+    pub quant_schemes: Vec<QuantSchemeSupport>,
     pub max_rank: u8,
     pub strided_operands: bool,
     pub broadcasting: bool,

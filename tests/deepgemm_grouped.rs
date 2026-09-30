@@ -159,7 +159,7 @@ fn capabilities_advertise_matmul_and_fp8() {
     );
     assert!(
         caps.quant_schemes.iter().any(|s| matches!(
-            s,
+            s.scheme,
             QuantScheme::Fp8E4M3 {
                 granularity: QuantGranularity::Block { .. }
             }

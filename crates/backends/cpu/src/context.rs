@@ -9,7 +9,7 @@ use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::{DeviceAllocator, VirtualMemory};
 use hal_api::ops::collective::CommProvider;
-use hal_api::quant::{QuantGranularity, QuantScheme};
+use hal_api::quant::{QuantGranularity, QuantScheme, QuantSchemeSupport, ScaleLayout};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
@@ -47,11 +47,26 @@ fn capabilities() -> Capabilities {
         // F8E4M3 is the packed storage of the `Matmul` group's FP8 operands.
         storage_dtypes: vec![DType::F32, DType::F16, DType::Bf16, DType::F8E4M3],
         compute_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
-        // The grouped GEMM decodes FP8 e4m3 with block scales; advertise that
-        // scheme so an engine routing on it reaches this backend.
-        quant_schemes: vec![QuantScheme::Fp8E4M3 {
-            granularity: QuantGranularity::Block { rows: 1, cols: 128 },
-        }],
+        // The grouped/dense GEMM decodes FP8 e4m3 with block scales; advertise
+        // the exact (scheme, scale layout) pairs it reads so an engine routing on
+        // FP8 reaches this backend *and* produces scales in the placement it
+        // validates. The CPU reference strict-mirrors the SM90 operand contract:
+        // the per-token activation scale (`sfa`, rows == 1) is MN-major TMA-aligned
+        // and the `128×128` weight scale (`sfb`) is row-major.
+        quant_schemes: vec![
+            QuantSchemeSupport {
+                scheme: QuantScheme::Fp8E4M3 {
+                    granularity: QuantGranularity::Block { rows: 1, cols: 128 },
+                },
+                scale_layout: ScaleLayout::MnMajorTmaAligned,
+            },
+            QuantSchemeSupport {
+                scheme: QuantScheme::Fp8E4M3 {
+                    granularity: QuantGranularity::Block { rows: 128, cols: 128 },
+                },
+                scale_layout: ScaleLayout::RowMajor,
+            },
+        ],
         max_rank: MAX_RANK as u8,
         // Coarse global default: most groups are contiguous-only. The `Transform`
         // group is the deliberate exception — it exists to *consume* strided

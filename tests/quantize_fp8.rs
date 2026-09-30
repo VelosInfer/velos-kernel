@@ -8,8 +8,8 @@
 //!
 //! Two things run on **every** host (CPU reference):
 //!   * **operator self-proof** — quantizing a bf16 `x[m,k]` per-token (`1×cols`)
-//!     produces `scale == amax/448` in the row-major `[m, ⌈k/cols⌉]` layout
-//!     `quant_gemm` reads back, and dequant reconstructs each element within the
+//!     produces `scale == amax/448` in the portable, shape-derivable row-major
+//!     `[m, ⌈k/cols⌉]` layout, and dequant reconstructs each element within the
 //!     e4m3 block tolerance;
 //!   * **FP8 QKV projection** — the reason the op exists: quantize a bf16 `x[m,k]`
 //!     to the per-token activation operand, quantize a bf16 weight `W[n,k]` to the
@@ -221,11 +221,11 @@ fn quantize_on(
 /// real launch does. In production the weight arrives pre-quantized offline; here
 /// the same op stands in, which also exercises the square weight-tile shape.
 ///
-/// `act_layout` selects the activation (`sfa`) scale layout: the CPU reference
-/// `quant_gemm` reads [`RowMajor`](ScaleLayout::RowMajor); DeepGEMM's SM90 kernel
-/// reads [`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned) — the same op
-/// produces whichever the consumer requires. The weight (`sfb`) is always
-/// `RowMajor`.
+/// The activation scale (`sfa`) is emitted in the DeepGEMM SM90 layout the
+/// `quant_gemm` operand contract now requires on every backend —
+/// [`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned), the CPU reference and
+/// the CUDA path share it byte-for-byte. The weight scale (`sfb`) stays
+/// [`RowMajor`](ScaleLayout::RowMajor).
 fn qkv_proj_on(
     ctx: &Arc<dyn DeviceContext>,
     x: &[f32],
@@ -234,17 +234,17 @@ fn qkv_proj_on(
     n: usize,
     k: usize,
     act_cols: usize,
-    act_layout: ScaleLayout,
 ) -> Result<Vec<f32>> {
     const WT: usize = 128; // 128×128 weight block, per config.json's weight_block_size
+    const ACT_LAYOUT: ScaleLayout = ScaleLayout::MnMajorTmaAligned; // sfa: DeepGEMM SM90 contract
     let device = ctx.device();
     let stream = Arc::clone(ctx.default_stream());
     let exec = Executor::new(Arc::clone(ctx), Arc::clone(&stream));
     let mut arena = Arena::new(&**ctx);
 
-    // Activation: per-token 1×act_cols. Row-major scales are `[m, ⌈k/act_cols⌉]`;
-    // the MN-major layout transposes and pads them to the TMA granule.
-    let a_nscale = act_layout.num_scales(m, k.div_ceil(act_cols));
+    // Activation: per-token 1×act_cols. The MN-major layout transposes the
+    // logical `[m, ⌈k/act_cols⌉]` block grid and pads it to the TMA granule.
+    let a_nscale = ACT_LAYOUT.num_scales(m, k.div_ceil(act_cols));
     let x_src = arena.upload_bf16(&*stream, x)?;
     let a_packed = arena.device_bytes(m * k)?;
     let a_scales = arena.device_bytes(a_nscale * size_of::<f32>())?;
@@ -255,7 +255,7 @@ fn qkv_proj_on(
             zero_points: None,
             scheme: fp8_block(1, act_cols),
             pack: PackFormat::Linear,
-            scale_layout: act_layout,
+            scale_layout: ACT_LAYOUT,
             logical_shape: shape(&[m, k]),
         },
         TensorRef { ptr: x_src, desc: desc(DType::Bf16, &[m, k]), device, lifetime: PhantomData },
@@ -288,7 +288,7 @@ fn qkv_proj_on(
         group_bias: None,
         scheme: fp8_block(1, act_cols),
         pack: PackFormat::Linear,
-        scale_layout: act_layout,
+        scale_layout: ACT_LAYOUT,
         logical_shape: shape(&[m, k]),
     };
     let b_ref = QuantizedTensorRef {
@@ -314,10 +314,11 @@ fn qkv_proj_on(
 }
 
 /// Operator self-proof (every host): quantizing a bf16 `x[m,k]` per-token
-/// (`1×COLS`) yields `scale == amax/448` in the row-major `[m, ⌈k/COLS⌉]` layout
-/// `quant_gemm` reads, and `dequant(packed)·scale` reconstructs each element
-/// within the e4m3 block tolerance. Under `velos_kernels` with a visible GPU the
-/// CUDA backend must produce byte-identical packed data and bit-identical scales.
+/// (`1×COLS`) yields `scale == amax/448` in the portable, shape-derivable
+/// row-major `[m, ⌈k/COLS⌉]` layout, and `dequant(packed)·scale` reconstructs
+/// each element within the e4m3 block tolerance. Under `velos_kernels` with a
+/// visible GPU the CUDA backend must produce byte-identical packed data and
+/// bit-identical scales.
 #[test]
 fn quantize_per_token_self_proof() -> Result<()> {
     const M: usize = 3;
@@ -395,7 +396,7 @@ fn fp8_qkv_projection_matches_reference() -> Result<()> {
     let cpu = CpuBackend;
     let device = *cpu.devices()?.first().expect("cpu backend always has a device");
     let ctx = cpu.open(device)?;
-    let out = qkv_proj_on(&ctx, &x, &w, M, N, K, ACT_COLS, ScaleLayout::RowMajor)?;
+    let out = qkv_proj_on(&ctx, &x, &w, M, N, K, ACT_COLS)?;
 
     let mut worst = 0f32;
     for r in 0..M {
@@ -419,12 +420,11 @@ fn fp8_qkv_projection_matches_reference() -> Result<()> {
 
 /// End-to-end FP8 QKV projection on the **CUDA** backend, checked against the CPU
 /// reference (the acceptance case: quantize, then run DeepGEMM, compare with CPU).
-/// CUDA `quantize` emits the activation scale in the DeepGEMM SM90 `sfa` layout
-/// ([`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned)); the CPU path emits
-/// [`RowMajor`](ScaleLayout::RowMajor) and runs the reference `quant_gemm`. Both
-/// quantizers encode identical FP8 bytes and scale *values* (only the activation
-/// scale's placement differs), so the two GEMM outputs must agree up to
-/// accumulation order and bf16 output rounding.
+/// Both backends now share the DeepGEMM SM90 `sfa` layout
+/// ([`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned)) and the `128×128`
+/// `sfb` ([`RowMajor`](ScaleLayout::RowMajor)); the CUDA path runs the DeepGEMM
+/// kernel, the CPU path the scalar reference over byte-identical operands, so the
+/// two GEMM outputs must agree up to accumulation order and bf16 output rounding.
 ///
 /// Uses the fused-QKV dense shape `n=5120, k=2048` that
 /// `scripts/build_deepgemm.sh`'s default dense problems compile a launcher for;
@@ -448,13 +448,13 @@ fn fp8_qkv_projection_cuda_matches_cpu() -> Result<()> {
         return Ok(());
     };
     let cuda_ctx = backend.open(device)?;
-    let cuda_out = qkv_proj_on(&cuda_ctx, &x, &w, M, N, K, ACT_COLS, ScaleLayout::MnMajorTmaAligned)?;
+    let cuda_out = qkv_proj_on(&cuda_ctx, &x, &w, M, N, K, ACT_COLS)?;
 
-    // CPU reference through the same op chain (row-major activation scale).
+    // CPU reference through the same op chain (identical MN-major activation scale).
     let cpu = CpuBackend;
     let cpu_device = *cpu.devices()?.first().expect("cpu backend always has a device");
     let cpu_ctx = cpu.open(cpu_device)?;
-    let cpu_out = qkv_proj_on(&cpu_ctx, &x, &w, M, N, K, ACT_COLS, ScaleLayout::RowMajor)?;
+    let cpu_out = qkv_proj_on(&cpu_ctx, &x, &w, M, N, K, ACT_COLS)?;
 
     // Identical quantized inputs → the two outputs differ only by GEMM
     // accumulation order and bf16 output rounding, bounded relative to Σ|xᵢwᵢ|.
