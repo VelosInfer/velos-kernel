@@ -41,7 +41,7 @@ use hal_api::ops::gated_delta::{
 use hal_api::shape::{Layout, LayoutRequirement, Shape, Strides, MAX_RANK};
 use hal_api::stream::{LaunchInfo, Stream};
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
-use hal_api::trace::{self, OpCall, OpTrace};
+use hal_api::trace::{OpCall, OpTrace};
 use hal_api::{Executor, Registry};
 use hal_api_cpu::CpuPlugin;
 
@@ -1569,27 +1569,16 @@ impl OpTrace for Recorder {
     }
 }
 
-/// Removes the process-wide hook even when an assertion unwinds.
-struct TraceGuard;
-
-impl Drop for TraceGuard {
-    fn drop(&mut self) {
-        trace::clear();
-    }
-}
-
 /// Both entry points report the op name, every operand's shape and the selected
-/// variant. Asserted by containment, not by exact sequence: the hook is
-/// process-wide and `cargo test` runs this file's other cases on parallel
-/// threads, so their launches land in the same recorder.
+/// variant through this executor's post hook.
 #[test]
 fn trace_reports_both_ops() -> Result<()> {
-    let env = Env::new()?;
+    let mut env = Env::new()?;
     let mut arena = Arena::new(&env.ctx);
 
     let recorder = Arc::new(Recorder::default());
-    trace::set(Arc::clone(&recorder) as Arc<dyn OpTrace>);
-    let _guard = TraceGuard;
+    env.exec
+        .add_post_hook(Arc::clone(&recorder) as Arc<dyn OpTrace>);
 
     let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![1, 0], 2);
     run_prefill(&env, &mut arena, &spec)?;
@@ -1597,13 +1586,9 @@ fn trace_reports_both_ops() -> Result<()> {
     run_decode(&env, &mut arena, &spec)?;
 
     let lines = recorder.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    // The hook is process-wide, so sibling cases' launches land in this recorder
-    // too, and `q` alone does not identify a launch: a 1-sequence and a
-    // 2-sequence decode both trace `q=F32[2,2,3]` and differ only in `v`/`a`/
-    // `state`. So each search keys on an operand that distinguishes this case's
-    // batch from every other case's, not merely on the shared prefix — otherwise
-    // the assertions below run against whichever sibling the scheduler happened
-    // to interleave.
+    // Each executor owns its post hooks, so this recorder only sees the two
+    // launches issued by this test. The more specific operand checks still make
+    // the assertions document the complete tensor descriptors.
     let prefill = lines
         .iter()
         .find(|l| {
