@@ -515,6 +515,13 @@ impl GatedDeltaOps for CudaKernels {
             check_slots(OP, state.state_indices_host, ps)?;
             check_distinct_slots(OP, state.state_indices_host, ps)?;
 
+            // A valid empty decode leaves the pool untouched. CUDA rejects a
+            // zero-sized grid, so finish after validation without a launch.
+            if batch == 0 {
+                crate::stream::raw_stream(OP, lc)?;
+                return Ok(LaunchInfo::default());
+            }
+
             #[cfg(feature = "flashinfer-gdn")]
             {
                 if let Some(info) = crate::flashinfer_gdn::try_decode(

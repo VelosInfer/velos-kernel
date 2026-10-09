@@ -1,5 +1,5 @@
 //! Centralized operator UT for the `LinearAttention` (gated delta) group, driven
-//! through the formal call chain: `Registry` -> `DeviceContext` -> `Executor` ->
+//! through the formal call chain: `DeviceContext` -> `Executor` ->
 //! `Kernels` -> the backend entry point. Nothing here pokes backend internals.
 //!
 //! # Why this file exists
@@ -13,47 +13,49 @@
 //! and read back with `Stream::copy_d2h`, so a mis-wired operand or a missing
 //! check fails a test.
 //!
-//! The oracle is the naive f32 implementation below: it re-derives the
-//! recurrence, the head-grouping rule and the decode gate formula from the
-//! interface docs (`hal_api::ops::gated_delta`) instead of reusing backend code,
-//! which is what makes it an independent check rather than a copy.
+//! Expected outputs and recurrent states come from `CpuBackend`. With the
+//! `native-kernels` feature, the same inputs run on `CudaBackend` and its output
+//! and state must match. The fixtures only generate inputs and stage tensors;
+//! they do not implement the gated delta recurrence.
 //!
 //! # Scope
 //!
-//! CPU-only, because the reference backend is the only one implementing the
-//! group — but written against the backend-agnostic chain, so pointing it at a
-//! GPU plugin is the only change a port would need. No feature gate: this runs
-//! on a plain `cargo test`.
+//! CPU contract, dtype dispatch and continuation tests run on a plain
+//! `cargo test`. CUDA comparisons run with `native-kernels`; `flashinfer-gdn`
+//! also checks the FlashInfer variant names and compares its results to CPU.
 
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hal_api::backend::{BackendPlugin, DeviceContext, KernelBackend};
+use hal_api::Executor;
+use hal_api::backend::{DeviceContext, KernelBackend};
 use hal_api::device::{DeviceId, DeviceKind, OpGroup};
 use hal_api::dtype::DType;
-use hal_api::element::{bf16, f16, Element};
+use hal_api::element::{Element, bf16, f16};
 use hal_api::error::{KernelError, Result};
-use hal_api::memory::{Allocation, DeviceAllocator, MemoryKind};
+use hal_api::memory::{Allocation, MemoryKind};
 use hal_api::ops::gated_delta::{
     GatedDeltaDecodeData, GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged,
     GatedDeltaShape, GatedDeltaState,
 };
-use hal_api::shape::{Layout, LayoutRequirement, Shape, Strides, MAX_RANK};
+use hal_api::shape::{Layout, LayoutRequirement, MAX_RANK, Shape, Strides};
 use hal_api::stream::{LaunchInfo, Stream};
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 use hal_api::trace::{OpCall, OpTrace};
-use hal_api::{Executor, Registry};
-use hal_api_cpu::CpuPlugin;
+use hal_api_cpu::CpuBackend;
 
-/// Tolerances per storage dtype. f32 differs from the oracle only in operation
-/// order; the narrow dtypes additionally round every operand and output row.
+/// Tolerances per storage dtype. f32 can differ across backend operation order;
+/// narrow dtypes additionally round every operand and output row.
 const TOL_F32: f32 = 1e-5;
+#[cfg(feature = "native-kernels")]
 const TOL_F16: f32 = 2e-2;
+#[cfg(feature = "native-kernels")]
 const TOL_BF16: f32 = 1e-1;
 
 /// The operand dtypes the CPU backend registers variants for.
 const DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::Bf16];
 
+#[cfg(feature = "native-kernels")]
 fn tol_of(dtype: DType) -> f32 {
     match dtype {
         DType::F16 => TOL_F16,
@@ -129,9 +131,8 @@ fn sample(seed: usize) -> f32 {
     ((x & 0xFFFF) as f32 / 65535.0) - 0.5
 }
 
-/// Rounds a value to the storage dtype's grid. Applied to the spec's operands so
-/// the oracle (plain f32 arithmetic) and the kernel (which stages operands
-/// through `Element::from_f32`) consume bit-identical inputs.
+/// Rounds a value to the storage dtype's grid so both backends consume
+/// bit-identical inputs.
 fn round_to_grid(dtype: DType, v: f32) -> f32 {
     match dtype {
         DType::F16 => f16::from_f32(v).to_f32(),
@@ -346,40 +347,31 @@ impl Drop for Arena {
 
 // ── the call chain ──────────────────────────────────────────────────────────
 
-/// A registry, an opened device and an `Executor` bound to its default stream:
-/// the chain the engine itself uses.
+/// A backend's device context and an `Executor` bound to its default stream.
 struct Env {
-    _registry: Registry,
     ctx: Arc<dyn DeviceContext>,
     stream: Arc<dyn Stream>,
     exec: Executor,
 }
 
 impl Env {
-    /// The CPU reference backend: every case that compares against the exact
-    /// oracle runs here.
+    /// The CPU reference backend supplies the expected output and state.
     fn new() -> Result<Self> {
-        Self::with(CpuPlugin)
+        Self::with(CpuBackend)
     }
 
-    /// Opens `plugin`'s backend instead. The cross-backend cases use this to
-    /// drive one spec through two implementations, which states the equivalence
-    /// claim without needing a second operand generator to state it with.
-    fn with(plugin: impl BackendPlugin + 'static) -> Result<Self> {
-        // Own registry: registrations must not leak into other test binaries.
-        let registry = Registry::new();
-        registry.register(Arc::new(plugin));
-        let backend = registry.select_best()?;
-        let device = backend.devices()?[0];
+    /// Opens a backend directly so the same spec can drive CPU and CUDA.
+    fn with(backend: impl KernelBackend) -> Result<Self> {
+        let device = backend.devices()?.first().copied().ok_or_else(|| {
+            KernelError::BackendUnavailable(format!(
+                "{} has no device for the test",
+                backend.name()
+            ))
+        })?;
         let ctx = backend.open(device)?;
         let stream = ctx.default_stream().clone();
         let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
-        Ok(Self {
-            _registry: registry,
-            ctx,
-            stream,
-            exec,
-        })
+        Ok(Self { ctx, stream, exec })
     }
 
     fn device(&self) -> DeviceId {
@@ -416,7 +408,7 @@ struct Perturb {
 
 /// One prefill call in host terms: the shapes, the ragged structure, the pool
 /// seeding and the operand values. The runner turns it into device buffers and
-/// descriptors; the oracle turns it into expected numbers.
+/// descriptors shared by the CPU and CUDA backend runs.
 #[derive(Clone)]
 struct PrefillSpec {
     shape: GatedDeltaShape,
@@ -501,16 +493,10 @@ impl PrefillSpec {
         self.total_tokens = None;
     }
 
-    /// Rounds every stored operand to `dtype`'s grid (see [`round_to_grid`]).
+    /// Rounds activations to `dtype`; the gates and state remain f32.
     fn rounded(mut self, dtype: DType) -> Self {
         self.dtype = dtype;
-        for values in [
-            &mut self.q,
-            &mut self.k,
-            &mut self.v,
-            &mut self.g,
-            &mut self.beta,
-        ] {
+        for values in [&mut self.q, &mut self.k, &mut self.v] {
             round_all(dtype, values);
         }
         self
@@ -521,8 +507,7 @@ impl PrefillSpec {
     }
 
     fn total_tokens(&self) -> usize {
-        self.total_tokens
-            .unwrap_or(*self.cu.last().unwrap() as u32) as usize
+        self.total_tokens.unwrap_or(*self.cu.last().unwrap() as u32) as usize
     }
 
     fn hv(&self) -> usize {
@@ -581,16 +566,11 @@ fn run_prefill_at(
         spec.perturb.beta_dtype.unwrap_or(DType::F32),
     )?;
     let out = arena.device_zeros(stream, t * hv * vd, dtype)?;
-    // The device-side boundary and slot arrays are never dereferenced by this
-    // backend — it scans on the host — but a real caller stages them anyway, and
-    // the fixture should look like a real caller.
+    // CPU uses the host boundaries and slots; CUDA uses the staged arrays.
+    // Both copies describe the same batch.
     let cu_seqlens = arena.upload_i32(stream, &spec.cu)?;
     let state_indices = arena.upload_i32(stream, &spec.slots)?;
-    let slots_host: &[i32] = spec
-        .perturb
-        .slots_host
-        .as_deref()
-        .unwrap_or(&spec.slots);
+    let slots_host: &[i32] = spec.perturb.slots_host.as_deref().unwrap_or(&spec.slots);
 
     let mut q_desc = desc(&[t, nq, kd], spec.perturb.q_dtype.unwrap_or(dtype));
     if let Some(shape) = spec.perturb.q_shape {
@@ -609,7 +589,10 @@ fn run_prefill_at(
     if let Some(shape) = spec.perturb.beta_shape {
         beta_desc.shape = shape;
     }
-    let mut pool_desc = desc(&[ps, hv, vd, kd], spec.perturb.pool_dtype.unwrap_or(DType::F32));
+    let mut pool_desc = desc(
+        &[ps, hv, vd, kd],
+        spec.perturb.pool_dtype.unwrap_or(DType::F32),
+    );
     if let Some(shape) = spec.perturb.pool_shape {
         pool_desc.shape = shape;
     }
@@ -623,8 +606,18 @@ fn run_prefill_at(
     let data = GatedDeltaPrefillData {
         q,
         k: tref(k, &[t, nk, kd], dtype, device),
-        v: tref(v, &[t, nv, vd], spec.perturb.v_dtype.unwrap_or(dtype), device),
-        g: tref(g, &[t, hv], spec.perturb.g_dtype.unwrap_or(DType::F32), device),
+        v: tref(
+            v,
+            &[t, nv, vd],
+            spec.perturb.v_dtype.unwrap_or(dtype),
+            device,
+        ),
+        g: tref(
+            g,
+            &[t, hv],
+            spec.perturb.g_dtype.unwrap_or(DType::F32),
+            device,
+        ),
         beta: TensorRef {
             ptr: beta,
             desc: beta_desc,
@@ -649,7 +642,9 @@ fn run_prefill_at(
     let mut opts = GatedDeltaPrefillOpts::default();
     opts.use_initial_state = spec.use_initial_state;
 
-    let info = env.exec.gated_delta_prefill(&spec.shape, &ragged, &data, state, &opts)?;
+    let info = env
+        .exec
+        .gated_delta_prefill(&spec.shape, &ragged, &data, state, &opts)?;
 
     Ok(PrefillOut {
         out: arena.download(stream, out, t * hv * vd, dtype)?,
@@ -712,7 +707,7 @@ impl DecodeSpec {
         }
     }
 
-    /// Rounds every stored operand to `dtype`'s grid.
+    /// Rounds activations to `dtype`; the gates and state remain f32.
     fn rounded(mut self, dtype: DType) -> Self {
         self.dtype = dtype;
         for values in [&mut self.q, &mut self.k, &mut self.v] {
@@ -783,11 +778,7 @@ fn run_decode_at(
         spec.perturb.dt_bias_dtype.unwrap_or(DType::F32),
     )?;
     let state_indices = arena.upload_i32(stream, &spec.slots)?;
-    let slots_host: &[i32] = spec
-        .perturb
-        .slots_host
-        .as_deref()
-        .unwrap_or(&spec.slots);
+    let slots_host: &[i32] = spec.perturb.slots_host.as_deref().unwrap_or(&spec.slots);
 
     let mut q_desc = desc(&[batch, nq, kd], spec.perturb.q_dtype.unwrap_or(dtype));
     if let Some(shape) = spec.perturb.q_shape {
@@ -796,7 +787,10 @@ fn run_decode_at(
     if let Some(layout) = spec.perturb.q_layout {
         q_desc.layout = layout;
     }
-    let mut pool_desc = desc(&[ps, hv, vd, kd], spec.perturb.pool_dtype.unwrap_or(DType::F32));
+    let mut pool_desc = desc(
+        &[ps, hv, vd, kd],
+        spec.perturb.pool_dtype.unwrap_or(DType::F32),
+    );
     if let Some(shape) = spec.perturb.pool_shape {
         pool_desc.shape = shape;
     }
@@ -809,10 +803,25 @@ fn run_decode_at(
             lifetime: PhantomData,
         },
         k: tref(k, &[batch, nk, kd], dtype, device),
-        v: tref(v, &[batch, nv, vd], spec.perturb.v_dtype.unwrap_or(dtype), device),
+        v: tref(
+            v,
+            &[batch, nv, vd],
+            spec.perturb.v_dtype.unwrap_or(dtype),
+            device,
+        ),
         out: tmut(out, &[batch, hv, vd], dtype, device),
-        a: tref(a, &[batch, hv], spec.perturb.a_dtype.unwrap_or(DType::F32), device),
-        b: tref(b, &[batch, hv], spec.perturb.b_dtype.unwrap_or(DType::F32), device),
+        a: tref(
+            a,
+            &[batch, hv],
+            spec.perturb.a_dtype.unwrap_or(DType::F32),
+            device,
+        ),
+        b: tref(
+            b,
+            &[batch, hv],
+            spec.perturb.b_dtype.unwrap_or(DType::F32),
+            device,
+        ),
         a_log: tref(
             a_log,
             &[hv],
@@ -847,148 +856,6 @@ fn run_decode_at(
     })
 }
 
-// ── oracles ─────────────────────────────────────────────────────────────────
-
-/// One gated delta step over the `[V, K]` state slab at `slab`: decay, prediction
-/// error against the decayed state, rank-1 write, readout. Plain f32 throughout,
-/// exactly as the op contract states.
-fn oracle_step(
-    pool: &mut [f32],
-    slab: usize,
-    kd: usize,
-    vd: usize,
-    q_row: &[f32],
-    k_row: &[f32],
-    v_row: &[f32],
-    out_row: &mut [f32],
-    alpha: f32,
-    beta: f32,
-) {
-    let mut u = vec![0.0f32; vd];
-    for vi in 0..vd {
-        let mut sk = 0.0f32;
-        for ki in 0..kd {
-            let sval = pool[slab + vi * kd + ki] * alpha;
-            pool[slab + vi * kd + ki] = sval;
-            sk += sval * k_row[ki];
-        }
-        u[vi] = v_row[vi] - sk;
-    }
-    for vi in 0..vd {
-        let bu = beta * u[vi];
-        let mut oq = 0.0f32;
-        for ki in 0..kd {
-            let sval = pool[slab + vi * kd + ki] + bu * k_row[ki];
-            pool[slab + vi * kd + ki] = sval;
-            oq += sval * q_row[ki];
-        }
-        out_row[vi] = oq;
-    }
-}
-
-/// Where state head `h` reads its `q`/`k`/`v` from, per the grouping rule: a
-/// smaller head count is shared across a contiguous group of state heads.
-fn source_head(h: usize, heads: usize, hv: usize) -> usize {
-    h / (hv / heads)
-}
-
-/// Expected output rows and final pool for one prefill spec.
-fn oracle_prefill(spec: &PrefillSpec) -> (Vec<f32>, Vec<f32>) {
-    let (nq, nk, nv, kd, vd) = spec.dims();
-    let hv = spec.hv();
-    let ns = spec.num_sequences();
-    let t = spec.total_tokens();
-    let slab_len = hv * vd * kd;
-
-    let mut out = vec![0.0f32; t * hv * vd];
-    let mut pool = spec.pool_init.clone();
-
-    for seq in 0..ns {
-        let (t0, t1) = (spec.cu[seq] as usize, spec.cu[seq + 1] as usize);
-        let slab0 = spec.slots[seq] as usize * slab_len;
-        for h in 0..hv {
-            let slab = slab0 + h * vd * kd;
-            if !spec.use_initial_state {
-                for i in 0..vd * kd {
-                    pool[slab + i] = 0.0;
-                }
-            }
-            let (qh, kh, vh) = (
-                source_head(h, nq, hv),
-                source_head(h, nk, hv),
-                source_head(h, nv, hv),
-            );
-            for tok in t0..t1 {
-                let q_row = &spec.q[(tok * nq + qh) * kd..][..kd];
-                let k_row = &spec.k[(tok * nk + kh) * kd..][..kd];
-                let v_row = &spec.v[(tok * nv + vh) * vd..][..vd];
-                let out_row = &mut out[(tok * hv + h) * vd..][..vd];
-                oracle_step(
-                    &mut pool,
-                    slab,
-                    kd,
-                    vd,
-                    q_row,
-                    k_row,
-                    v_row,
-                    out_row,
-                    spec.g[tok * hv + h],
-                    spec.beta[tok * hv + h],
-                );
-            }
-        }
-    }
-    round_all(spec.dtype, &mut out);
-    (out, pool)
-}
-
-/// Expected output rows and updated pool for one decode spec.
-fn oracle_decode(spec: &DecodeSpec) -> (Vec<f32>, Vec<f32>) {
-    let (nq, nk, nv, kd, vd) = spec.dims();
-    let hv = spec.hv();
-    let batch = spec.batch();
-    let slab_len = hv * vd * kd;
-
-    let mut out = vec![0.0f32; batch * hv * vd];
-    let mut pool = spec.pool_init.clone();
-
-    for row in 0..batch {
-        let slab0 = spec.slots[row] as usize * slab_len;
-        for h in 0..hv {
-            let slab = slab0 + h * vd * kd;
-            let (qh, kh, vh) = (
-                source_head(h, nq, hv),
-                source_head(h, nk, hv),
-                source_head(h, nv, hv),
-            );
-            let (alpha, beta) = decode_gates(
-                spec.a[row * hv + h],
-                spec.b[row * hv + h],
-                spec.a_log[h],
-                spec.dt_bias[h],
-            );
-            let q_row = &spec.q[(row * nq + qh) * kd..][..kd];
-            let k_row = &spec.k[(row * nk + kh) * kd..][..kd];
-            let v_row = &spec.v[(row * nv + vh) * vd..][..vd];
-            let out_row = &mut out[(row * hv + h) * vd..][..vd];
-            oracle_step(
-                &mut pool,
-                slab,
-                kd,
-                vd,
-                q_row,
-                k_row,
-                v_row,
-                out_row,
-                alpha,
-                beta,
-            );
-        }
-    }
-    round_all(spec.dtype, &mut out);
-    (out, pool)
-}
-
 // ── assertions ──────────────────────────────────────────────────────────────
 
 fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
@@ -996,7 +863,7 @@ fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         assert!(
             (g - w).abs() <= tol,
-            "{label}: index {i}: kernel {g} vs oracle {w} (tol {tol})"
+            "{label}: index {i}: got {g} vs expected {w} (tol {tol})"
         );
     }
 }
@@ -1036,111 +903,50 @@ const GVA: GatedDeltaShape = GatedDeltaShape {
     head_v_dim: 2,
 };
 
-// ── cases: correctness ──────────────────────────────────────────────────────
+// ── continuation runners ───────────────────────────────────────────────────
 
-/// Two ragged sequences scanned from zero: output rows, the final state left in
-/// each sequence's slot, and the slots no sequence referenced left untouched.
-#[test]
-fn prefill_two_ragged_sequences() -> Result<()> {
-    let env = Env::new()?;
-    let mut arena = Arena::new(&env.ctx);
-    let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![1, 0], 2);
-
-    let got = run_prefill(&env, &mut arena, &spec)?;
-    let (want_out, want_pool) = oracle_prefill(&spec);
-
-    assert_eq!(got.info.variant, Some("scalar_f32"));
-    assert_close("prefill out", &got.out, &want_out, TOL_F32);
-    assert_close("prefill pool", &got.pool, &want_pool, TOL_F32);
-    Ok(())
-}
-
-/// One sequence fed in two chunks: the second call must continue the first one's
-/// pooled state, and the pair must land where a single pass over the whole
-/// sequence lands. This is the chunked-prefill path an engine actually walks.
-#[test]
-fn prefill_chunked_continuation() -> Result<()> {
-    let env = Env::new()?;
-    let mut arena = Arena::new(&env.ctx);
-
-    let whole = PrefillSpec::new(GVA, vec![0, 6], vec![0], 1);
-    let whole_run = run_prefill(&env, &mut arena, &whole)?;
-
-    // Chunk 1 seeds the pool; chunk 2 continues it in the same slot.
+/// Runs two prefill chunks on the same backend-owned state pool.
+fn run_chunked_prefill(env: &Env, arena: &mut Arena, whole: &PrefillSpec) -> Result<PrefillOut> {
+    let split = whole.total_tokens() / 2;
     let mut first = whole.clone();
-    first.slice_tokens(0, 3);
+    first.slice_tokens(0, split);
     let mut second = whole.clone();
-    second.slice_tokens(3, 6);
+    second.slice_tokens(split, whole.total_tokens());
     second.use_initial_state = true;
 
-    let pool = arena.upload(&*env.stream, &first.pool_init, DType::F32)?;
-    let first_run = run_prefill_at(&env, &mut arena, &first, pool)?;
-    let second_run = run_prefill_at(&env, &mut arena, &second, pool)?;
-
-    // The second chunk's own state must have started from the first one's, not
-    // from zero: compare against a run whose seed is that intermediate state.
-    let mut seeded = second.clone();
-    seeded.pool_init = first_run.pool.clone();
-    let (_, seeded_pool) = oracle_prefill(&seeded);
-    assert_close("chunk 2 state", &second_run.pool, &seeded_pool, TOL_F32);
-
-    // And the pair must agree with scanning the whole sequence in one go.
-    assert_close("chunked vs single-pass state", &second_run.pool, &whole_run.pool, TOL_F32);
-
-    let (want_out, want_pool) = oracle_prefill(&whole);
-    assert_close("single-pass out", &whole_run.out, &want_out, TOL_F32);
-    assert_close("single-pass pool", &whole_run.pool, &want_pool, TOL_F32);
-    Ok(())
+    let pool = arena.upload(&*env.stream, &whole.pool_init, DType::F32)?;
+    let first_run = run_prefill_at(env, arena, &first, pool)?;
+    let second_run = run_prefill_at(env, arena, &second, pool)?;
+    let mut out = first_run.out;
+    out.extend(second_run.out);
+    Ok(PrefillOut {
+        out,
+        pool: second_run.pool,
+        info: second_run.info,
+    })
 }
 
-/// One decode step per batch row, slots out of order, pooled state updated in
-/// place — and slots no row referenced left alone.
-#[test]
-fn decode_updates_state_in_place() -> Result<()> {
-    let env = Env::new()?;
-    let mut arena = Arena::new(&env.ctx);
-    let spec = DecodeSpec::new(GVA, vec![2, 0, 1], 3);
-
-    let got = run_decode(&env, &mut arena, &spec)?;
-    let (want_out, want_pool) = oracle_decode(&spec);
-
-    assert_eq!(got.info.variant, Some("scalar_f32"));
-    assert_close("decode out", &got.out, &want_out, TOL_F32);
-    assert_close("decode pool", &got.pool, &want_pool, TOL_F32);
-    Ok(())
-}
-
-/// The two entry points must describe one recurrence: prefill a sequence's first
-/// tokens, then advance the rest through decode, and the pooled state must land
-/// where a single prefill pass over the whole sequence lands. The decode rows'
-/// outputs must be the same rows the single pass would have emitted.
-#[test]
-fn prefill_then_decode_matches_single_pass() -> Result<()> {
-    const TOTAL: usize = 6;
-    const PREFILLED: usize = 3;
-
-    let env = Env::new()?;
-    let mut arena = Arena::new(&env.ctx);
-
-    let whole = PrefillSpec::new(GVA, vec![0, TOTAL as i32], vec![0], 1);
-    let whole_run = run_prefill(&env, &mut arena, &whole)?;
-    let (whole_out, _) = oracle_prefill(&whole);
-    let hv = whole.hv();
-
-    // Prefill the head of the sequence, leaving its state in the slot.
+/// Prefills the first half, then decodes the remaining tokens using the same
+/// backend-owned pool. GateSource supplies inputs; every output comes from the
+/// backend through Executor.
+fn run_prefill_then_decode(
+    env: &Env,
+    arena: &mut Arena,
+    whole: &PrefillSpec,
+) -> Result<PrefillOut> {
+    let prefilled = whole.total_tokens() / 2;
     let mut head = whole.clone();
-    head.slice_tokens(0, PREFILLED);
-    let pool = arena.upload(&*env.stream, &head.pool_init, DType::F32)?;
-    run_prefill_at(&env, &mut arena, &head, pool)?;
+    head.slice_tokens(0, prefilled);
+    let pool = arena.upload(&*env.stream, &whole.pool_init, DType::F32)?;
+    let head_run = run_prefill_at(env, arena, &head, pool)?;
+    let mut result = head_run;
 
-    // Advance the tail one token at a time, in the same slot. The raw
-    // projections come from the same `GateSource` the prefill spec derived its
-    // α/β from, which is what makes the two paths comparable at all.
-    let gates = GateSource::new(TOTAL, hv);
+    let hv = whole.hv();
+    let gates = GateSource::new(whole.total_tokens(), hv);
     let (nq, nk, nv, kd, vd) = whole.dims();
-    for step in 0..(TOTAL - PREFILLED) {
-        let tok = PREFILLED + step;
-        let mut spec = DecodeSpec::new(GVA, vec![0], 1);
+    for tok in prefilled..whole.total_tokens() {
+        let mut spec = DecodeSpec::new(whole.shape, whole.slots.clone(), whole.pool_size);
+        spec.dtype = whole.dtype;
         spec.q = whole.q[tok * nq * kd..(tok + 1) * nq * kd].to_vec();
         spec.k = whole.k[tok * nk * kd..(tok + 1) * nk * kd].to_vec();
         spec.v = whole.v[tok * nv * vd..(tok + 1) * nv * vd].to_vec();
@@ -1148,98 +954,224 @@ fn prefill_then_decode_matches_single_pass() -> Result<()> {
         spec.b = gates.b[tok * hv..(tok + 1) * hv].to_vec();
         spec.a_log = gates.a_log.clone();
         spec.dt_bias = gates.dt_bias.clone();
+        let step = run_decode_at(env, arena, &spec, pool)?;
+        result.out.extend(step.out);
+        result.pool = step.pool;
+        result.info = step.info;
+    }
+    Ok(result)
+}
 
-        let got = run_decode_at(&env, &mut arena, &spec, pool)?;
-        let want_row = &whole_out[tok * hv * vd..(tok + 1) * hv * vd];
-        assert_close(&format!("decode step {step} out"), &got.out, want_row, TOL_F32);
-        if step + 1 == TOTAL - PREFILLED {
-            assert_close("decode tail state", &got.pool, &whole_run.pool, TOL_F32);
-        }
+// ── cases: correctness ──────────────────────────────────────────────────────
+
+/// Two ragged sequences with shuffled slots. Compare CUDA output and the whole
+/// state pool to CpuBackend, including a slot that no sequence references.
+#[test]
+fn prefill_two_ragged_sequences() -> Result<()> {
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
+    let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![1, 0], 3);
+    let want = run_prefill(&cpu, &mut arena, &spec)?;
+    assert_eq!(want.info.variant, Some("scalar_f32"));
+    let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
+    assert_eq!(&want.pool[2 * slab..], &spec.pool_init[2 * slab..]);
+    #[cfg(feature = "native-kernels")]
+    cuda_equivalence::compare_prefill_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
+    Ok(())
+}
+
+/// A chunked scan and a single scan must produce the same outputs and state.
+/// With CUDA enabled, compare its chunked run to CpuBackend's chunked run too.
+#[test]
+fn prefill_chunked_continuation() -> Result<()> {
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
+    let whole = PrefillSpec::new(GVA, vec![0, 6], vec![0], 1);
+    let single = run_prefill(&cpu, &mut arena, &whole)?;
+    let want = run_chunked_prefill(&cpu, &mut arena, &whole)?;
+    assert_close(
+        "cpu chunked output vs single pass",
+        &want.out,
+        &single.out,
+        TOL_F32,
+    );
+    assert_close(
+        "cpu chunked state vs single pass",
+        &want.pool,
+        &single.pool,
+        TOL_F32,
+    );
+    #[cfg(feature = "native-kernels")]
+    {
+        let cuda = Env::with(hal_api_cuda::CudaBackend)?;
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_chunked_prefill(&cuda, &mut arena, &whole)?;
+        assert_close("cuda vs cpu chunked output", &got.out, &want.out, TOL_F32);
+        assert_close("cuda vs cpu chunked state", &got.pool, &want.pool, TOL_F32);
     }
     Ok(())
 }
 
-/// Every registered dtype dispatches to its own variant and agrees with the
-/// oracle on both entry points. Asserting the variant name also catches a
-/// dispatch key wired to the wrong field.
+/// Compare the decode output and updated state against CpuBackend. The unused
+/// slot must remain unchanged, and the indexed rows update the existing pool.
 #[test]
-fn dtype_variants_match_oracle() -> Result<()> {
-    let env = Env::new()?;
-    for dtype in DTYPES {
-        let mut arena = Arena::new(&env.ctx);
-        let tol = tol_of(dtype);
+fn decode_updates_state_in_place() -> Result<()> {
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
+    let spec = DecodeSpec::new(GVA, vec![2, 0, 1], 4);
+    let want = run_decode(&cpu, &mut arena, &spec)?;
+    assert_eq!(want.info.variant, Some("scalar_f32"));
+    let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
+    assert_ne!(&want.pool[..3 * slab], &spec.pool_init[..3 * slab]);
+    assert_eq!(&want.pool[3 * slab..], &spec.pool_init[3 * slab..]);
+    #[cfg(feature = "native-kernels")]
+    cuda_equivalence::compare_decode_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
+    Ok(())
+}
 
+/// Prefill followed by decode must match a single scan over the same tokens.
+/// CUDA uses its own persistent pool and is compared to the CPU backend chain.
+#[test]
+fn prefill_then_decode_matches_single_pass() -> Result<()> {
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
+    let whole = PrefillSpec::new(GVA, vec![0, 6], vec![0], 1);
+    let single = run_prefill(&cpu, &mut arena, &whole)?;
+    let want = run_prefill_then_decode(&cpu, &mut arena, &whole)?;
+    assert_close(
+        "cpu prefill/decode output vs single pass",
+        &want.out,
+        &single.out,
+        TOL_F32,
+    );
+    assert_close(
+        "cpu prefill/decode state vs single pass",
+        &want.pool,
+        &single.pool,
+        TOL_F32,
+    );
+    #[cfg(feature = "native-kernels")]
+    {
+        let cuda = Env::with(hal_api_cuda::CudaBackend)?;
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_prefill_then_decode(&cuda, &mut arena, &whole)?;
+        assert_close(
+            "cuda vs cpu prefill/decode output",
+            &got.out,
+            &want.out,
+            TOL_F32,
+        );
+        assert_close(
+            "cuda vs cpu prefill/decode state",
+            &got.pool,
+            &want.pool,
+            TOL_F32,
+        );
+    }
+    Ok(())
+}
+
+/// CPU selects the registered dtype variant; CUDA must match its output and
+/// recurrent state for the same inputs at each supported activation dtype.
+#[test]
+fn dtype_variants_match_backends() -> Result<()> {
+    let cpu = Env::new()?;
+    for dtype in DTYPES {
+        let mut arena = Arena::new(&cpu.ctx);
         let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![1, 0], 2).rounded(dtype);
-        let got = run_prefill(&env, &mut arena, &spec)?;
-        let (want_out, want_pool) = oracle_prefill(&spec);
-        assert_eq!(got.info.variant, Some(variant_of(dtype)), "prefill {dtype:?}");
-        assert_close(&format!("prefill out {dtype:?}"), &got.out, &want_out, tol);
-        assert_close(&format!("prefill pool {dtype:?}"), &got.pool, &want_pool, tol);
+        let want = run_prefill(&cpu, &mut arena, &spec)?;
+        assert_eq!(
+            want.info.variant,
+            Some(variant_of(dtype)),
+            "prefill {dtype:?}"
+        );
+        #[cfg(feature = "native-kernels")]
+        cuda_equivalence::compare_prefill_to_cpu(&spec, &want, tol_of(dtype), tol_of(dtype))?;
 
         let spec = DecodeSpec::new(GVA, vec![0, 1], 2).rounded(dtype);
-        let got = run_decode(&env, &mut arena, &spec)?;
-        let (want_out, want_pool) = oracle_decode(&spec);
-        assert_eq!(got.info.variant, Some(variant_of(dtype)), "decode {dtype:?}");
-        assert_close(&format!("decode out {dtype:?}"), &got.out, &want_out, tol);
-        assert_close(&format!("decode pool {dtype:?}"), &got.pool, &want_pool, tol);
+        let want = run_decode(&cpu, &mut arena, &spec)?;
+        assert_eq!(
+            want.info.variant,
+            Some(variant_of(dtype)),
+            "decode {dtype:?}"
+        );
+        #[cfg(feature = "native-kernels")]
+        cuda_equivalence::compare_decode_to_cpu(&spec, &want, tol_of(dtype), tol_of(dtype))?;
     }
     Ok(())
 }
 
-/// Capability reporting and the implementation must agree: the group is claimed,
-/// it demands contiguous operands, and every entry point of a claimed group
-/// actually runs. Claiming a group we cannot run turns a start-up configuration
-/// error into a mid-inference failure.
+/// Claimed capabilities must agree with both implemented entry points.
 #[test]
 fn capabilities_and_entry_points_agree() -> Result<()> {
     let env = Env::new()?;
     let caps = env.ctx.capabilities();
-
     assert!(
         caps.op_groups.contains(&OpGroup::LinearAttention),
-        "the backend implements the group and must say so: {:?}",
+        "{:?}",
         caps.op_groups
     );
     assert!(
         caps.layout_requirements
             .contains(&(OpGroup::LinearAttention, LayoutRequirement::Contiguous)),
-        "the group's operands are contiguous-only: {:?}",
+        "{:?}",
         caps.layout_requirements
     );
-
-    // Both entry points must run rather than report `Unsupported`.
     let mut arena = Arena::new(&env.ctx);
-    let prefill = PrefillSpec::new(GQA, vec![0, 2], vec![0], 1);
-    run_prefill(&env, &mut arena, &prefill).expect("prefill entry point must run");
-    let decode = DecodeSpec::new(GVA, vec![0], 1);
-    run_decode(&env, &mut arena, &decode).expect("decode entry point must run");
+    run_prefill(
+        &env,
+        &mut arena,
+        &PrefillSpec::new(GQA, vec![0, 2], vec![0], 1),
+    )?;
+    run_decode(&env, &mut arena, &DecodeSpec::new(GVA, vec![0], 1))?;
     Ok(())
 }
 
-/// Degenerate batches are legal, not panics: an empty sequence inside a batch,
-/// and a decode batch of zero rows.
+/// Empty sequences do not change the output of the other sequences; zero-row
+/// decode leaves the state unchanged. No recurrence is reimplemented here.
 #[test]
 fn degenerate_batches_do_not_panic() -> Result<()> {
-    let env = Env::new()?;
-    let mut arena = Arena::new(&env.ctx);
-
-    // Sequence 0 covers no tokens; sequence 1 covers both rows.
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
     let spec = PrefillSpec::new(GQA, vec![0, 0, 2], vec![1, 0], 2);
-    let got = run_prefill(&env, &mut arena, &spec)?;
-    let (want_out, _) = oracle_prefill(&spec);
-    assert_close("empty-sequence out", &got.out, &want_out, TOL_F32);
-    // The empty sequence's own slot is deliberately not asserted: whether an
-    // empty sequence still resets the slot it names is not part of the contract.
-
-    let spec = DecodeSpec::new(GVA, Vec::new(), 1);
-    let got = run_decode(&env, &mut arena, &spec)?;
-    assert!(got.out.is_empty());
+    let want = run_prefill(&cpu, &mut arena, &spec)?;
+    let mut compact = spec.clone();
+    compact.cu = vec![0, 2];
+    compact.slots = vec![0];
+    let nonempty = run_prefill(&cpu, &mut arena, &compact)?;
     assert_close(
-        "empty-batch pool",
-        &got.pool,
-        &spec.pool_init,
+        "empty sequence vs compact batch output",
+        &want.out,
+        &nonempty.out,
         TOL_F32,
     );
+    #[cfg(feature = "native-kernels")]
+    {
+        let cuda = Env::with(hal_api_cuda::CudaBackend)?;
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_prefill(&cuda, &mut arena, &spec)?;
+        assert_close(
+            "cuda vs cpu empty-sequence output",
+            &got.out,
+            &want.out,
+            TOL_F32,
+        );
+        // Resetting the empty sequence's slot is outside the contract. Only the
+        // nonempty sequence's state must agree across backends.
+        let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
+        assert_close(
+            "cuda vs cpu nonempty state",
+            &got.pool[..slab],
+            &want.pool[..slab],
+            TOL_F32,
+        );
+    }
+    let spec = DecodeSpec::new(GVA, Vec::new(), 1);
+    let want = run_decode(&cpu, &mut arena, &spec)?;
+    assert!(want.out.is_empty());
+    assert_eq!(want.pool, spec.pool_init);
+    #[cfg(feature = "native-kernels")]
+    cuda_equivalence::compare_decode_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
     Ok(())
 }
 
@@ -1413,7 +1345,10 @@ fn rejects_shape_mismatches() -> Result<()> {
     let mut spec = DecodeSpec::new(GVA, vec![0], 1);
     spec.perturb.q_shape = Some(shape_of(&[2, 2, 3]));
     let err = decode_err(&env, &mut arena, &spec);
-    assert!(matches!(err, KernelError::ShapeMismatch { op, .. } if op == "gated_delta_decode"), "{err:?}");
+    assert!(
+        matches!(err, KernelError::ShapeMismatch { op, .. } if op == "gated_delta_decode"),
+        "{err:?}"
+    );
     Ok(())
 }
 
@@ -1494,7 +1429,7 @@ fn rejects_bad_cu_seqlens() -> Result<()> {
     );
 
     // Must be non-decreasing.
-    let mut spec = PrefillSpec::new(GQA, vec![0, 3, 2], vec![0], 1);
+    let spec = PrefillSpec::new(GQA, vec![0, 3, 2], vec![0], 1);
     let err = prefill_err(&env, &mut arena, &spec);
     assert!(
         matches!(err, KernelError::InvalidArgument { ref detail, .. } if detail.contains("non-decreasing")),
@@ -1585,7 +1520,11 @@ fn trace_reports_both_ops() -> Result<()> {
     let spec = DecodeSpec::new(GVA, vec![0, 1], 2);
     run_decode(&env, &mut arena, &spec)?;
 
-    let lines = recorder.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let lines = recorder
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     // Each executor owns its post hooks, so this recorder only sees the two
     // launches issued by this test. The more specific operand checks still make
     // the assertions document the complete tensor descriptors.
@@ -1596,7 +1535,10 @@ fn trace_reports_both_ops() -> Result<()> {
                 && l.contains("state=F32[2,4,2,3]")
         })
         .unwrap_or_else(|| panic!("no prefill trace line in {lines:?}"));
-    assert!(prefill.starts_with("gated_delta_prefill cpu:0 q=F32[5,4,3]"), "{prefill}");
+    assert!(
+        prefill.starts_with("gated_delta_prefill cpu:0 q=F32[5,4,3]"),
+        "{prefill}"
+    );
     assert!(prefill.contains("g=F32[5,4]"), "{prefill}");
     assert!(prefill.contains("out=F32[5,4,2]"), "{prefill}");
     assert!(prefill.ends_with("variant=scalar_f32"), "{prefill}");
@@ -1604,11 +1546,13 @@ fn trace_reports_both_ops() -> Result<()> {
     let decode = lines
         .iter()
         .find(|l| {
-            l.starts_with("gated_delta_decode cpu:0 q=F32[2,2,3]")
-                && l.contains("v=F32[2,4,2]")
+            l.starts_with("gated_delta_decode cpu:0 q=F32[2,2,3]") && l.contains("v=F32[2,4,2]")
         })
         .unwrap_or_else(|| panic!("no decode trace line in {lines:?}"));
-    assert!(decode.starts_with("gated_delta_decode cpu:0 q=F32[2,2,3]"), "{decode}");
+    assert!(
+        decode.starts_with("gated_delta_decode cpu:0 q=F32[2,2,3]"),
+        "{decode}"
+    );
     assert!(decode.contains("a=F32[2,4]"), "{decode}");
     assert!(decode.contains("a_log=F32[4]"), "{decode}");
     assert!(decode.ends_with("variant=scalar_f32"), "{decode}");
@@ -1636,53 +1580,50 @@ fn trace_reports_both_ops() -> Result<()> {
 #[cfg(feature = "native-kernels")]
 mod cuda_equivalence {
     use super::*;
-    use hal_api_cuda::CudaPlugin;
+    use hal_api_cuda::CudaBackend;
 
-    /// Largest absolute difference between two equal-length result vectors.
-    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0, f32::max)
+    /// Run the same decode inputs on CudaBackend and compare every output and
+    /// state element to the result returned by CpuBackend.
+    pub(super) fn compare_decode_to_cpu(
+        spec: &DecodeSpec,
+        want: &DecodeOut,
+        output_tol: f32,
+        state_tol: f32,
+    ) -> Result<DecodeOut> {
+        let cuda = Env::with(CudaBackend)?;
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_decode(&cuda, &mut arena, spec)?;
+        assert_close("cuda vs cpu decode output", &got.out, &want.out, output_tol);
+        assert_close("cuda vs cpu decode state", &got.pool, &want.pool, state_tol);
+        Ok(got)
     }
 
-    /// Runs one decode spec on both backends and asserts they agree to `tol`.
-    ///
-    /// The pool is compared alongside the output rows: decode's contract is
-    /// that it updates the pooled state in place, so an implementation that got
-    /// the outputs right while leaving the state stale would still be wrong for
-    /// the next token.
     fn check_decode(spec: &DecodeSpec, tol: f32) {
         let cpu = Env::new().expect("cpu backend");
-        let gpu = Env::with(CudaPlugin).expect("cuda backend");
-        let mut cpu_arena = Arena::new(&cpu.ctx);
-        let mut gpu_arena = Arena::new(&gpu.ctx);
-
-        let want = run_decode(&cpu, &mut cpu_arena, spec).expect("cpu decode");
-        let got = run_decode(&gpu, &mut gpu_arena, spec).expect("cuda decode");
-
-        let (d_out, d_pool) = (max_diff(&want.out, &got.out), max_diff(&want.pool, &got.pool));
-        assert!(
-            d_out <= tol && d_pool <= tol,
-            "cuda decode diverges from the cpu oracle at {:?}: max|d out| = {d_out:e}, \
-             max|d state| = {d_pool:e}, tol = {tol:e}",
-            spec.dtype,
-        );
+        let mut arena = Arena::new(&cpu.ctx);
+        let want = run_decode(&cpu, &mut arena, spec).expect("cpu decode");
+        compare_decode_to_cpu(spec, &want, tol, tol).expect("cuda decode");
     }
 
-    /// The grouped-value layout, where one query/key head feeds four state heads.
+    /// The grouped-value layout, where two query/key heads feed four state heads.
     #[test]
     fn decode_matches_cpu_gva() {
         for dtype in DTYPES {
-            check_decode(&DecodeSpec::new(GVA, vec![2, 0, 1], 3).rounded(dtype), tol_of(dtype));
+            check_decode(
+                &DecodeSpec::new(GVA, vec![2, 0, 1], 3).rounded(dtype),
+                tol_of(dtype),
+            );
         }
     }
 
-    /// The grouped-query layout, where four query heads share one state head.
+    /// The grouped-query layout, where four query heads share two key/value heads.
     #[test]
     fn decode_matches_cpu_gqa() {
         for dtype in DTYPES {
-            check_decode(&DecodeSpec::new(GQA, vec![1, 0, 3, 2], 4).rounded(dtype), tol_of(dtype));
+            check_decode(
+                &DecodeSpec::new(GQA, vec![1, 0, 3, 2], 4).rounded(dtype),
+                tol_of(dtype),
+            );
         }
     }
 
@@ -1697,7 +1638,7 @@ mod cuda_equivalence {
     /// the CPU backend's validation.
     #[test]
     fn decode_rejects_a_slot_used_by_two_rows() {
-        let env = Env::with(CudaPlugin).expect("cuda backend");
+        let env = Env::with(CudaBackend).expect("cuda backend");
         let mut arena = Arena::new(&env.ctx);
         let spec = DecodeSpec::new(GVA, vec![0, 1, 0], 2);
         let err = decode_err(&env, &mut arena, &spec);
@@ -1724,28 +1665,36 @@ mod cuda_equivalence {
         check_decode(&DecodeSpec::new(wide, vec![0, 1, 2], 4), TOL_F32);
     }
 
-    /// Runs one prefill spec on both backends and asserts they agree to `tol`.
-    ///
-    /// Both halves of prefill's contract are compared: the output row it emits
-    /// for every token, and the final state it leaves in the pool. The second is
-    /// what a following decode reads, so agreeing on the rows alone would still
-    /// leave a prompt whose generation starts out wrong.
+    /// Compare prefill outputs and the entire final pool to CpuBackend.
+    pub(super) fn compare_prefill_to_cpu(
+        spec: &PrefillSpec,
+        want: &PrefillOut,
+        output_tol: f32,
+        state_tol: f32,
+    ) -> Result<PrefillOut> {
+        let cuda = Env::with(CudaBackend)?;
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_prefill(&cuda, &mut arena, spec)?;
+        assert_close(
+            "cuda vs cpu prefill output",
+            &got.out,
+            &want.out,
+            output_tol,
+        );
+        assert_close(
+            "cuda vs cpu prefill state",
+            &got.pool,
+            &want.pool,
+            state_tol,
+        );
+        Ok(got)
+    }
+
     fn check_prefill(spec: &PrefillSpec, tol: f32) {
         let cpu = Env::new().expect("cpu backend");
-        let gpu = Env::with(CudaPlugin).expect("cuda backend");
-        let mut cpu_arena = Arena::new(&cpu.ctx);
-        let mut gpu_arena = Arena::new(&gpu.ctx);
-
-        let want = run_prefill(&cpu, &mut cpu_arena, spec).expect("cpu prefill");
-        let got = run_prefill(&gpu, &mut gpu_arena, spec).expect("cuda prefill");
-
-        let (d_out, d_pool) = (max_diff(&want.out, &got.out), max_diff(&want.pool, &got.pool));
-        assert!(
-            d_out <= tol && d_pool <= tol,
-            "cuda prefill diverges from the cpu oracle at {:?}: max|d out| = {d_out:e}, \
-             max|d state| = {d_pool:e}, tol = {tol:e}",
-            spec.dtype,
-        );
+        let mut arena = Arena::new(&cpu.ctx);
+        let want = run_prefill(&cpu, &mut arena, spec).expect("cpu prefill");
+        compare_prefill_to_cpu(spec, &want, tol, tol).expect("cuda prefill");
     }
 
     /// Two ragged sequences scanned from zero — the ordinary prompt path, and the
@@ -1783,7 +1732,10 @@ mod cuda_equivalence {
             head_k_dim: 128,
             head_v_dim: 128,
         };
-        check_prefill(&PrefillSpec::new(wide, vec![0, 4, 9], vec![0, 1], 2), TOL_F32);
+        check_prefill(
+            &PrefillSpec::new(wide, vec![0, 4, 9], vec![0, 1], 2),
+            TOL_F32,
+        );
     }
 
     /// The one-slot-per-row rule covers prefill too: each sequence's scan owns its
@@ -1791,7 +1743,7 @@ mod cuda_equivalence {
     /// as two decode rows would.
     #[test]
     fn prefill_rejects_a_slot_used_by_two_sequences() {
-        let env = Env::with(CudaPlugin).expect("cuda backend");
+        let env = Env::with(CudaBackend).expect("cuda backend");
         let mut arena = Arena::new(&env.ctx);
         let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![0, 0], 2);
         let err = prefill_err(&env, &mut arena, &spec);
@@ -1800,5 +1752,139 @@ mod cuda_equivalence {
                 if detail.contains("more than one")),
             "{err:?}"
         );
+    }
+
+    // CuTe DSL initializes process-wide JIT/MLIR state. Serialize the FlashInfer
+    // cases while native fallback cases continue using the ordinary worker pool.
+    #[cfg(feature = "flashinfer-gdn")]
+    static FLASHINFER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "flashinfer-gdn")]
+    #[test]
+    fn flashinfer_gdn_is_preferred_for_sm90_decode_and_prefill() -> Result<()> {
+        let _guard = FLASHINFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let shape = GatedDeltaShape {
+            num_q_heads: 1,
+            num_k_heads: 1,
+            num_v_heads: 1,
+            head_k_dim: 128,
+            head_v_dim: 128,
+        };
+        let cpu = Env::new()?;
+        let mut arena = Arena::new(&cpu.ctx);
+
+        // A seeded indexed pool exercises both decay and updates, including an
+        // untouched slot. FlashInfer casts a/b to the activation dtype; use
+        // values exactly representable in that dtype on both backends.
+        let mut decode = DecodeSpec::new(shape, vec![2, 0], 3);
+        for values in [&mut decode.q, &mut decode.k] {
+            for value in values {
+                *value *= 0.25;
+            }
+        }
+        decode = decode.rounded(DType::Bf16);
+        round_all(DType::Bf16, &mut decode.a);
+        round_all(DType::Bf16, &mut decode.b);
+        let want = run_decode(&cpu, &mut arena, &decode)?;
+        assert!(
+            want.out.iter().any(|v| v.abs() > 2e-2),
+            "decode fixture must detect zero output"
+        );
+        let got = compare_decode_to_cpu(&decode, &want, 2e-3, 1e-3)?;
+        assert_eq!(got.info.variant, Some("flashinfer_gdn_decode_pretranspose"));
+
+        // A dense sequential pool selects the SM90 FlashInfer prefill path.
+        // Check both reset and continuation against the real CPU backend.
+        let mut prefill = PrefillSpec::new(shape, vec![0, 2, 5], vec![0, 1], 2);
+        for values in [&mut prefill.q, &mut prefill.k] {
+            for value in values {
+                *value *= 0.25;
+            }
+        }
+        prefill = prefill.rounded(DType::F16);
+        for use_initial_state in [false, true] {
+            prefill.use_initial_state = use_initial_state;
+            let want = run_prefill(&cpu, &mut arena, &prefill)?;
+            assert!(
+                want.out.iter().any(|v| v.abs() > 5e-3),
+                "prefill fixture must detect zero output"
+            );
+            let got = compare_prefill_to_cpu(&prefill, &want, 5e-4, 2e-4)?;
+            assert_eq!(got.info.variant, Some("flashinfer_gdn_chunk_sm90"));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "flashinfer-gdn")]
+    #[test]
+    fn flashinfer_gdn_decode_accepts_bf16_activations() -> Result<()> {
+        let _guard = FLASHINFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let shape = GatedDeltaShape {
+            num_q_heads: 2,
+            num_k_heads: 2,
+            num_v_heads: 2,
+            head_k_dim: 128,
+            head_v_dim: 128,
+        };
+        let mut spec = DecodeSpec::new(shape, vec![2], 3);
+        for values in [&mut spec.q, &mut spec.k] {
+            for value in values {
+                *value *= 0.25;
+            }
+        }
+        spec = spec.rounded(DType::Bf16);
+        round_all(DType::Bf16, &mut spec.a);
+        round_all(DType::Bf16, &mut spec.b);
+        let cpu = Env::new()?;
+        let mut arena = Arena::new(&cpu.ctx);
+        let want = run_decode(&cpu, &mut arena, &spec)?;
+        assert!(
+            want.out.iter().any(|v| v.abs() > 2e-2),
+            "bf16 fixture must detect zero output"
+        );
+        let got = compare_decode_to_cpu(&spec, &want, 2e-3, 1e-3)?;
+        assert_eq!(got.info.variant, Some("flashinfer_gdn_decode_pretranspose"));
+        Ok(())
+    }
+
+    #[cfg(feature = "flashinfer-gdn")]
+    #[test]
+    fn flashinfer_gdn_decode_falls_back_for_f16_and_scalar_gates() -> Result<()> {
+        let _guard = FLASHINFER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let shape = GatedDeltaShape {
+            num_q_heads: 1,
+            num_k_heads: 1,
+            num_v_heads: 1,
+            head_k_dim: 128,
+            head_v_dim: 128,
+        };
+        let cpu = Env::new()?;
+        let mut arena = Arena::new(&cpu.ctx);
+        for (dtype, slots, variant) in [
+            (DType::F16, vec![2, 0], "recurrent_f16"),
+            (DType::Bf16, vec![2], "recurrent_bf16"),
+        ] {
+            let mut spec = DecodeSpec::new(shape, slots, 3);
+            for values in [&mut spec.q, &mut spec.k] {
+                for value in values {
+                    *value *= 0.25;
+                }
+            }
+            spec = spec.rounded(dtype);
+            let want = run_decode(&cpu, &mut arena, &spec)?;
+            assert!(
+                want.out.iter().any(|v| v.abs() > 5e-3),
+                "fallback fixture must detect zero output"
+            );
+            let got = compare_decode_to_cpu(&spec, &want, 5e-4, 2e-4)?;
+            assert_eq!(got.info.variant, Some(variant));
+        }
+        Ok(())
     }
 }

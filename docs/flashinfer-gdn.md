@@ -18,7 +18,7 @@ feature and is selected per launch when FlashInfer cannot accept the request.
 
 | Entry point | FlashInfer implementation | Conditions |
 | --- | --- | --- |
-| Decode | `gated_delta_rule_decode_pretranspose` | SM90+, f16/bf16 q/k/v/out, f32 state pool, `K = V = 128`; arbitrary distinct state slots |
+| Decode | `gated_delta_rule_decode_pretranspose` | SM90+, bf16 q/k/v/out, f32 state pool, `K = V = 128`, `batch * HV > 1`; arbitrary distinct state slots |
 | Prefill | `chunk_gated_delta_rule` | SM90, f16/bf16 q/k/v/out, f32 state pool, `K = V = 128`; dense sequential slots `0..num_sequences` |
 
 The bridge passes `scale=1.0` and disables q/k L2 normalization to match the
@@ -26,6 +26,12 @@ HAL Gated Delta contract. Decode casts the f32 raw `a`/`b` projections to the
 activation dtype in a temporary tensor because FlashInfer's SM90 entry point
 requires those inputs to match q/k/v. Prefill uses `use_cp=False` and passes
 the HAL `cu_seqlens` buffer directly.
+
+The tested FlashInfer `0.6.16.post3` legacy decode kernel vector-loads q/k/v
+as BF16, even though its Python API accepts FP16. FP16 decode uses the native
+CUDA implementation to preserve the input values. A single-row, single-head
+decode also uses native CUDA because CuTe cannot infer the scalar gate layout.
+An empty decode returns after validation without launching a kernel.
 
 SM90 FlashInfer prefill does not support indexed state pools. A non-sequential
 pool, f32 activations, a different head width, or any unsupported dtype goes to
@@ -40,11 +46,15 @@ PyTorch. On `H20Node04` in `ycy_velos_h20`:
 ```bash
 cargo test -p velos-kernel \
   --features flashinfer-gdn \
-  --test cuda_ops \
+  --test gated_delta \
   -- --nocapture
 ```
 
 The `flashinfer_gdn_is_preferred_for_sm90_decode_and_prefill` test asserts both
-FlashInfer variant names and compares the output/state against the scalar
-recurrence. The complete gated-delta suite also runs in the same command and
-exercises native fallback cases.
+FlashInfer variant names and compares the output and recurrent state from
+`CudaBackend` against `CpuBackend` using identical inputs. It covers both reset
+and seeded FP16 prefill, indexed seeded BF16 decode, and untouched state slots.
+The same suite also compares FP16/scalar-gate native fallback, chunked prefill,
+and prefill-to-decode continuation against the CPU backend.
+The integration tests generate inputs and stage tensors without implementing a
+second gated delta recurrence.

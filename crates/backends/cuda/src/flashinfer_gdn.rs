@@ -8,11 +8,11 @@
 //! the same stream order as the rest of the backend.
 //!
 //! The bridge is deliberately conservative.  H20/SM90 uses FlashInfer for the
-//! common `K = V = 128`, f16/bf16 activation, f32 state shapes.  Decode supports
-//! the indexed state pool directly.  SM90 prefill does not support indexed pools
-//! in FlashInfer, so it is enabled only for a dense, sequential pool.  Every
-//! other shape returns `Ok(None)` and the caller launches the native CUDA
-//! fallback.
+//! common `K = V = 128`, f32 state shapes. Decode uses bf16 activations and
+//! supports the indexed state pool directly. SM90 prefill uses f16/bf16
+//! activations but does not support indexed pools in FlashInfer, so it is
+//! enabled only for a dense, sequential pool. Every other shape returns
+//! `Ok(None)` and the caller launches the native CUDA fallback.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -493,12 +493,18 @@ pub(crate) fn try_decode(
     state: &GatedDeltaState<'_>,
     lc: &LaunchCtx<'_>,
 ) -> Result<Option<LaunchInfo>> {
+    // The tested FlashInfer legacy kernel vector-loads q/k/v as BF16 even
+    // though its Python API accepts FP16. Passing FP16 silently misreads the
+    // activations. CuTe also cannot infer a dynamic gate layout's leading
+    // dimension when batch = HV = 1. Both cases must use native decode.
+    let batch = data.q.desc.shape.dims[0];
     if arch_major < 9
-        || data.q.desc.dtype != DType::F16 && data.q.desc.dtype != DType::Bf16
+        || data.q.desc.dtype != DType::Bf16
         || state.pool.desc.dtype != DType::F32
         || shape.head_k_dim != 128
         || shape.head_v_dim != 128
-        || data.q.desc.shape.dims[0] == 0
+        || batch == 0
+        || (batch == 1 && shape.num_state_heads() == 1)
     {
         return Ok(None);
     }
