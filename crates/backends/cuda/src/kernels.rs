@@ -2,10 +2,10 @@
 //! translation units and thin, `Result`-returning wrappers over them.
 //!
 //! Compiled only under the `native-kernels` feature, which is exactly when
-//! `build.rs` links the offline-nvcc-compiled `libvelos_kernels.a` that provides
-//! these symbols. Two operators live there today, the gated delta rule
-//! (`LinearAttention`) and rms_norm (`Norm`); each `.cu` header documents its
-//! kernel's scope and the declarations below mirror its argument order.
+//! `build.rs` links the offline-nvcc-compiled `libvelos_gdn_kernels.a` that
+//! provides these symbols. It contains the gated delta rule (`LinearAttention`)
+//! prefill and decode kernels; their `.cu` header documents their scope, and
+//! the declarations below mirror their argument order.
 //!
 //! The C ABI returns a `cudaError_t` as `int`, with one negative sentinel the
 //! wrapper turns into a typed error: `-1` (a storage dtype no instantiation
@@ -67,29 +67,17 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    fn velos_rms_norm(
-        out: *mut c_void,
-        input: *const c_void,
-        weight: *const c_void,
-        rows: i32,
-        hidden: i32,
-        eps: f32,
-        dtype: i32,
-        stream: *mut c_void,
-    ) -> i32;
 }
 
 /// Which entry point a launch belongs to, for naming the instantiation it ran.
 ///
 /// The entry points share a dtype→code mapping but not a set of names — decode's
-/// template is the recurrent update, prefill's the ragged scan, norm's the
-/// warp-per-row normaliser — so the family is what [`dispatch`] needs to answer
-/// both halves in one place.
+/// template is the recurrent update and prefill's the ragged scan — so the
+/// family is what [`dispatch`] needs to answer both halves in one place.
 #[derive(Clone, Copy)]
 enum Family {
     Decode,
     Prefill,
-    Norm,
 }
 
 /// Selects the instantiation for `family`/`dtype`: its C ABI code, and the
@@ -108,9 +96,6 @@ fn dispatch(op: &'static str, family: Family, dtype: DType) -> Result<(i32, &'st
         (Family::Prefill, DType::F32) => Ok((0, "scan_f32")),
         (Family::Prefill, DType::F16) => Ok((1, "scan_f16")),
         (Family::Prefill, DType::Bf16) => Ok((2, "scan_bf16")),
-        (Family::Norm, DType::F32) => Ok((0, "warprow_f32")),
-        (Family::Norm, DType::F16) => Ok((1, "warprow_f16")),
-        (Family::Norm, DType::Bf16) => Ok((2, "warprow_bf16")),
         (_, other) => Err(KernelError::UnsupportedConfig {
             op,
             detail: format!("{other:?} is not a storage dtype these kernels instantiate"),
@@ -291,46 +276,6 @@ pub(crate) fn gated_delta_prefill(
             if args.use_initial_state { 1 } else { 0 },
             dtype,
             args.vblocks as i32,
-            stream as *mut c_void,
-        )
-    };
-    check_ffi(op, status)?;
-    Ok(variant)
-}
-
-/// Enqueues the row-wise RMS normaliser on `stream`, returning the name of the
-/// instantiation it ran. Does not synchronise, as with the gated delta entry
-/// points.
-///
-/// `rows` is the product of every leading extent and `hidden` the innermost one;
-/// flattening is the caller's, which is why there is no descriptor here — the
-/// kernel only ever sees a `[rows, hidden]` grid of rows.
-pub(crate) fn rms_norm(
-    op: &'static str,
-    out: DevicePtr,
-    input: DevicePtr,
-    weight: DevicePtr,
-    rows: u32,
-    hidden: u32,
-    eps: f32,
-    dtype: DType,
-    stream: sys::CUstream,
-) -> Result<&'static str> {
-    let (code, variant) = dispatch(op, Family::Norm, dtype)?;
-    // SAFETY: `out` is a caller-owned mutable allocation and `input`/`weight` are
-    // caller-owned reads, all shape- and dtype-checked by the entry point before
-    // this call — including that `weight` is exactly `hidden` long, which is what
-    // bounds the kernel's read of it. Exact aliasing of `out` onto `input` is
-    // permitted by the contract and handled by the kernel's lane assignment.
-    let status = unsafe {
-        velos_rms_norm(
-            addr(out) as *mut c_void,
-            addr(input) as *const c_void,
-            addr(weight) as *const c_void,
-            rows as i32,
-            hidden as i32,
-            eps,
-            code,
             stream as *mut c_void,
         )
     };

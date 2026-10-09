@@ -130,13 +130,6 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
     if cfg!(feature = "nccl") {
         op_groups.push(OpGroup::Collective);
     }
-    if cfg!(feature = "native-kernels") {
-        // Native RMSNorm is available from our hand-written CUDA archive.
-        if !cfg!(feature = "flashinfer") {
-            op_groups.push(OpGroup::Norm);
-            layout_requirements.push((OpGroup::Norm, LayoutRequirement::Contiguous));
-        }
-    }
     if cfg!(any(feature = "native-kernels", feature = "flashinfer-gdn")) {
         op_groups.push(OpGroup::LinearAttention);
         layout_requirements.push((OpGroup::LinearAttention, LayoutRequirement::Contiguous));

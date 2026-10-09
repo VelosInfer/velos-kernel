@@ -31,21 +31,14 @@ OUT_DIR="$CRATE_DIR/prebuilt/$ARCH"
 LIB="$OUT_DIR/libvelos_gdn_kernels.a"
 STAMP="$OUT_DIR/stamp.gdn.txt"
 
-# 1. The Gated Delta/RMSNorm translation units. The repository also contains
+# 1. The Gated Delta translation unit. The repository also contains
 #    the older `velos_kernels.cu` elementwise archive and the DeepGEMM/FlashInfer
 #    wrappers; those belong to their own build scripts and must not be folded
 #    into this archive.
-SOURCES=()
-for src in "$CSRC_DIR"/*.cu; do
-  case "$(basename "$src")" in
-    gated_delta.cu|norm.cu) ;;
-    *) continue ;;
-  esac
-  SOURCES+=("$src")
-done
+SOURCES=("$CSRC_DIR/gated_delta.cu")
 
-if [ "${#SOURCES[@]}" -eq 0 ]; then
-  echo "!! no kernel sources found under $CSRC_DIR" >&2
+if [ ! -f "${SOURCES[0]}" ]; then
+  echo "!! Gated Delta source not found: ${SOURCES[0]}" >&2
   exit 1
 fi
 
@@ -88,6 +81,8 @@ for src in "${SOURCES[@]}"; do
   OBJS+=("$obj")
 done
 
+# Recreate the archive so removed kernels cannot survive as old members.
+rm -f "$LIB"
 ar rcs "$LIB" "${OBJS[@]}"
 rm -f "${OBJS[@]}"
 

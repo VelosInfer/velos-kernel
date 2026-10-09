@@ -490,7 +490,7 @@
   </p>
 </div>
 
-<h3>四个值得知道的点</h3>
+<h3>三个值得知道的点</h3>
 <ul class="pts">
   <li><b>stream 是唯一被打回厂商类型的东西。</b>
     <p>接口层只有 <code>&amp;dyn Stream</code>，不知道厂商。到启动这一步必须 downcast 成
@@ -510,10 +510,6 @@
        也是为什么测试里每处 <code>download()</code> 后面都跟着一次
        <code>stream.synchronize()</code>。</p></li>
 
-  <li><b>rms_norm 走的是完全一样的形状。</b>
-    <p>只是符号名换成 <code>velos_rms_norm</code>，内核换成
-       <code>csrc/norm.cu</code> 里的 <code>rms_norm_kernel</code>。
-       两个算子共用 <code>kernels.rs</code> 的派发表和同一个 <code>.a</code>。</p></li>
 </ul>
 
 <h2>七个阶段</h2>
@@ -753,17 +749,6 @@
   <p>两种配置都要跑。这不是多余的谨慎——这次它真的抓到了一个只在一种配置下存在的错误。</p>
 </div>
 
-<div class="pit">
-  <div class="pit-head">文档写了，代码没写</div>
-  <span class="pit-tag">max|d| ≈ 10</span>
-  <p>
-    rms_norm 里我写了「蝶形规约」的注释，<b>代码里却没调用它</b>——每个 lane 用自己的部分和，
-    于是每个元素拿到不同的 <code>inv_rms</code>。测试报出 max|d| ≈ 10（不是舍入误差的量级）。
-  </p>
-  <p>
-    这类错误只有「拿真实数字和参考对账」才能抓到，代码审查看不出来——注释和代码都自洽，只是互相矛盾。
-  </p>
-</div>
 
 <h2>交付前的检查单</h2>
 

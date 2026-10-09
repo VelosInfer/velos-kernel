@@ -75,8 +75,7 @@ nccl = ["cuda"]
 # contract is met; native kernels remain the deterministic fallback.
 flashinfer-gdn = ["cuda", "dep:pyo3", "native-kernels"]
 
-# Link this backend's hand-written CUDA kernels (`csrc/`, including the native
-# gated-delta and RMSNorm implementations).
+# Link the native Gated Delta prefill and decode CUDA kernels (`csrc/`).
 native-kernels = ["cuda"]
 
 # Plumbing smoke test — runs on a real GPU host, compiles anywhere with the

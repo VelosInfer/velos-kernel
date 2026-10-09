@@ -1,11 +1,5 @@
-// Utilities shared by this backend's hand-written kernels. Included by each
-// `*.cu` in this directory; every symbol is a template or `constexpr` and so
-// costs nothing at link time.
-//
-// Kept in a header rather than duplicated per translation unit because the two
-// kernels that use it — the gated delta recurrence and rms_norm — must agree
-// exactly on what "accumulate in f32" means for each storage dtype. A drifted
-// copy would show up as two operators disagreeing about bf16 rounding.
+// Utilities for the native gated delta prefill and decode kernels. Every symbol
+// is a template or `constexpr` and costs nothing at link time.
 
 #pragma once
 
@@ -48,8 +42,8 @@ constexpr int kLanes = 32;
 /// Sums `v` across the warp's lanes, leaving the total in every lane.
 ///
 /// A butterfly (`xor` shuffle) rather than a tree into lane 0: callers here want
-/// the total in *every* lane — each of them goes on to scale its own elements by
-/// it — so the broadcast is not an extra step, it is the required shape.
+/// the total in *every* lane to update their state elements, so the broadcast
+/// is included in the reduction.
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int offset = kLanes / 2; offset > 0; offset >>= 1) {

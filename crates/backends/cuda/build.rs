@@ -19,7 +19,7 @@ fn main() {
 /// Links the archive produced by `scripts/build_cuda_kernels.sh`.  This is
 /// separate from the older `velos_kernels` feature: the upstream archive only
 /// contains the elementwise/transform/quant shim, while this archive also
-/// contains the native Gated Delta and RMSNorm translation units.
+/// contains the native Gated Delta translation unit.
 fn link_native_kernels() {
     if std::env::var_os("CARGO_FEATURE_NATIVE_KERNELS").is_none() {
         return;
