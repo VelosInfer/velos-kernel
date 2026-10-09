@@ -16,6 +16,7 @@ use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 use crate::alloc::CpuAllocator;
 use crate::ops::{CpuCommProvider, CpuKernels};
 use crate::stream::CpuStream;
+use crate::vmem::CpuVirtualMemory;
 use crate::BACKEND_NAME;
 
 pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
@@ -84,7 +85,14 @@ fn capabilities() -> Capabilities {
             OpGroup::Transform,
             OpGroup::Quant,
         ],
-        features: FeatureSet::default(), // inline execution: no concurrency features
+        // Inline execution: no concurrency features. `virtual_memory` is the
+        // one feature this backend does offer — `vmem.rs` implements the
+        // contract over the heap with nothing to probe, so the engine's
+        // growable-KV path runs here unchanged.
+        features: FeatureSet {
+            virtual_memory: true,
+            ..FeatureSet::default()
+        },
         layout_requirements: vec![
             (OpGroup::Norm, LayoutRequirement::Contiguous),
             (OpGroup::Matmul, LayoutRequirement::Contiguous),
@@ -108,6 +116,9 @@ pub(crate) struct CpuContext {
     allocator: CpuAllocator,
     kernels: CpuKernels,
     comm: CpuCommProvider,
+    /// Always present: `vmem.rs` needs no hardware support to probe, so unlike
+    /// CUDA there is no `Option`.
+    vmem: CpuVirtualMemory,
     default_stream: Arc<dyn Stream>,
 }
 
@@ -120,6 +131,7 @@ impl CpuContext {
             allocator: CpuAllocator::new(device),
             kernels: CpuKernels::new(device),
             comm: CpuCommProvider::new(device),
+            vmem: CpuVirtualMemory::new(device),
             default_stream: Arc::new(CpuStream::new(device, StreamPriority::Normal)),
         })
     }
@@ -151,8 +163,9 @@ impl DeviceContext for CpuContext {
         None
     }
     fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
-        // Heap allocation only: there is no address reservation to hand out.
-        None
+        // Always offered: `vmem.rs` implements the contract over the heap, so
+        // the engine's growable-KV path is the same code here as on CUDA.
+        Some(&self.vmem)
     }
     fn root_partition(&self) -> Option<&dyn ComputePartition> {
         // Nothing to partition: this backend runs inline on the calling thread.

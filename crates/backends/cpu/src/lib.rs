@@ -25,6 +25,7 @@
 //! ├── context.rs  CpuContext: properties, capabilities, handle roots
 //! ├── stream.rs   CpuStream / CpuEvent: inline-completion stream
 //! ├── alloc.rs    CpuAllocator: heap allocation behind DevicePtr
+//! ├── vmem.rs     CpuVirtualMemory: heap-slab VirtualMemory + accounting
 //! └── ops/        operator implementations, one file per group
 //!     ├── norm.rs       NormOps: rms_norm (scalar oracle + NEON variant,
 //!     │                 dispatched through hal_api::variant::VariantSet)
@@ -40,6 +41,7 @@ mod alloc;
 mod context;
 mod ops;
 mod stream;
+mod vmem;
 
 use std::sync::Arc;
 
