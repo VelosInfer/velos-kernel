@@ -85,11 +85,13 @@ pub use attention_wrapper::PreparedAttn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use core::marker::PhantomData;
+
 use crate::backend::{DeviceContext, Kernels};
 use crate::error::Result;
-use crate::memory::Workspace;
+use crate::memory::{Allocation, MemoryKind, Workspace};
 use crate::stream::{LaunchCtx, LaunchInfo, Stream};
-use crate::tensor::DevicePtr;
+use crate::tensor::{DevicePtr, TensorMut};
 use crate::trace::{self, OpCall, OpTrace, Operand};
 
 /// A per-stream execution context: everything a launch needs besides its
@@ -125,6 +127,11 @@ pub struct Executor {
     /// [`add_post_hook`](Executor::add_post_hook). Each hook carries a runtime
     /// [`HookGate`], so it can be muted and re-armed without being removed.
     post: Vec<Gated<dyn OpTrace>>,
+    /// Runtime switch for the built-in sizing (dry-run) pre hook, flipped by
+    /// [`set_sizing`](Executor::set_sizing). A clone of the gate held in `pre`, so
+    /// toggling it toggles the hook `dispatch` consults: off on a real executor,
+    /// on under [`sizing`](Executor::sizing).
+    sizing: HookGate,
 }
 
 impl Executor {
@@ -141,8 +148,33 @@ impl Executor {
     /// prepare), but `*_workspace_size` queries still forward to the backend. Run
     /// a forward on it against a counting allocator to measure peak memory,
     /// without a per-op no-op backend.
+    ///
+    /// Sizing is just this executor's [`sizing`](Executor::set_sizing) switch
+    /// started on; [`new`](Executor::new) is the same executor started off. Flip
+    /// it with [`set_sizing`](Executor::set_sizing) to drive the dry run and the
+    /// real run from **one** executor, letting the caller control each pass (pair
+    /// the on state with a counting allocator, the off state with a real arena).
     pub fn sizing(ctx: Arc<dyn DeviceContext>, stream: Arc<dyn Stream>) -> Self {
         Self::bound(ctx, stream, true)
+    }
+
+    /// Switches sizing (dry-run) mode on or off at runtime. In sizing mode the
+    /// built-in [`DryRun`] pre hook vetoes every op before it runs — no compute,
+    /// no prepare, no `stage_*` H2D copy — while `*_workspace_size` queries and
+    /// arena allocations still happen, so a forward can be walked to measure peak
+    /// device memory. Flip it off and the same forward runs for real.
+    ///
+    /// Cheap (one relaxed atomic store) and takes `&self`, so a caller can flip
+    /// between a sizing pass and a real pass without rebuilding the executor or
+    /// its hooks. Vetoed ops never reach the post-hook chain, so a tracer sees
+    /// only the real pass.
+    pub fn set_sizing(&self, on: bool) {
+        self.sizing.set_enabled(on);
+    }
+
+    /// Whether sizing (dry-run) mode is currently on.
+    pub fn is_sizing(&self) -> bool {
+        self.sizing.is_enabled()
     }
 
     fn bound(ctx: Arc<dyn DeviceContext>, stream: Arc<dyn Stream>, dry_run: bool) -> Self {
@@ -159,12 +191,14 @@ impl Executor {
             },
             pre: Vec::new(),
             post: Vec::new(),
+            sizing: HookGate::on(), // replaced just below with the DryRun gate
         };
-        // Sizing mode is just a built-in pre hook that vetoes every op — no
-        // dedicated field or branch in `dispatch`.
-        if dry_run {
-            exec.add_pre_hook(Arc::new(DryRun));
-        }
+        // Sizing mode is a built-in pre hook that vetoes every op, kept gated so
+        // it can be flipped at runtime (`set_sizing`) rather than baked in at
+        // construction — no dedicated field or branch in `dispatch`. Its gate
+        // starts matching `dry_run`.
+        exec.sizing = exec.add_pre_hook(Arc::new(DryRun));
+        exec.sizing.set_enabled(dry_run);
         // Zero-config tracing: `VELOS_KERNEL_TRACE=1` installs the default sink
         // as an ordinary post hook. Set the env before building the executor.
         if trace::env_enabled() {
@@ -233,9 +267,11 @@ impl Executor {
         variant: impl FnOnce(&T) -> Option<&'static str>,
     ) -> Result<T> {
         // 前向: an enabled pre hook may veto the op, handing back the stand-in
-        // (this is how sizing/dry-run skips the work — no bespoke branch).
+        // (this is how sizing/dry-run skips the work — no bespoke branch). A muted
+        // gate is skipped, same as the post chain, so `set_sizing(false)` lets the
+        // op run.
         for g in &self.pre {
-            if !g.hook.proceed(op, operands) {
+            if g.gate.is_enabled() && !g.hook.proceed(op, operands) {
                 return Ok(skip());
             }
         }
@@ -287,6 +323,93 @@ impl Executor {
         run: impl FnOnce() -> Result<(T, LaunchInfo)>,
     ) -> Result<(T, LaunchInfo)> {
         self.dispatch(op, operands, skip, run, |(_, info)| info.variant)
+    }
+
+    /// Copies a host-pinned staging buffer into a device region, as a
+    /// **dry-run-aware** step of a forward — the honest primitive for seeding
+    /// device-resident batch metadata (the paged-attention `indptr` / block-table
+    /// arrays and page table
+    /// ([`PagedRagged`](crate::ops::attention::PagedRagged)), position ids built
+    /// on the fly).
+    ///
+    /// Such metadata must reach the device before the launches that dereference
+    /// it, yet must **not** be copied during a sizing dry run, where the counting
+    /// arena hands out placeholder pointers backed by no memory. Routing the copy
+    /// through the same [`dispatch`](Executor::dispatch) funnel as every op gives
+    /// both for free: the built-in [`DryRun`] pre hook vetoes it — the caller
+    /// still allocated `dst`, so sizing counts it; only the copy is skipped —
+    /// while a real run enqueues it and it shows up in a trace like any launch.
+    ///
+    /// Enqueue-only, mirroring [`Stream::copy_h2d`](crate::stream::Stream::copy_h2d)
+    /// one-to-one: no allocation, no staging, **no synchronize**. The whole of
+    /// `src` (`src.size` bytes) is copied, so `dst` must be a device region of at
+    /// least that size. The copy is ordered on this executor's stream ahead of the
+    /// launches that read `dst`, so those see the data; keeping the host-pinned
+    /// `src` alive until the stream has drained is the **caller's** job — the temp
+    /// buffer / lifetime policy stays out of here (see
+    /// [`pinned_scratch`](Executor::pinned_scratch)).
+    pub fn copy_h2d(&self, dst: TensorMut<'_>, src: Workspace<'_>) -> Result<()> {
+        let operands = [Operand { name: "dst", desc: dst.desc }];
+        self.intercept("copy_h2d", &operands, || {
+            self.stream.copy_h2d(dst.ptr, src.ptr, src.size)?;
+            Ok(LaunchInfo::default())
+        })
+        .map(|_| ())
+    }
+
+    /// Allocates a page-locked **host** scratch buffer of `bytes` (at least one),
+    /// for prepare-time staging slots that must be host-addressable.
+    ///
+    /// The paged-attention `host_int`
+    /// ([`PagedAttnWorkspace`](crate::ops::attention::PagedAttnWorkspace)) is the
+    /// one such slot today: the scheduler writes the work-assignment arrays into
+    /// it on the host before copying them to the device int buffer. Device-arena
+    /// memory is not host-addressable on a real accelerator, so these buffers
+    /// cannot come from the engine's frame — they come from here.
+    ///
+    /// Returned as an RAII guard that frees on drop; keep it alive across the
+    /// prepare that stages through it (`host_int` is unused once the launch
+    /// runs, so dropping it after prepare is fine). This is a plain host
+    /// allocation, outside any device arena, so it does not affect a sizing dry
+    /// run's measured device high-water mark.
+    pub fn pinned_scratch(&self, bytes: usize) -> Result<PinnedScratch> {
+        let alloc = self
+            .ctx
+            .allocator()
+            .allocate(bytes.max(1), 64, MemoryKind::HostPinned)?;
+        Ok(PinnedScratch { ctx: self.ctx.clone(), alloc })
+    }
+}
+
+/// A page-locked (host-addressable) scratch allocation that frees itself on drop.
+///
+/// Produced by [`Executor::pinned_scratch`] for prepare-time staging slots that
+/// the device arena cannot back — see that method. Hold it for as long as the
+/// buffer is read; [`workspace`](PinnedScratch::workspace) hands out a
+/// [`Workspace`] borrowed for the guard's lifetime, so the borrow checker keeps
+/// the guard alive while that workspace is in use.
+pub struct PinnedScratch {
+    /// Context whose allocator produced — and will release — `alloc`.
+    ctx: Arc<dyn DeviceContext>,
+    /// The live page-locked allocation.
+    alloc: Allocation,
+}
+
+impl PinnedScratch {
+    /// A [`Workspace`] over the whole buffer, borrowed for the guard's lifetime.
+    pub fn workspace(&self) -> Workspace<'_> {
+        Workspace { ptr: self.alloc.ptr, size: self.alloc.size, lifetime: PhantomData }
+    }
+}
+
+impl Drop for PinnedScratch {
+    fn drop(&mut self) {
+        // SAFETY: `alloc` came from this context's allocator and is released
+        // exactly once (on drop). Its only use is as a prepare-time staging
+        // buffer, which has synchronized before the guard is dropped, so no
+        // enqueued work still refers to it. Best-effort: a failing free here
+        // can only leak, and `drop` cannot surface an error.
+        let _ = unsafe { self.ctx.allocator().deallocate(self.alloc) };
     }
 }
 
