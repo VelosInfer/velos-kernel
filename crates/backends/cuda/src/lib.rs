@@ -74,8 +74,6 @@
 
 mod ops;
 
-#[cfg(feature = "flashinfer-gdn")]
-mod flashinfer_gdn;
 #[cfg(feature = "native-kernels")]
 mod kernels;
 

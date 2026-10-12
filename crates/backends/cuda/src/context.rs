@@ -130,7 +130,7 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
     if cfg!(feature = "nccl") {
         op_groups.push(OpGroup::Collective);
     }
-    if cfg!(any(feature = "native-kernels", feature = "flashinfer-gdn")) {
+    if cfg!(feature = "native-kernels") {
         op_groups.push(OpGroup::LinearAttention);
         layout_requirements.push((OpGroup::LinearAttention, LayoutRequirement::Contiguous));
     }
@@ -259,22 +259,16 @@ impl CudaCtx {
             None
         };
 
-        // Read before `props` is moved into `Self`; native kernel grid sizing
-        // and the FlashInfer GDN bridge use these cached device facts.
+        // Read before `props` is moved into `Self`; native GDN grid sizing uses
+        // the cached SM count.
         let compute_units = props.compute_units;
-        let arch_major = props
-            .arch
-            .strip_prefix("sm")
-            .and_then(|s| s.parse::<u32>().ok())
-            .map(|cc| cc / 10)
-            .unwrap_or(0);
 
         Ok(Self {
             device,
             caps: capabilities(vmem.is_some(), partitioning.is_some()),
             props,
             allocator: CudaAllocator::new(device, ctx.clone()),
-            kernels: CudaKernels::new(device, ctx.clone(), compute_units, arch_major),
+            kernels: CudaKernels::new(device, ctx.clone(), compute_units),
             default_stream,
             priorities,
             vmem,

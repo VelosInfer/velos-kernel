@@ -4,12 +4,9 @@
 //
 // This file is the counterpart of `flashinfer_ffi.cu`: it is compiled offline by
 // `scripts/build_cuda_kernels.sh` and linked as a static library behind the
-// `native-kernels` feature. It is deliberately *not* the FlashInfer wrapper —
-// FlashInfer ships its GDN kernels as CuTe-DSL Python (JIT, ~15k lines), not as
-// includable C++ templates, so the op is implemented here directly rather than
-// bound. Keeping it a separate translation unit and artifact also keeps the
-// `flashinfer` feature's header requirements (the FlashInfer submodule) out of
-// this one: everything below needs only the CUDA toolkit.
+// `native-kernels` feature. The GDN implementation needs only the CUDA toolkit;
+// it has no Python, DSL, or JIT dependency. Its separate translation unit and
+// artifact let it build independently of the FlashInfer submodule.
 //
 // # The recurrence (one token, one state head)
 //

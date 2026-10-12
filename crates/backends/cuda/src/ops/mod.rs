@@ -52,8 +52,7 @@ pub(crate) fn raw_stream(
     feature = "flashinfer",
     feature = "nccl",
     feature = "velos_kernels",
-    feature = "native-kernels",
-    feature = "flashinfer-gdn"
+    feature = "native-kernels"
 ))]
 pub(crate) struct Operand<'t> {
     pub(crate) desc: &'t hal_api::tensor::TensorDesc,
@@ -70,8 +69,7 @@ pub(crate) struct Operand<'t> {
     feature = "flashinfer",
     feature = "nccl",
     feature = "velos_kernels",
-    feature = "native-kernels",
-    feature = "flashinfer-gdn"
+    feature = "native-kernels"
 ))]
 pub(crate) fn check_operands(
     op: &'static str,
@@ -275,9 +273,6 @@ pub(crate) struct CudaKernels {
     /// SM count captured at context creation for native GDN grid sizing.
     #[allow(dead_code)]
     pub(crate) compute_units: u32,
-    /// Major compute capability captured at context creation for FlashInfer GDN.
-    #[allow(dead_code)]
-    pub(crate) arch_major: u32,
 }
 
 impl CudaKernels {
@@ -286,15 +281,14 @@ impl CudaKernels {
         device: DeviceId,
         ctx: std::sync::Arc<cudarc::driver::CudaContext>,
         compute_units: u32,
-        arch_major: u32,
     ) -> Self {
-        Self { device, ctx, compute_units, arch_major }
+        Self { device, ctx, compute_units }
     }
 
     #[cfg(not(feature = "cuda"))]
     #[expect(dead_code, reason = "called by CudaCtx only under the `cuda` feature")]
     pub(crate) fn new(device: DeviceId) -> Self {
-        Self { device, compute_units: 0, arch_major: 0 }
+        Self { device, compute_units: 0 }
     }
 }
 

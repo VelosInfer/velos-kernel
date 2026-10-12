@@ -2,28 +2,19 @@
 //!
 //! # Where the kernels come from
 //!
-//! The preferred SM90 path is FlashInfer's Python/CuTe-DSL GDN implementation
-//! (`crate::flashinfer_gdn`).  Shapes it cannot accept fall back to the
-//! hand-written CUDA kernels in `csrc/gated_delta.cu`, compiled into
-//! `libvelos_kernels.a`: decode is a recurrent update, one CTA per `(batch row,
-//! state head)`; prefill is a ragged scan, one CTA per `(sequence, state head)`
-//! walking that sequence's tokens.
+//! The hand-written CUDA kernels in `csrc/gated_delta.cu` are compiled offline
+//! into `libvelos_gdn_kernels.a` and linked under `native-kernels`. The Rust
+//! launch sites call their C ABI directly, with no Python, DSL, or runtime JIT.
+//! Decode advances one token per batch row; prefill scans each ragged sequence
+//! in token order. Both split independent state heads and `v` rows across CTAs.
 //!
-//! The FlashInfer bridge is optional and the native kernels remain available as
-//! a deterministic fallback.  Without either feature they are
-//! [`Unsupported`] stubs, and `context.rs` correspondingly drops
-//! [`OpGroup::LinearAttention`] from its capability report.
+//! Without `native-kernels` these entry points are [`Unsupported`] stubs, and
+//! `context.rs` drops [`OpGroup::LinearAttention`] from its capability report.
 //!
-//! The plan had prefill binding FlashInfer's SM90 chunked scan over FFI. That
-//! turned out not to be available: FlashInfer ships its GDN kernels as CuTe-DSL
-//! *Python* (JIT-compiled from ~15k lines of `cutlass.cute`), not as includable
-//! C++ templates, so there was nothing to `#include`. Hence the hand-written
-//! scan, which advances a sequence one token at a time and so has only `hv` state
-//! heads' worth of batch parallelism on a single long prompt. [`v_blocks_for`]
-//! recovers a further factor by splitting the independent `v` axis across blocks
-//! — worth 5x on that case, from 0.2% to 1.0% of the device's bandwidth.
-//! Parallelising over token blocks as well needs a chunked scan (the WY form),
-//! which is a second algorithm rather than a tuning of this one.
+//! Prefill advances a sequence one token at a time. [`v_blocks_for`] recovers
+//! parallelism on a single long prompt by splitting the independent `v` axis
+//! across blocks. Parallelising over token blocks as well needs a chunked scan
+//! (the WY form), which is a second algorithm rather than a tuning of this one.
 //!
 //! [`Unsupported`]: KernelError::Unsupported
 //! [`OpGroup::LinearAttention`]: hal_api::device::OpGroup::LinearAttention
@@ -37,17 +28,17 @@ use hal_api::stream::{LaunchCtx, LaunchInfo};
 
 use super::CudaKernels;
 // The shared validation is compiled only with the kernels that use it.
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 use super::{Operand, check_operands};
 
 // Only the `Unsupported` stubs name the backend; with the kernels linked in, both
 // entry points end in a real launch instead.
-#[cfg(not(any(feature = "native-kernels", feature = "flashinfer-gdn")))]
+#[cfg(not(feature = "native-kernels"))]
 use crate::BACKEND_NAME;
 
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 use hal_api::dtype::DType;
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 use hal_api::tensor::TensorDesc;
 
 // ── argument validation ────────────────────────────────────────────────────
@@ -63,7 +54,7 @@ use hal_api::tensor::TensorDesc;
 // Everything else is unreachable from here.
 
 /// Exact-shape check against a small expected extent list.
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 fn expect_shape(op: &'static str, name: &str, desc: &TensorDesc, want: &[usize]) -> Result<()> {
     let got = &desc.shape.dims[..desc.shape.rank as usize];
     if got != want {
@@ -79,7 +70,7 @@ fn expect_shape(op: &'static str, name: &str, desc: &TensorDesc, want: &[usize])
 /// Validates the head grouping (each count nonzero and dividing `HV`) and
 /// returns `HV` for the shared shape checks. The kernel divides by these, so an
 /// undivided count is a divide-by-zero on device, not merely a wrong answer.
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 fn check_head_grouping(op: &'static str, shape: &GatedDeltaShape) -> Result<usize> {
     let hv = shape.num_state_heads() as usize;
     for (name, n) in [
@@ -98,7 +89,7 @@ fn check_head_grouping(op: &'static str, shape: &GatedDeltaShape) -> Result<usiz
 }
 
 /// Bounds-checks the per-row slot indices against the pool.
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> {
     for &slot in slots {
         if slot < 0 || slot as usize >= pool_size {
@@ -124,7 +115,7 @@ fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> 
 ///
 /// Callers must have run [`check_slots`] first: this indexes the pool with the
 /// slot, so it assumes the bounds are already established.
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 fn check_distinct_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> {
     let mut seen = vec![false; pool_size];
     for &slot in slots {
@@ -149,7 +140,7 @@ fn check_distinct_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Re
 ///
 /// Checked against the host copy, which is why the trait carries both: the kernel
 /// dereferences the device one, so the two must agree.
-#[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+#[cfg(feature = "native-kernels")]
 fn check_cu_seqlens(
     op: &'static str,
     ragged: &GatedDeltaRagged<'_>,
@@ -309,7 +300,7 @@ impl GatedDeltaOps for CudaKernels {
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         const OP: &str = "gated_delta_prefill";
-        #[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+        #[cfg(feature = "native-kernels")]
         {
             // q/k/v/out share one floating dtype; the gates and the pool are f32.
             check_operands(
@@ -377,24 +368,13 @@ impl GatedDeltaOps for CudaKernels {
             // tokens-per-sequence only as an average, and the split it sizes is a
             // heuristic either way.
             let tokens_per_seq = t.checked_div(ns).unwrap_or(0) as u32;
-            #[cfg(feature = "flashinfer-gdn")]
-            {
-                if let Some(info) = crate::flashinfer_gdn::try_prefill(
-                    OP, self.arch_major, self.device, shape, ragged, data, &state, opts, lc,
-                )? {
-                    return Ok(info);
-                }
-            }
-
-            #[cfg(feature = "native-kernels")]
-            {
-                let vblocks = prefill_v_blocks_for(
-                    kd as u32,
-                    vd as u32,
-                    tokens_per_seq,
-                    (ns as u32) * (hv as u32),
-                    self.compute_units,
-                );
+            let vblocks = prefill_v_blocks_for(
+                kd as u32,
+                vd as u32,
+                tokens_per_seq,
+                (ns as u32) * (hv as u32),
+                self.compute_units,
+            );
 
             let args = crate::kernels::PrefillArgs {
                 q: data.q.ptr,
@@ -420,17 +400,8 @@ impl GatedDeltaOps for CudaKernels {
             let stream = crate::stream::raw_stream(OP, lc)?;
             let variant = crate::kernels::gated_delta_prefill(OP, &args, stream)?;
             Ok(LaunchInfo::with_variant(variant))
-            }
-            #[cfg(not(feature = "native-kernels"))]
-            {
-                let _ = (tokens_per_seq, lc);
-                Err(KernelError::Unsupported {
-                    op: OP,
-                    backend: crate::BACKEND_NAME,
-                })
-            }
         }
-        #[cfg(not(any(feature = "native-kernels", feature = "flashinfer-gdn")))]
+        #[cfg(not(feature = "native-kernels"))]
         {
             let _ = (shape, ragged, data, state, opts, lc);
             Err(KernelError::Unsupported {
@@ -448,7 +419,7 @@ impl GatedDeltaOps for CudaKernels {
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         const OP: &str = "gated_delta_decode";
-        #[cfg(any(feature = "native-kernels", feature = "flashinfer-gdn"))]
+        #[cfg(feature = "native-kernels")]
         {
             // q/k/v/out share one floating dtype; the gates and the pool are f32.
             check_operands(
@@ -522,17 +493,6 @@ impl GatedDeltaOps for CudaKernels {
                 return Ok(LaunchInfo::default());
             }
 
-            #[cfg(feature = "flashinfer-gdn")]
-            {
-                if let Some(info) = crate::flashinfer_gdn::try_decode(
-                    OP, self.arch_major, self.device, shape, data, &state, lc,
-                )? {
-                    return Ok(info);
-                }
-            }
-
-            #[cfg(feature = "native-kernels")]
-            {
             let vblocks =
                 v_blocks_for(vd as u32, (batch as u32) * (hv as u32), self.compute_units);
 
@@ -560,17 +520,8 @@ impl GatedDeltaOps for CudaKernels {
             let stream = crate::stream::raw_stream(OP, lc)?;
             let variant = crate::kernels::gated_delta_decode(OP, &args, stream)?;
             Ok(LaunchInfo::with_variant(variant))
-            }
-            #[cfg(not(feature = "native-kernels"))]
-            {
-                let _ = (batch, lc);
-                Err(KernelError::Unsupported {
-                    op: OP,
-                    backend: crate::BACKEND_NAME,
-                })
-            }
         }
-        #[cfg(not(any(feature = "native-kernels", feature = "flashinfer-gdn")))]
+        #[cfg(not(feature = "native-kernels"))]
         {
             let _ = (shape, data, state, lc);
             Err(KernelError::Unsupported {

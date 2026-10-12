@@ -6,13 +6,9 @@
 #   * no artifact  -> compile from scratch, then cache it
 #   * artifact up to date -> skip entirely and reuse
 #
-# The split from the FlashInfer script is deliberate. FlashInfer's GDN kernels
-# are CuTe-DSL Python (JIT-compiled at run time), not includable C++ templates,
-# so gated delta is implemented here directly rather than bound — and since that
-# implementation needs nothing from the FlashInfer tree, this script needs no
-# submodule, no CCCL and no cutlass: only nvcc. Keeping it separate means the
-# `native-kernels` feature stays buildable on a host that has a toolkit but has
-# never checked out third_party/flashinfer.
+# The native GDN implementation needs only the CUDA toolkit, with no Python,
+# DSL, or JIT dependency. This script builds it independently of the FlashInfer
+# tree, so the `native-kernels` feature needs no submodule, CCCL, or CUTLASS.
 #
 # Like the FlashInfer script, kept out of build.rs on purpose: nvcc can take
 # minutes and needs a toolkit, so it must be an explicit step rather than a side
