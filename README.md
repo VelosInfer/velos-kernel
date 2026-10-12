@@ -31,7 +31,7 @@ workspace 包含算子接口及独立的后端 crate（`hal_api_cpu`、`hal_api_
 
 ## Runtime 接口
 
-`crates/velos_runtime` 定义 Device、Region、Stream、Event、Graph、Module、原生库接入与后端 trait，已补充共享的 graph 绑定元数据校验和静态内存布局规划。当前主要完成公共接口、句柄转发与契约说明，尚未实现共同状态机、异步执行队列或 CPU/CUDA runtime，也尚未迁移现有 `hal_api`。
+`crates/velos_runtime` 定义 Device、Region、Stream、Event、Graph、Module、原生库接入与后端 trait，已补充共享的 graph 绑定元数据校验、静态内存布局规划及录制生命周期转换。当前主要完成公共接口、句柄转发与契约说明，尚未接入完整录制协调、异步执行队列或 CPU/CUDA runtime，也尚未迁移现有 `hal_api`。
 
 接手开发从 [docs/design/runtime-api.md](docs/design/runtime-api.md) 开始；其中说明最终签名、资源安全条件，以及下一阶段必须实现的行为。
 

@@ -2,9 +2,9 @@
 
 状态：第一阶段接口已定义，开始补充公共校验；尚无 CPU/CUDA runtime 实现。代码位于 `crates/velos_runtime`。
 
-本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明。公共句柄只做类型擦除、转发与少量值操作；尚未实现共同状态机、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
+本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明，以及逐步实现的公共辅助逻辑。公共句柄只做类型擦除、转发与少量值操作；尚未接入完整录制协调、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
 
-2026-10-12 增量：已实现共享的外部绑定元数据校验和静态图内存布局规划，见 §5–6。GraphExec::launch 与 GraphRecording::alloc 当前仍转发给实现契约，尚未接入公共执行引擎。
+2026-10-12 增量：已实现共享的外部绑定元数据校验、静态图内存布局规划与录制生命周期转换，见 §5–7。GraphExec::launch 与 GraphRecording 的操作当前仍转发给实现契约，尚未接入公共执行引擎。
 
 ## 1. 文档与代码的对应关系
 
@@ -161,3 +161,35 @@ DeviceLost 使执行、状态查询、内存访问等 fallible 操作失败；�
 接入 GraphRecording 时，实现者先建立合法的 pool/recording 所有权，再用 planner 分配范围，调用 backing.subslice 得到视图，最后由公共 GraphRecording::alloc 附加 RecordingId。发生切片失败后即使 planner 已推进，录制也被丢弃，因此不能继续使用该布局。池占用、映射状态、底层地址保证与录制退出清理尚待执行引擎实现。
 
 测试覆盖非对齐池起点、图间独立布局、池容量按最大峰值计算、恰好用满、padding 导致耗尽、非法请求、64 位溢出和失败游标保持。这些是静态布局测试，不验证真实设备分配或图执行。
+
+## 7. 已实现的录制生命周期转换
+
+`graph::RecordingLifecycle` 保存一次录制的阶段、首次操作错误与独立的清理错误。每个 recording session 使用同一份状态；参与 stream 和 RecordingBackend 的操作都必须经过它，不能各自保存互不相通的错误状态。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Recording
+    Recording --> Invalidated: 操作失败 / invalidate
+    Recording --> Ended: end 的 finalize 成功
+    Recording --> Aborted: abort 清理成功
+    Invalidated --> Aborted: end 或 abort 清理成功
+    Recording --> Invalidated: end 的 finalize 失败
+    Recording --> CleanupFailed: abort 清理失败
+    Invalidated --> CleanupFailed: end 或 abort 清理失败
+```
+
+- `apply(operation, action)` 只在 Recording 时执行 action，成功保留阶段，失败保存原始 Error 并进入 Invalidated。后续 apply 返回零提交的 RecordingInvalidated，不调用 action。
+- `invalidate(error)` 接收参与 stream 等其他入口检测到的失败。后续错误不会覆盖首次错误。
+- `end(finalize, cleanup)` 在 Recording 时调用 finalize；成功进入 Ended，不调用 abort cleanup。若已经失效或 finalize 失败，执行 cleanup，并返回首次错误。
+- `abort(cleanup)` 在 Recording/Invalidated 时执行 cleanup，返回清理结果；已有首次错误仍保留作诊断。
+- 清理成功进入 Aborted；失败进入 CleanupFailed，并保留 cleanup_error。Ended/Aborted/CleanupFailed 都是终态，拒绝再次提交、end/abort 或 invalidate，不隐式重试清理。
+
+状态机提供的是转换和回调控制，不包含原生资源。finalize 负责检查最终 join、生成 Graph，并在成功时释放参与 stream 与池的录制占用、转移保活资源。cleanup 负责 abort 所有参与者、失效 session 分配、恢复正常 stream 状态及释放占用。回调失败时，状态机不能验证哪些资源已经释放。
+
+end 保留首次错误，即使清理又失败。实现者必须同时检查 cleanup_error；清理不可恢复时，在回调中将 context 标记 DeviceLost，不能因 end 返回了早先的 UnsupportedCapture/OOM 而遗漏设备失效。显式 abort 返回清理错误，便于调用方识别退出失败。
+
+RecordingLifecycle 本身不拥有资源，因此 Drop 不执行 abort；资源 guard 的 Drop 仍须覆盖遗忘 end/abort 和 panic/unwind 的清理。在正常返回的 end/abort 中 cleanup 最多调用一次；若回调 panic，资源 guard 仍要依据自身资源状态完成未结束的清理，防止重复销毁已释放的资源。
+
+元数据类型可以放在执行引擎的同步容器中，但不自行实现线程策略；创建它不会授予其他线程录制提交权限。公开 GraphRecording 仍为 !Send/!Sync，公开 RecordingState 只描述 guard 尚存时的 Recording/Invalidated 两个阶段；更完整的 RecordingPhase 用于实现侧结束与清理流程。
+
+测试覆盖成功结束、首次错误保留、后续回调被拒绝、外部入口失效、最终 join 失败的清理、清理失败诊断、显式 abort、终态拒绝重复操作，以及原始 SubmissionProgress 的保留。这些测试不证明参与 stream 或原生资源已经清理。

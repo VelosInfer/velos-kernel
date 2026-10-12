@@ -13,9 +13,11 @@ use crate::stream::Stream;
 
 mod bindings;
 mod layout;
+mod lifecycle;
 
 pub use bindings::{validate_binding_fingerprints, validate_external_bindings};
 pub use layout::GraphMemoryPlanner;
+pub use lifecycle::{RecordingLifecycle, RecordingPhase};
 
 /// Caller-interned binding name, such as `input_ids`; not an allocation identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

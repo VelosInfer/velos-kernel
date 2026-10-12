@@ -2,9 +2,11 @@
 //!
 //! # Responsibility boundary for this interface milestone
 //!
-//! Public handles currently forward operations to these traits. Shared submission
-//! locking, context validation, state transitions, event recycling and recording
-//! are **not implemented yet**. Implementations must supply the complete contract;
+//! Public handles currently forward operations to these traits. Shared helpers
+//! supply binding validation, static layout and recording lifecycle transitions.
+//! Submission locking, context validation, stream/pool coordination, event
+//! recycling and capture/replay are **not implemented yet**. Implementations must
+//! supply the complete contract;
 //! later a common engine should implement these traits and call smaller vendor
 //! primitives underneath, without changing caller-visible handles.
 //!
@@ -218,6 +220,9 @@ pub unsafe trait GraphPoolBackend: BackendResource + Send + Sync + 'static {
 /// Must uphold GraphRecording's session, bump-layout, whitelist, invalidation,
 /// join and cleanup semantics. end/abort consume the object but must also clean up
 /// on failure; Drop releases all participant streams and recording-owned slices.
+/// graph::RecordingLifecycle supplies transition/error-preservation logic; its
+/// callbacks and the resource-owning guard still perform native/pool/stream cleanup.
+/// A cleanup failure must be handled even when end preserves an earlier error.
 pub unsafe trait RecordingBackend: BackendResource + 'static {
     /// Session identity.
     fn id(&self) -> RecordingId;
