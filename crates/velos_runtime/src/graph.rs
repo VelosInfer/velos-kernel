@@ -12,11 +12,13 @@ use crate::memory::BufferSlice;
 use crate::stream::Stream;
 
 mod bindings;
+mod dependencies;
 mod layout;
 mod lifecycle;
 mod pool;
 
 pub use bindings::{validate_binding_fingerprints, validate_external_bindings};
+pub use dependencies::{RecordingDependencies, RecordingPoint};
 pub use layout::GraphMemoryPlanner;
 pub use lifecycle::{RecordingLifecycle, RecordingPhase};
 pub use pool::{GraphPoolCoordinator, GraphPoolPhase};

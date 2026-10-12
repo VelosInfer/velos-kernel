@@ -4,7 +4,7 @@
 
 本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明，以及逐步实现的公共辅助逻辑。公共句柄只做类型擦除、转发与少量值操作；尚未接入完整录制协调、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
 
-2026-10-12 增量：已实现共享的外部绑定元数据校验、静态图内存布局规划、录制生命周期转换与池协调元数据，见 §5–8。GraphExec::launch 与 GraphRecording 的操作当前仍转发给实现契约，尚未接入公共执行引擎。
+2026-10-12 增量：已实现共享的外部绑定元数据校验、静态图内存布局规划、录制生命周期转换、池协调元数据与录制依赖汇合检查，见 §5–9。GraphExec::launch 与 GraphRecording 的操作当前仍转发给实现契约，尚未接入公共执行引擎。
 
 ## 1. 文档与代码的对应关系
 
@@ -216,3 +216,31 @@ Pending 表示完成尚未被观察，不声称设备仍在执行。连续回放
 本类型自身不持锁、不查真实设备，也不拥有 backing Region。所有方法必须在实现者统一的 pool/stream gate 下串行化；回调不能重入已持有的提交门。设备健康检查优先于本 helper，跨池重叠、eager 共用空间和外部 stream 消费输出仍由上层同步或独立校验解决。
 
 测试覆盖固定流、跨 context、正常多次排队、只按最新边界判断录制、录制占用及退出、查询失败、零提交与不确定提交、drain 超时/成功、回调 unwind 和旧边界 owner 保留，并组合 RecordingLifecycle 验证清理成功才释放池。公开 GraphPool/GraphExec/GraphRecording 句柄尚未自动使用这些协调逻辑。
+
+## 9. 已实现的录制依赖与最终汇合检查
+
+`graph::RecordingDependencies::new(recording, root)` 为一次录制创建 runtime 可见的依赖 DAG。初始只有 root；`append(stream)` 为已参与的 stream 追加命令或 marker，返回不可变的 RecordingPoint；`wait(stream, &point)` 添加源位置与目标流先前末尾两条依赖，尚未参与的空闲流因此加入。未知流不能直接 append。参与者按加入顺序保存，供实现者清理时枚举；这个列表本身不会恢复原生 stream。
+
+RecordingPoint 是实现侧记录的逻辑位置，包含私有节点身份。两个来自同一 stream 的 recorded event 必须保存各自的 point，不能只存 EventPosition 中的 recording/stream。公开 EventPosition 的签名不变，后端 Event 实现私下保留 point；point 不拥有实际 Event、命令或原生资源。它不能由调用方手填，另一个 DAG 的 point 即使具有相同 RecordingId 也被拒绝。
+
+`validate_final_join()` 从 root 的当前末尾逆向遍历，检查每个参与流的最新末尾都在其祖先中，否则返回零提交的 UnjoinedStream。检查支持经第三条流的间接汇合，也接受同流等待与重复等待；所有依赖都指向已存在的节点，不会形成环。
+
+例如，下面的 R2 已等待 A1，但 A 随后又追加 A2：
+
+```mermaid
+flowchart LR
+    R1["root：R1 / fork"] --> R2["root：R2 / wait A1"]
+    R1 --> A1["辅助流：A1 / recorded event"]
+    A1 --> R2
+    A1 --> A2["辅助流：A2 / 新工作"]
+    R2 --> R3["root：R3 / wait A2"]
+    A2 --> R3
+```
+
+结束在 R2 时，A 的最终节点 A2 无法到达 R2，因此失败；结束在 R3 才成功。再次等待 A1 的 clone 仍只覆盖 A1，不能代替 wait A2。反过来，若 A 的最终节点先汇合到 B，B 再汇合到 root，就不需要 root 单独等待 A。
+
+执行引擎接入时，所有被接受的录制命令、marker 和 wait 都必须同步更新这份 DAG；native capture 的依赖与软件命令列表也必须与它一致。先检查设备健康、session 生命周期、创建线程及目标 stream 的归属，再添加节点；闲置目标流的原生加入与 context 中的登记需要在同一录制 gate 下协调。录制操作返回错误时通过 RecordingLifecycle::apply/invalidate 保留首次错误；这些纯元数据方法的拒绝不自行改变生命周期。
+
+最终检查放在 RecordingLifecycle::end 的 finalize 回调中，成功后再构建 Graph 和释放录制占用；UnjoinedStream 触发整次录制的 abort 清理，不允许通过重新调用 end 来补救。end/abort 后丢弃 tracker；旧 point 留存不代表 session 仍有效。创建新 tracker 不会复活旧 point。
+
+本轮没有接入公共 Stream::record/wait 或 GraphRecording::end，也没有验证原生库内部节点、内存访问冲突或真实设备完成。测试覆盖直接/间接汇合、独立分支、join 后追加、旧事件重复等待、同流等待、跨 context/session/DAG 拒绝、与生命周期清理的组合，以及长链的非递归遍历。
