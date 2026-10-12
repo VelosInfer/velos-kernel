@@ -144,6 +144,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "velos_runtime"
+version = "0.0.1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

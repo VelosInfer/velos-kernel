@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/velos_runtime",
     "crates/hal_api",
     "crates/backends/cpu",
     "crates/backends/cuda",

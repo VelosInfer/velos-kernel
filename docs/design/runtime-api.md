@@ -1,0 +1,121 @@
+# Runtime 接口代码与接手指南
+
+状态：第一阶段接口定义；尚无 CPU/CUDA runtime 实现。代码位于 `crates/velos_runtime`。
+
+本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明。公共句柄只做类型擦除、转发与少量值操作；尚未实现共同状态机、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
+
+## 1. 文档与代码的对应关系
+
+按以下顺序阅读：
+
+1. [runtime-semantics.md](runtime-semantics.md) §13：修订后的行为约束。
+2. [runtime-architecture.md](runtime-architecture.md)：模块边界、身份关系、GraphPool 的 stream 时序。
+3. 本文：签名收敛与下一阶段责任划分。
+4. `velos_runtime` 的 rustdoc，尤其各 `unsafe` 方法和 `backend` trait 的 Safety 部分。
+
+代码是本阶段最终签名；本文的签名收敛优先于前两份文档中的旧接口草图。前两份文档描述的执行保证是实现目标，不能理解为当前代码已经提供这些保证。
+
+| 模块 | 用户入口 | 后端契约 |
+| --- | --- | --- |
+| `identity` | BackendId、DeviceId、ContextId、StreamId、RegionId | 工厂保证身份稳定且不复用；ContextId 进程内唯一 |
+| `device` | Platform、Device、Properties、Capabilities | DeviceBackend |
+| `memory` | Region、BufferSlice、Placement、RegionState | RegionBackend |
+| `stream` | Stream、StreamDesc、Priority | StreamBackend |
+| `event` | Event、TimedEvent、EventPosition | EventBackend、TimedEventBackend |
+| `graph` | GraphPool、GraphRecording、Graph、GraphExec、ExternalBinding | 对应四个 resource Backend trait |
+| `module` | Module、Function、KernelArgs、ScalarArg | ModuleBackend、FunctionBackend |
+| `interop` | ReplayCommand、CommandResources、CommandEncoder | 算子适配器实现 ReplayCommand；执行引擎实现 CommandEncoder |
+| `error` | Error、ErrorKind、SubmissionProgress | 每个操作准确报告错误和提交进度 |
+
+所有 `*Backend` trait 都是 dyn-compatible。它们声明完整的资源行为；后续应由公共执行引擎实现这些契约，再调用厂商的细粒度驱动操作。此轮不预先冻结驱动私有的 event 池、capture token 或内存映射对象。
+
+## 2. 已收敛的签名选择
+
+### 2.1 具体句柄与 trait
+
+用户持有具体、可克隆的 Device、Stream、Region、Event 等，内部是 `Arc<dyn ...Backend>`。克隆不生成新身份。GraphRecording 独占 `Box<dyn RecordingBackend>`，不可克隆，也不实现 Send/Sync，避免把录制 guard 交给另一线程。
+
+后端通过 `from_backend` 工厂包装实现。trait 使用 `unsafe trait`，因为虚假的完成观察、过早 free 或卸载模块可能破坏调用方即使正确遵守 unsafe 前置条件时的内存安全。实现者必须阅读并满足模块与具体 trait 的全部契约，不能只让方法编译。
+
+需要解析厂商资源时，先检查 ContextId，再用 `backend_object()` 向下转型；类型相同不代表 context 相同。该入口服务于后端资源解析，不提供绕过 Stream 提交门的执行许可。
+
+### 2.2 身份与 generation
+
+Region 不原地重新预留地址，所以本版省略 generation：指纹为 BindingKey、RegionId（包含 ContextId）、offset、len、LayoutToken。重建一定换 RegionId；map/unmap 保持身份。以后若允许原地重建，需要同时修改语义、身份与指纹，不能悄悄复用当前规则。
+
+BindingKey 使用拥有的 `Arc<str>`。LayoutToken 由算子层 intern，保证不同布局不会复用同一 token。ContextId 和局部 ID 的具体生成算法留给执行引擎，但身份唯一性是不可放宽的契约。
+
+### 2.3 KernelArgs 替代 PackedArgs
+
+采用拥有数据的有序参数列表，每项为 Scalar、Buffer 或 NullPointer。初版 scalar 支持 i32/u32/i64/u64/f32/f64；后端编码 native ABI 和对齐，不让调用方手工填写字节 offset，也不接受带 padding 的任意 Rust struct。
+
+本版不提供文档草图里的 KernelArgsBuilder/KernelScalar。参数种类以后按真实 kernel ABI 增加；不能把一个 U64 标量误当作合法的 Buffer 指针。kernel ABI 是否匹配、实际访问是否超过声明，仍属于 unsafe launch 的调用方责任。TMA 等描述符可通过声明的 buffer 或拥有 prepared state 的 ReplayCommand 使用，runtime 不解析其内部内容。
+
+### 2.4 Region 关闭与 drain
+
+`close_after` 接受关闭时进入 Closing，返回并不表示已释放。`Region::state()` 可以观察 Closing/Closed；`Device::drain(timeout)` 等待上下文全部已接受工作并完成待释放资源。
+
+关闭的前置条件是 after 覆盖所有使用，并排除未来访问；同时仍有可重放的 graph 使用该 Region 时不能关闭。现存 slice/Arc 可以继续存在，但后续提交必须返回 ResourceClosed。
+
+drain 调用时必须由上层排除新的并发提交，避免“排空期间不断有新工作”的歧义。Timeout 不取消工作；Partial/Unknown 提交失败后内部保活必须持续到成功 drain，或 DeviceLost 的后端清理路径。
+
+### 2.5 GraphPool 与录制
+
+池创建时绑定 launch stream，不允许用 event 等待来绕过换流限制。不同图在该 stream 上可以连续排队，无需 host 等待；begin_record 要求同池之前的工作已经完成。
+
+录制 alloc 每次从池 offset 0 独立 bump 分配，返回携带 RecordingId 的 slice。abort 后该 session 的分配不能独立提交；同 backing 的旧图布局仍有效。slice 的 subslice 保留来源标签；执行引擎需检查标签所属 session/graph 的有效期。用户通过 Region 构造普通 slice 不会自动获得 graph 分配身份，原始 Region 访问仍需遵守 unsafe 的池别名条件。
+
+录制发生错误后保留首次错误；end/abort 和 guard Drop 在每种退出路径都清理所有 stream 与池占用。这个 Drop 由 RecordingBackend 实现负责，公共 guard 当前只是拥有并丢弃它。
+
+### 2.6 原生库与软件回放
+
+`Stream::submit(Arc<dyn ReplayCommand>)` 是算子进入执行/录制的统一门。ReplayCommand 拥有参数、已选择的变体、完整资源声明与 prepared state，分别报告 software/native capture support。
+
+- eager：在锁内 encode，保活到完成。
+- software record：仅保存 command，不能调用 encode；回放时才调用。
+- native record：在 capture 中 encode，同时保留声明资源。
+
+encode 接收 `&mut dyn CommandEncoder`，这是已经持提交锁的目标。它提供不重新进入 recording gate 的 copy/fill/launch 和原生提交作用域，避免 adapter 回调 Stream API 导致重复录制或锁死。
+
+一次性的 `Stream::with_native_submission` 接收资源声明和回调。software record 在执行回调前返回 UnsupportedCapture；native record 可以 capture 该回调提交的工作。需要软件降级时必须写 ReplayCommand，而不能假定保存任意原生句柄就能回放。
+
+CommandResources 保存所有直接/间接 buffer 访问和额外 keepalive。keepalive 只防止 Drop，不防止描述符内容被修改；prepared state 的不变性与并发使用仍由调用方/适配器保证。原生句柄不能逃出回调，不能再调用提交、同步、分配或库初始化；回调错误必须如实携带提交进度。
+
+### 2.7 第一版能力边界
+
+核心处理单 context，不提供跨设备 wait/P2P/IPC/partition 方法。Platform::link 仅查询拓扑，不授予访问权限。条件节点和设备侧更新保留描述字段，但在扩展接口和实现落地前必须报告 false。
+
+支持 timestamp 的后端需有 TimedEvent；同 context、端点已完成且 start 先于 end 才能计算 elapsed。同 stream 或显式依赖可以提供顺序；无依赖的不同 stream 不承诺有效的起止关系。
+
+DeviceLost 使执行、状态查询、内存访问等 fallible 操作失败；身份、名称和不可变属性的读取仍然可用，便于诊断。DeviceProperties::launch_limits=None 表示不支持本版 raw launch 模型；算子仍可经 ReplayCommand 适配，不能猜测原生 block/grid 含义。
+
+## 3. 执行引擎必须实现的规则
+
+| 规则 | 下一阶段落实位置 | 不能省略的失败行为 |
+| --- | --- | --- |
+| ContextId 一致性与资源状态 | 所有资源入口、CommandEncoder | ForeignContext/ResourceClosed，预检零提交 |
+| 同流线性化、graph+marker 原子提交 | 公共 submission gate | 并发调用不可按返回顺序定义执行顺序 |
+| 不可变 event、completed_seq、资源复用 | Event/Stream 状态及驱动适配 | wait 不推进完成；回池不改变已有 wait |
+| Region 关闭与最后 owner 销毁 | Region 生命周期及延迟销毁队列 | 不能仅依据 Arc 数量立即释放设备仍使用的资源 |
+| 录制参与 stream、白名单、最终 join | 公共 recording 状态机 | 首次错误失效；所有退出路径清理 |
+| 每图独立 bump 布局与池固定流 | Pool/Recording 协调 | 有未完成 launch 时录制 Busy；错流 launch 拒绝 |
+| External 指纹和重复 key | Graph launch 预检 | Stale/InvalidArgument 零提交，不自动重新录制 |
+| 软件回放保有命令 | 命令列表执行器 | 录制时不能执行 CPU 算子，不能保留栈借用 |
+| 部分提交与私有保活 | graph/interop 提交事务 | Partial/Unknown → NeedsDrain，不自动重试 |
+| sticky 错误 | context 健康状态 | DeviceLost，不能隐式恢复 |
+
+实现时按 `runtime-architecture.md` 的验收补充加入 conformance。本轮只验证签名、dyn compatibility、线程边界、rustdoc 和编译；这些检查不证明异步语义已经实现。
+
+## 4. 现有 hal_api 的接入约束
+
+本轮不修改现有 DeviceContext/Stream/Event，也不让 `hal_api` 依赖一个尚无后端实现的 runtime。两套接口暂时并存；类型名称相同不代表可以互换。
+
+后续迁移时：
+
+- `DeviceContext` 组合 RuntimeDevice 与 Kernels，算子能力继续放 hal_api。
+- Tensor/Workspace 增加 Region owner 与声明范围的桥接；现有 DevicePtr 只能在验证来源后转换。
+- LaunchCtx 引用新 Stream，后端算子经 submit/CommandEncoder 提交。
+- 库 prepared object 和 workspace 经 CommandResources 声明与保活。
+- 现有 Executor 的 pre/post hooks 只观察 host 录制或 eager 提交，不成为 graph replay 的执行逻辑。
+
+不能直接把旧默认 stream 或旧 GraphCapture 包装进新接口，就声称满足新语义。先完成一个 CPU 参考执行引擎与生命周期测试，再逐个接入 CUDA 库适配。
