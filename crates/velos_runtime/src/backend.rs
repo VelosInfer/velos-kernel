@@ -3,8 +3,9 @@
 //! # Responsibility boundary for this interface milestone
 //!
 //! Public handles currently forward operations to these traits. Shared helpers
-//! supply binding validation, static layout and recording lifecycle transitions.
-//! Submission locking, context validation, stream/pool coordination, event
+//! supply binding validation, static layout, recording lifecycle transitions and
+//! pool coordination metadata. Submission locking, full context validation, native
+//! stream/recording integration, event
 //! recycling and capture/replay are **not implemented yet**. Implementations must
 //! supply the complete contract;
 //! later a common engine should implement these traits and call smaller vendor
@@ -207,6 +208,9 @@ pub unsafe trait TimedEventBackend: BackendResource + Send + Sync + 'static {
 /// # Safety
 /// Must uphold GraphPool's fixed-stream and non-overlap contracts. Retain backing;
 /// internal coordination must be shared by all graphs made from this pool.
+/// `graph::GraphPoolCoordinator<Event>` supplies fixed-stream checks, recording
+/// ownership, pending-boundary tracking and NeedsDrain metadata. It still requires
+/// the implementation's submission gate, accurate completion and resource retention.
 pub unsafe trait GraphPoolBackend: BackendResource + Send + Sync + 'static {
     /// Immutable backing range.
     fn backing(&self) -> &BufferSlice;

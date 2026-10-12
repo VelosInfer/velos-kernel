@@ -3,7 +3,8 @@
 //! Concrete handles erase backend types; [`backend`] declares the implementation
 //! obligations. This crate supplies handle forwarding, value types, shared binding
 //! preflight validation, static graph-memory layout planning and recording lifecycle
-//! transitions, **not** a driver, submission queue, event pool, or recording engine.
+//! transitions and pool coordination metadata, **not** a driver, submission queue,
+//! event pool, or recording engine.
 //! Backend implementations must satisfy the documented contracts until those
 //! shared mechanisms are implemented. No operation silently succeeds as a stub.
 //!

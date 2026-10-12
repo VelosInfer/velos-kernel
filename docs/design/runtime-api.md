@@ -4,7 +4,7 @@
 
 本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明，以及逐步实现的公共辅助逻辑。公共句柄只做类型擦除、转发与少量值操作；尚未接入完整录制协调、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
 
-2026-10-12 增量：已实现共享的外部绑定元数据校验、静态图内存布局规划与录制生命周期转换，见 §5–7。GraphExec::launch 与 GraphRecording 的操作当前仍转发给实现契约，尚未接入公共执行引擎。
+2026-10-12 增量：已实现共享的外部绑定元数据校验、静态图内存布局规划、录制生命周期转换与池协调元数据，见 §5–8。GraphExec::launch 与 GraphRecording 的操作当前仍转发给实现契约，尚未接入公共执行引擎。
 
 ## 1. 文档与代码的对应关系
 
@@ -193,3 +193,26 @@ RecordingLifecycle 本身不拥有资源，因此 Drop 不执行 abort；资源 
 元数据类型可以放在执行引擎的同步容器中，但不自行实现线程策略；创建它不会授予其他线程录制提交权限。公开 GraphRecording 仍为 !Send/!Sync，公开 RecordingState 只描述 guard 尚存时的 Recording/Invalidated 两个阶段；更完整的 RecordingPhase 用于实现侧结束与清理流程。
 
 测试覆盖成功结束、首次错误保留、后续回调被拒绝、外部入口失效、最终 join 失败的清理、清理失败诊断、显式 abort、终态拒绝重复操作，以及原始 SubmissionProgress 的保留。这些测试不证明参与 stream 或原生资源已经清理。
+
+## 8. 已实现的 GraphPool 录制与回放协调
+
+`graph::GraphPoolCoordinator<Completion>` 为同一个池的所有 Graph/GraphExec 保存固定 launch stream、录制所有者、最新成功回放的完成边界和 NeedsDrain 标记。真实执行引擎通常使用 Event 作为 Completion；测试用可控 token，避免假装实现原生异步执行。
+
+| 阶段 | launch | begin_recording | drain |
+| --- | --- | --- | --- |
+| Idle | 固定 stream 上允许 | 允许 | 允许 |
+| Pending | 固定 stream 上继续排队 | 查询最新边界，完成才允许，否则 Busy | 成功后变 Idle，超时保持 Pending |
+| Recording | Busy | Busy | IllegalDuringRecord |
+| NeedsDrain | NeedsDrain | NeedsDrain，不查询旧边界 | 成功后变 Idle，失败保持 NeedsDrain |
+
+Pending 表示完成尚未被观察，不声称设备仍在执行。连续回放只保留最新边界用于池可用性判断，因为固定同一 stream 且每张图的完成点覆盖所有汇合分支。先前每次 launch 的 module/命令/library owner 等仍需由执行引擎独立保活；不能丢掉旧边界就立即释放这些资源。
+
+`submit_launch(stream, callback)` 在固定流与池阶段检查后，执行完整的“提交图 + marker + 保活登记”事务。callback 返回有效完成 token。零提交错误保持原有 Pending/Idle；Partial/Unknown 错误保持旧边界但进入 NeedsDrain。旧边界即使已经完成，也不能证明后一次失败提交的工作已结束。回调或 token clone 在提交后 panic 也保守留下 NeedsDrain，执行引擎须在 unwind 中保留可能仍被使用的资源。
+
+`begin_recording(id, poll)` 先检查 context 与占用；存在最新边界时最多 poll 一次。poll 返回 false 则 Busy，错误原样返回并保留边界，true 才消除边界并登记 recording id。错误不会授予录制所有权。录制退出必须在所有参与 stream 和资源已成功完成清理后，再调用 `release_recording(id)`；错误的 session 或 context 不能释放占用。清理失败不释放 pool claim；后端在不可恢复时标记 DeviceLost。
+
+`drain(callback)` 调用覆盖整个 context 已接受工作的等待与清理，成功才消除旧边界和 NeedsDrain。调用方必须排除整个 context 的并发新提交，不仅是该池；超时不取消工作、不清除不确定状态。普通 Pending 的 drain 超时也不会凭空把正常队列变成 NeedsDrain。
+
+本类型自身不持锁、不查真实设备，也不拥有 backing Region。所有方法必须在实现者统一的 pool/stream gate 下串行化；回调不能重入已持有的提交门。设备健康检查优先于本 helper，跨池重叠、eager 共用空间和外部 stream 消费输出仍由上层同步或独立校验解决。
+
+测试覆盖固定流、跨 context、正常多次排队、只按最新边界判断录制、录制占用及退出、查询失败、零提交与不确定提交、drain 超时/成功、回调 unwind 和旧边界 owner 保留，并组合 RecordingLifecycle 验证清理成功才释放池。公开 GraphPool/GraphExec/GraphRecording 句柄尚未自动使用这些协调逻辑。
