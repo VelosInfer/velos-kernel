@@ -4,7 +4,7 @@
 
 本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明。公共句柄只做类型擦除、转发与少量值操作；尚未实现共同状态机、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
 
-2026-10-12 增量：已实现共享的外部绑定元数据校验，见 §5。GraphExec::launch 当前仍转发给实现契约，尚未接入公共执行引擎。
+2026-10-12 增量：已实现共享的外部绑定元数据校验和静态图内存布局规划，见 §5–6。GraphExec::launch 与 GraphRecording::alloc 当前仍转发给实现契约，尚未接入公共执行引擎。
 
 ## 1. 文档与代码的对应关系
 
@@ -142,3 +142,22 @@ DeviceLost 使执行、状态查询、内存访问等 fallible 操作失败；�
 当前算法接受无序切片、成功时不分配内存，时间复杂度 O(n²)。这是小规模集合的基础实现；大量权重绑定的执行引擎可在冷路径建立索引，后续优化必须保留相同的集合与错误语义。错误路径可为诊断分配字符串。
 
 测试覆盖集合顺序、重复名称、名称增删/改名、各存储身份字段、布局、别名与错误提交进度。它们验证的是元数据规则，不是 graph 执行或异步生命周期。
+
+## 6. 已实现的静态图内存布局规划
+
+`graph::GraphMemoryPlanner::new(capacity, alignment_origin)` 为一次录制建立独立 bump 游标。`alloc(len, align)` 返回相对池 backing slice 的 ByteRange，不创建 Region、不挂载物理页、不生成 BufferSlice；成功时也不分配主机内存。
+
+`alignment_origin` 是池起点用于对齐的坐标。指针后端传入实际设备起始地址；句柄式后端传入相对于已知满足请求对齐的 native buffer base 的偏移，并另行验证 base 的对齐保证。不能把不透明 handle 当作地址做算术。
+
+例如池起点为 `0x1003`，请求 3 字节、8 字节对齐时，返回 offset 5：实际起点为 `0x1008`，消耗 5 字节 padding 加 3 字节数据。下一次请求会从已用范围之后继续规划，不覆盖本图的已有分配。
+
+- 每张图创建自己的 planner，从 offset 0 开始。不同图可以得到重叠的范围，执行串行化仍由 GraphPool 保证。
+- used 包含对齐 padding，也是该布局的峰值；共享池按各图 used 的最大值定容量。
+- 长度必须为正，alignment 必须是非零 2 的幂；否则 InvalidArgument。
+- 容量不足（包括对齐 padding）、offset/end 溢出返回 OutOfMemory。构造时起点加容量溢出返回 InvalidArgument。
+- 失败不会推进 planner 游标，错误提交进度都是 None。planner 不处理 recording 状态；RecordingBackend 在规划或切片失败时仍必须按契约使整次录制失效，不能据此重试录制分配。
+- 没有 free/reset；需要另一张图的布局就创建另一个 planner。
+
+接入 GraphRecording 时，实现者先建立合法的 pool/recording 所有权，再用 planner 分配范围，调用 backing.subslice 得到视图，最后由公共 GraphRecording::alloc 附加 RecordingId。发生切片失败后即使 planner 已推进，录制也被丢弃，因此不能继续使用该布局。池占用、映射状态、底层地址保证与录制退出清理尚待执行引擎实现。
+
+测试覆盖非对齐池起点、图间独立布局、池容量按最大峰值计算、恰好用满、padding 导致耗尽、非法请求、64 位溢出和失败游标保持。这些是静态布局测试，不验证真实设备分配或图执行。

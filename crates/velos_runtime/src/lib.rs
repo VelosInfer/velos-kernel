@@ -1,9 +1,9 @@
 //! Runtime interface contracts, independent of tensor and operator semantics.
 //!
 //! Concrete handles erase backend types; [`backend`] declares the implementation
-//! obligations. This crate supplies handle forwarding, value types and shared
-//! binding preflight validation, **not** a driver, submission queue, event pool,
-//! or recording engine.
+//! obligations. This crate supplies handle forwarding, value types, shared binding
+//! preflight validation and static graph-memory layout planning, **not** a driver,
+//! submission queue, event pool, or recording engine.
 //! Backend implementations must satisfy the documented contracts until those
 //! shared mechanisms are implemented. No operation silently succeeds as a stub.
 //!

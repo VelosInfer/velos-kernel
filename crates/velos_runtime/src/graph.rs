@@ -12,8 +12,10 @@ use crate::memory::BufferSlice;
 use crate::stream::Stream;
 
 mod bindings;
+mod layout;
 
 pub use bindings::{validate_binding_fingerprints, validate_external_bindings};
+pub use layout::GraphMemoryPlanner;
 
 /// Caller-interned binding name, such as `input_ids`; not an allocation identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

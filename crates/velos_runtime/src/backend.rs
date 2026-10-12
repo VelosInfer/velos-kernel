@@ -226,6 +226,10 @@ pub unsafe trait RecordingBackend: BackendResource + 'static {
     /// Metadata-only phase snapshot.
     fn state(&self) -> RecordingState;
     /// Cold host-side bump allocation from this session's offset-zero cursor.
+    /// graph::GraphMemoryPlanner provides shared bounds/alignment planning. Resolve
+    /// its pool-relative range against backing, and invalidate the recording on
+    /// any planning or slice-creation error. Confirm actual address alignment;
+    /// opaque buffer bases must supply the required native alignment guarantee.
     fn alloc(&mut self, len: u64, align: u64) -> Result<BufferSlice>;
     /// Registers external storage before use, rejecting duplicate names.
     fn declare_external(&mut self, binding: ExternalBinding) -> Result<()>;
