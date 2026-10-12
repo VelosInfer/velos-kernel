@@ -1,8 +1,10 @@
 # Runtime 接口代码与接手指南
 
-状态：第一阶段接口定义；尚无 CPU/CUDA runtime 实现。代码位于 `crates/velos_runtime`。
+状态：第一阶段接口已定义，开始补充公共校验；尚无 CPU/CUDA runtime 实现。代码位于 `crates/velos_runtime`。
 
 本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明。公共句柄只做类型擦除、转发与少量值操作；尚未实现共同状态机、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
+
+2026-10-12 增量：已实现共享的外部绑定元数据校验，见 §5。GraphExec::launch 当前仍转发给实现契约，尚未接入公共执行引擎。
 
 ## 1. 文档与代码的对应关系
 
@@ -119,3 +121,24 @@ DeviceLost 使执行、状态查询、内存访问等 fallible 操作失败；�
 - 现有 Executor 的 pre/post hooks 只观察 host 录制或 eager 提交，不成为 graph replay 的执行逻辑。
 
 不能直接把旧默认 stream 或旧 GraphCapture 包装进新接口，就声称满足新语义。先完成一个 CPU 参考执行引擎与生命周期测试，再逐个接入 CUDA 库适配。
+
+## 5. 已实现的公共绑定校验
+
+`graph::validate_external_bindings(recorded, supplied)` 直接接收已录制指纹和拥有 Region 的 ExternalBinding 列表。`graph::validate_binding_fingerprints` 接收两组纯元数据快照，复用相同的检查规则；它不能把调用方手填的快照变成有效资源。
+
+| 情况 | 结果 |
+| --- | --- |
+| 空集合匹配，或同一集合顺序不同 | 成功 |
+| 任一侧出现重复 key | InvalidArgument |
+| 缺少 key / 增加 key | Stale(Missing / Unexpected) |
+| RegionId、ContextId、offset 或 len 改变 | Stale(StorageChanged) |
+| 存储相同但 LayoutToken 改变 | Stale(LayoutChanged) |
+| 不同 key 指向同一段存储 | 允许；别名访问同步是另一项责任 |
+
+函数无执行副作用，所有错误的 SubmissionProgress 都是 None。先检查重复 key，再按录制顺序报告第一个缺失或变化的绑定，最后按输入顺序报告额外绑定。未读取 buffer 内容，因此每步更新 input ids/positions 的内容不会改变身份校验结果。
+
+执行引擎在设备健康和 context 检查后、任何提交前调用此函数。完整的 context 检查可以提前返回 ForeignContext；这里的纯指纹比较只描述身份变化。映射状态、Region 生命周期、RecordingId、池固定 stream 与 NeedsDrain 状态仍需在提交门内校验。公共 GraphExec::launch 当前不自动调用此函数，避免在尚未实现健康检查和提交门时改变错误优先级。
+
+当前算法接受无序切片、成功时不分配内存，时间复杂度 O(n²)。这是小规模集合的基础实现；大量权重绑定的执行引擎可在冷路径建立索引，后续优化必须保留相同的集合与错误语义。错误路径可为诊断分配字符串。
+
+测试覆盖集合顺序、重复名称、名称增删/改名、各存储身份字段、布局、别名与错误提交进度。它们验证的是元数据规则，不是 graph 执行或异步生命周期。

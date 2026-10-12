@@ -11,6 +11,10 @@ use crate::identity::{ContextId, RecordingId, RegionId, StreamId};
 use crate::memory::BufferSlice;
 use crate::stream::Stream;
 
+mod bindings;
+
+pub use bindings::{validate_binding_fingerprints, validate_external_bindings};
+
 /// Caller-interned binding name, such as `input_ids`; not an allocation identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BindingKey(pub Arc<str>);

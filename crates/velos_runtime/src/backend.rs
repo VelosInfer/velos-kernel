@@ -256,6 +256,10 @@ pub unsafe trait GraphBackend: BackendResource + Send + Sync + 'static {
 /// # Safety
 /// Must uphold GraphExec::launch, including zero-work preflight errors, completion
 /// of all branches, and internal ownership after public handles/events are dropped.
+/// Binding comparison can use graph::validate_external_bindings during preflight,
+/// after device-health/context checks and before any command is submitted. Resource
+/// and pool checks remain under the same submission gate; the helper does not
+/// observe memory mappings, recording state, or device completion.
 pub unsafe trait GraphExecBackend: BackendResource + Send + Sync + 'static {
     /// Executable's shared coordination domain.
     fn pool(&self) -> &GraphPool;
