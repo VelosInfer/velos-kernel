@@ -4,7 +4,7 @@
 
 本阶段的交付是可编译的公共类型、方法、资源句柄、后端 trait 和契约说明，以及逐步实现的公共辅助逻辑。公共句柄只做类型擦除、转发与少量值操作；尚未接入完整录制协调、提交队列、event 池、capture、软件回放或延迟销毁。方法没有 `todo!()` 或默认成功占位：执行方法必须由遵守契约的实现提供。
 
-2026-10-12 增量：已实现共享的外部绑定元数据校验、静态图内存布局规划、录制生命周期转换、池协调元数据与录制依赖汇合检查，见 §5–9。GraphExec::launch 与 GraphRecording 的操作当前仍转发给实现契约，尚未接入公共执行引擎。
+2026-10-12 增量：已实现共享的外部绑定元数据校验、静态图内存布局规划、录制生命周期转换、池协调元数据、录制依赖汇合与访问白名单检查，见 §5–10。GraphExec::launch 与 GraphRecording 的操作当前仍转发给实现契约，尚未接入公共执行引擎。
 
 ## 1. 文档与代码的对应关系
 
@@ -244,3 +244,30 @@ flowchart LR
 最终检查放在 RecordingLifecycle::end 的 finalize 回调中，成功后再构建 Graph 和释放录制占用；UnjoinedStream 触发整次录制的 abort 清理，不允许通过重新调用 end 来补救。end/abort 后丢弃 tracker；旧 point 留存不代表 session 仍有效。创建新 tracker 不会复活旧 point。
 
 本轮没有接入公共 Stream::record/wait 或 GraphRecording::end，也没有验证原生库内部节点、内存访问冲突或真实设备完成。测试覆盖直接/间接汇合、独立分支、join 后追加、旧事件重复等待、同流等待、跨 context/session/DAG 拒绝、与生命周期清理的组合，以及长链的非递归遍历。
+
+## 10. 已实现的录制访问白名单检查
+
+`graph::RecordingAddressSpace` 保存一次录制允许访问的 GraphOwned 分配及 External 声明。`RecordingRange` 是 RegionId、region-relative ByteRange 与可选 RecordingId 的纯元数据快照，`from_buffer(&BufferSlice)` 从真实切片提取它；手填快照用于元数据测试，不构成合法资源或可提交凭据。
+
+`new(recording, backing)` 要求 backing 与 session 同 context、长度为正、末尾无溢出且不携带图分配标签。`register_allocation(range)` 要求分配携带本次 RecordingId，完整落在同 Region 的 pool backing 内，并且不与已登记分配重叠，符合独立 bump 布局。注意 planner 返回 pool-relative offset，而本类型使用 region-relative offset：实现者必须加上 backing 在 Region 内的 offset，不能直接登记 planner 的相对坐标。公共 GraphRecording::alloc 在 backend 返回后附加标签；RecordingBackend 在登记时已知 session id，应构造正确的 tagged 快照。
+
+`declare_external(key, range)` 要求唯一 key 和普通、无 recording 标签的范围。不同 key 的 External 可以重叠；调用方负责冲突顺序。GraphOwned 切片即使来自本次录制，也不能声明为 External。登记失败不扩展白名单，也不消耗 key；但执行引擎仍需按录制错误规则使 session 失效。
+
+`validate(range)` / `validate_buffer(&BufferSlice)` 检查完整范围，所有错误均为零提交：
+
+| 访问来源 | 授权条件 |
+| --- | --- |
+| 本次 RecordingId 的切片 | 同 Region，完整包含于一次已登记图分配 |
+| 其他 RecordingId 的切片 | UnboundAddress，不能借用本次图或 External 的许可 |
+| 普通无标签切片 | 同 Region，完整包含于一个已声明 External 范围 |
+| 跨 context / offset + len 溢出 | ForeignContext / InvalidArgument |
+
+例如，External 声明是 Region R 的 `[100, 200)`：访问 `[120, 180)` 允许，访问 `[180, 220)` 拒绝，虽然后者的起始位置在声明内。第一版不把多个声明拼成更大的授权范围；`[100, 150)` 与 `[150, 200)` 不能共同授权一次 `[120, 180)` 访问，需要显式声明完整父范围。这也防止一个访问跨越两个独立的图分配。
+
+零长度切片仍按身份和来源检查，允许处于已授权范围的末尾，不因“没有字节”允许任意 Region。零长度 External 可以声明，但只授权同位置的零长度访问；图 alloc 仍要求正长度。NullPointer 是显式无 buffer 访问的参数，不进入这项检查。
+
+执行引擎需要在记录/原生提交任何命令前，对 copy/fill、KernelArg::Buffer、CommandResources.accesses 中所有直接及间接目标执行检查；空指针与 scalar 使用各自的参数类别。用 RecordingLifecycle::apply/invalidate 保留首次校验错误，随后 end/abort 清理；不能在校验失败后继续编码。实际 ExternalBinding/BufferSlice owner、layout 指纹及 prepared state 由录制实现另行保活，本 helper 不保留它们。
+
+这项检查不查询 RegionState 或映射，也不解析 kernel 实际访问、显存指针表或 AccessMode 冲突。普通 Region::slice 不携带图身份；调用方仍可构造 pool backing 的原始别名，执行引擎和调用方必须遵守已有 unsafe 的池别名与同步契约。标签匹配不证明 session 仍有效，end/abort 后应丢弃此元数据。
+
+测试覆盖完整范围、非零 backing offset、登记边界/重叠、重复 key、不合并相邻声明、空范围、算术极值、RegionId 更换、跨 context/session、GraphOwned 冒充 External，以及校验失败触发生命周期清理。公共 Stream 与 RecordingBackend 尚未自动使用这些检查。

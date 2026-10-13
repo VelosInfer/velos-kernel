@@ -4,7 +4,7 @@
 //!
 //! Public handles currently forward operations to these traits. Shared helpers
 //! supply binding validation, static layout, recording lifecycle transitions,
-//! pool coordination metadata and final recording dependency checks. Submission
+//! pool coordination metadata, final recording dependency and address-range checks. Submission
 //! locking, full context validation, native stream/recording integration, event
 //! recycling and capture/replay are **not implemented yet**. Implementations must
 //! supply the complete contract;
@@ -228,6 +228,8 @@ pub unsafe trait GraphPoolBackend: BackendResource + Send + Sync + 'static {
 /// callbacks and the resource-owning guard still perform native/pool/stream cleanup.
 /// graph::RecordingDependencies tracks runtime-visible stream tails and final joins;
 /// recorded event implementations retain its immutable RecordingPoint privately.
+/// graph::RecordingAddressSpace checks complete declared ranges and recording
+/// provenance; the engine still retains owners and checks live mappings/resources.
 /// A cleanup failure must be handled even when end preserves an earlier error.
 pub unsafe trait RecordingBackend: BackendResource + 'static {
     /// Session identity.

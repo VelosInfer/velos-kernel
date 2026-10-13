@@ -11,12 +11,14 @@ use crate::identity::{ContextId, RecordingId, RegionId, StreamId};
 use crate::memory::BufferSlice;
 use crate::stream::Stream;
 
+mod addresses;
 mod bindings;
 mod dependencies;
 mod layout;
 mod lifecycle;
 mod pool;
 
+pub use addresses::{RecordingAddressSpace, RecordingRange};
 pub use bindings::{validate_binding_fingerprints, validate_external_bindings};
 pub use dependencies::{RecordingDependencies, RecordingPoint};
 pub use layout::GraphMemoryPlanner;
