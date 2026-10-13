@@ -48,12 +48,7 @@ pub(crate) fn raw_stream(
 // these helpers under the featureless skeleton would be dead code.
 
 /// One operand as the validators see it: descriptor + location.
-#[cfg(any(
-    feature = "flashinfer",
-    feature = "nccl",
-    feature = "velos_kernels",
-    feature = "native-kernels"
-))]
+#[cfg(any(feature = "flashinfer", feature = "nccl", feature = "velos_kernels"))]
 pub(crate) struct Operand<'t> {
     pub(crate) desc: &'t hal_api::tensor::TensorDesc,
     pub(crate) device: DeviceId,
@@ -65,12 +60,7 @@ pub(crate) struct Operand<'t> {
 /// operand sets the expectation). Whether that dtype is *supported* is decided
 /// downstream — the FFI shim returns `UnsupportedConfig` when the archive
 /// carries no instantiation for it.
-#[cfg(any(
-    feature = "flashinfer",
-    feature = "nccl",
-    feature = "velos_kernels",
-    feature = "native-kernels"
-))]
+#[cfg(any(feature = "flashinfer", feature = "nccl", feature = "velos_kernels"))]
 pub(crate) fn check_operands(
     op: &'static str,
     expected_device: DeviceId,

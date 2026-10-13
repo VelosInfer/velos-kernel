@@ -13,7 +13,7 @@
 //! Run it on a Hopper host:
 //!
 //! ```text
-//! cargo bench -p velos-kernel --features native-kernels --bench gated_delta
+//! cargo bench -p velos-kernel --features velos_kernels --bench gated_delta
 //! ```
 
 use std::sync::Arc;

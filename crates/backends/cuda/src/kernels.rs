@@ -1,10 +1,11 @@
-//! Rust side of the hand-written CUDA kernel FFI — the C symbols in the `csrc/`
+//! Rust side of the hand-written Velos CUDA kernel FFI — the C symbols in the `csrc/`
 //! translation units and thin, `Result`-returning wrappers over them.
 //!
-//! Compiled only under the `native-kernels` feature, which is exactly when
-//! `build.rs` links the offline-nvcc-compiled `libvelos_gdn_kernels.a` that
+//! Compiled only under the `velos_kernels` feature, which is exactly when
+//! `build.rs` links the offline-nvcc-compiled `libvelos_kernels.a` that
 //! provides these symbols. It contains the gated delta rule (`LinearAttention`)
-//! prefill and decode kernels; their `.cu` header documents their scope, and
+//! prefill/decode kernels alongside the other custom kernels; their `.cu` header
+//! documents their scope, and
 //! the declarations below mirror their argument order.
 //!
 //! The C ABI returns a `cudaError_t` as `int`, with one negative sentinel the

@@ -3,10 +3,9 @@
 // Qwen3.5-MoE model.
 //
 // This file is the counterpart of `flashinfer_ffi.cu`: it is compiled offline by
-// `scripts/build_cuda_kernels.sh` and linked as a static library behind the
-// `native-kernels` feature. The GDN implementation needs only the CUDA toolkit;
-// it has no Python, DSL, or JIT dependency. Its separate translation unit and
-// artifact let it build independently of the FlashInfer submodule.
+// `scripts/build_velos_kernels.sh` alongside the other custom kernels into
+// `libvelos_kernels.a` under the `velos_kernels` feature. It needs only the CUDA
+// toolkit, with no Python, DSL, JIT, or vendor submodule dependency.
 //
 // # The recurrence (one token, one state head)
 //

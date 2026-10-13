@@ -73,8 +73,9 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 ///
 /// - `Attention` under `flashinfer` (paged-prefill full-attention);
 /// - `Norm` under `flashinfer` (RMSNorm / GemmaRMSNorm wrap FlashInfer's norm);
-/// - `Elementwise` under `velos_kernels` — our own hand-written vectorised add,
-///   which lives in its own archive rather than FlashInfer's;
+/// - `Elementwise`/`Transform`/`Quant`/`LinearAttention` under `velos_kernels` —
+///   all of our hand-written CUDA kernels, linked from one archive rather than
+///   FlashInfer's;
 /// - `Matmul` under `deepgemm` (m-grouped FP8 GEMM);
 /// - `Collective` under `nccl` (`all_reduce`), which is also the only build that
 ///   returns a [`CommProvider`](hal_api::ops::collective::CommProvider) from
@@ -106,8 +107,8 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
         layout_requirements.push((OpGroup::Position, LayoutRequirement::Contiguous));
     }
     if cfg!(feature = "velos_kernels") {
-        // Our own hand-written vectorised add (its own archive, independent of
-        // flashinfer); it assumes contiguous rows.
+        // Our own hand-written kernels (one archive, independent of flashinfer).
+        // The elementwise path assumes contiguous rows.
         op_groups.push(OpGroup::Elementwise);
         layout_requirements.push((OpGroup::Elementwise, LayoutRequirement::Contiguous));
         // `materialize` (same archive) is the one op that *consumes* a strided
@@ -118,6 +119,9 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
         // into FP8 e4m3 block-scale; a strided view is `materialize`d first.
         op_groups.push(OpGroup::Quant);
         layout_requirements.push((OpGroup::Quant, LayoutRequirement::Contiguous));
+        // GDN prefill and decode share this archive and require contiguous data.
+        op_groups.push(OpGroup::LinearAttention);
+        layout_requirements.push((OpGroup::LinearAttention, LayoutRequirement::Contiguous));
     }
     if cfg!(feature = "cuda") {
         // The float `gemm` (cuBLAS) is available on any `cuda` build; the FP8
@@ -130,11 +134,6 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
     if cfg!(feature = "nccl") {
         op_groups.push(OpGroup::Collective);
     }
-    if cfg!(feature = "native-kernels") {
-        op_groups.push(OpGroup::LinearAttention);
-        layout_requirements.push((OpGroup::LinearAttention, LayoutRequirement::Contiguous));
-    }
-
     let mut storage_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
     let mut compute_dtypes = vec![DType::F32, DType::F16, DType::Bf16];
     let mut quant_schemes = Vec::new();

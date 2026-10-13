@@ -3,12 +3,12 @@
 //! # Where the kernels come from
 //!
 //! The hand-written CUDA kernels in `csrc/gated_delta.cu` are compiled offline
-//! into `libvelos_gdn_kernels.a` and linked under `native-kernels`. The Rust
+//! into `libvelos_kernels.a` and linked under `velos_kernels`. The Rust
 //! launch sites call their C ABI directly, with no Python, DSL, or runtime JIT.
 //! Decode advances one token per batch row; prefill scans each ragged sequence
 //! in token order. Both split independent state heads and `v` rows across CTAs.
 //!
-//! Without `native-kernels` these entry points are [`Unsupported`] stubs, and
+//! Without `velos_kernels` these entry points are [`Unsupported`] stubs, and
 //! `context.rs` drops [`OpGroup::LinearAttention`] from its capability report.
 //!
 //! Prefill advances a sequence one token at a time. [`v_blocks_for`] recovers
@@ -28,17 +28,17 @@ use hal_api::stream::{LaunchCtx, LaunchInfo};
 
 use super::CudaKernels;
 // The shared validation is compiled only with the kernels that use it.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 use super::{Operand, check_operands};
 
 // Only the `Unsupported` stubs name the backend; with the kernels linked in, both
 // entry points end in a real launch instead.
-#[cfg(not(feature = "native-kernels"))]
+#[cfg(not(feature = "velos_kernels"))]
 use crate::BACKEND_NAME;
 
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 use hal_api::dtype::DType;
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 use hal_api::tensor::TensorDesc;
 
 // ── argument validation ────────────────────────────────────────────────────
@@ -54,7 +54,7 @@ use hal_api::tensor::TensorDesc;
 // Everything else is unreachable from here.
 
 /// Exact-shape check against a small expected extent list.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn expect_shape(op: &'static str, name: &str, desc: &TensorDesc, want: &[usize]) -> Result<()> {
     let got = &desc.shape.dims[..desc.shape.rank as usize];
     if got != want {
@@ -70,7 +70,7 @@ fn expect_shape(op: &'static str, name: &str, desc: &TensorDesc, want: &[usize])
 /// Validates the head grouping (each count nonzero and dividing `HV`) and
 /// returns `HV` for the shared shape checks. The kernel divides by these, so an
 /// undivided count is a divide-by-zero on device, not merely a wrong answer.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn check_head_grouping(op: &'static str, shape: &GatedDeltaShape) -> Result<usize> {
     let hv = shape.num_state_heads() as usize;
     for (name, n) in [
@@ -89,7 +89,7 @@ fn check_head_grouping(op: &'static str, shape: &GatedDeltaShape) -> Result<usiz
 }
 
 /// Bounds-checks the per-row slot indices against the pool.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> {
     for &slot in slots {
         if slot < 0 || slot as usize >= pool_size {
@@ -115,7 +115,7 @@ fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> 
 ///
 /// Callers must have run [`check_slots`] first: this indexes the pool with the
 /// slot, so it assumes the bounds are already established.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn check_distinct_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> {
     let mut seen = vec![false; pool_size];
     for &slot in slots {
@@ -140,7 +140,7 @@ fn check_distinct_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Re
 ///
 /// Checked against the host copy, which is why the trait carries both: the kernel
 /// dereferences the device one, so the two must agree.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn check_cu_seqlens(
     op: &'static str,
     ragged: &GatedDeltaRagged<'_>,
@@ -183,11 +183,11 @@ fn check_cu_seqlens(
 /// measured curve flattens: below it a starved launch stays starved, above it the
 /// split starts reaching batches that were already filling the device and costs
 /// them more in redundant traffic than it returns in parallelism.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 const TARGET_BLOCKS_PER_SM: u32 = 4;
 
 /// Fewest `v` rows a block may be left owning.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 const MIN_ROWS_PER_BLOCK: u32 = 16;
 
 /// How many slices of `v` to carve the grid into.
@@ -208,7 +208,7 @@ const MIN_ROWS_PER_BLOCK: u32 = 16;
 /// fixing a constant is what gets both ends of that — as tuned, the starved cases
 /// gain their 5x and the saturated ones stay within a percent of their unsplit
 /// best.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn v_blocks_for(v_dim: u32, base_ctas: u32, compute_units: u32) -> u32 {
     if v_dim == 0 || base_ctas == 0 {
         return 1;
@@ -226,7 +226,7 @@ fn v_blocks_for(v_dim: u32, base_ctas: u32, compute_units: u32) -> u32 {
 ///
 /// Not an architectural constant, but where a measured trade turns over; see
 /// [`prefill_v_blocks_for`]. At `K = 128` and f32 state it is 48 rows.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 const PREFILL_SLAB_BUDGET_BYTES: u32 = 24 * 1024;
 
 /// Tokens a block must own before splitting `v` for residency can pay.
@@ -236,7 +236,7 @@ const PREFILL_SLAB_BUDGET_BYTES: u32 = 24 * 1024;
 /// the saving grows like `t - 1` while the cost grows like `t`, and below a few
 /// tokens the cost wins outright — measured, one token per sequence is 4% slower
 /// at 2 blocks and 11% slower at 3.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 const PREFILL_RESIDENCY_MIN_TOKENS: u32 = 4;
 
 /// How many slices of `v` a *prefill* launch should take.
@@ -268,7 +268,7 @@ const PREFILL_RESIDENCY_MIN_TOKENS: u32 = 4;
 /// save: it is why the residency split is held back until a block has
 /// [`PREFILL_RESIDENCY_MIN_TOKENS`] tokens to amortise the split over, and why
 /// the split there falls back to parallelism alone.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn prefill_v_blocks_for(
     k_dim: u32,
     v_dim: u32,
@@ -300,7 +300,7 @@ impl GatedDeltaOps for CudaKernels {
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         const OP: &str = "gated_delta_prefill";
-        #[cfg(feature = "native-kernels")]
+        #[cfg(feature = "velos_kernels")]
         {
             // q/k/v/out share one floating dtype; the gates and the pool are f32.
             check_operands(
@@ -401,7 +401,7 @@ impl GatedDeltaOps for CudaKernels {
             let variant = crate::kernels::gated_delta_prefill(OP, &args, stream)?;
             Ok(LaunchInfo::with_variant(variant))
         }
-        #[cfg(not(feature = "native-kernels"))]
+        #[cfg(not(feature = "velos_kernels"))]
         {
             let _ = (shape, ragged, data, state, opts, lc);
             Err(KernelError::Unsupported {
@@ -419,7 +419,7 @@ impl GatedDeltaOps for CudaKernels {
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         const OP: &str = "gated_delta_decode";
-        #[cfg(feature = "native-kernels")]
+        #[cfg(feature = "velos_kernels")]
         {
             // q/k/v/out share one floating dtype; the gates and the pool are f32.
             check_operands(
@@ -521,7 +521,7 @@ impl GatedDeltaOps for CudaKernels {
             let variant = crate::kernels::gated_delta_decode(OP, &args, stream)?;
             Ok(LaunchInfo::with_variant(variant))
         }
-        #[cfg(not(feature = "native-kernels"))]
+        #[cfg(not(feature = "velos_kernels"))]
         {
             let _ = (shape, data, state, lc);
             Err(KernelError::Unsupported {
@@ -532,7 +532,7 @@ impl GatedDeltaOps for CudaKernels {
     }
 }
 
-#[cfg(all(test, feature = "native-kernels"))]
+#[cfg(all(test, feature = "velos_kernels"))]
 mod tests {
     use super::{prefill_v_blocks_for, v_blocks_for};
 

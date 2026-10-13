@@ -14,14 +14,14 @@
 //! check fails a test.
 //!
 //! Expected outputs and recurrent states come from `CpuBackend`. With the
-//! `native-kernels` feature, the same inputs run on `CudaBackend` and its output
+//! `velos_kernels` feature, the same inputs run on `CudaBackend` and its output
 //! and state must match. The fixtures only generate inputs and stage tensors;
 //! they do not implement the gated delta recurrence.
 //!
 //! # Scope
 //!
 //! CPU contract, dtype dispatch and continuation tests run on a plain
-//! `cargo test`. CUDA comparisons run with `native-kernels` and compare both
+//! `cargo test`. CUDA comparisons run with `velos_kernels` and compare both
 //! output and recurrent state against the CPU backend.
 
 use std::marker::PhantomData;
@@ -47,15 +47,15 @@ use hal_api_cpu::CpuBackend;
 /// Tolerances per storage dtype. f32 can differ across backend operation order;
 /// narrow dtypes additionally round every operand and output row.
 const TOL_F32: f32 = 1e-5;
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 const TOL_F16: f32 = 2e-2;
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 const TOL_BF16: f32 = 1e-1;
 
 /// The operand dtypes the CPU backend registers variants for.
 const DTYPES: [DType; 3] = [DType::F32, DType::F16, DType::Bf16];
 
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 fn tol_of(dtype: DType) -> f32 {
     match dtype {
         DType::F16 => TOL_F16,
@@ -975,7 +975,7 @@ fn prefill_two_ragged_sequences() -> Result<()> {
     assert_eq!(want.info.variant, Some("scalar_f32"));
     let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
     assert_eq!(&want.pool[2 * slab..], &spec.pool_init[2 * slab..]);
-    #[cfg(feature = "native-kernels")]
+    #[cfg(feature = "velos_kernels")]
     cuda_equivalence::compare_prefill_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
     Ok(())
 }
@@ -1001,7 +1001,7 @@ fn prefill_chunked_continuation() -> Result<()> {
         &single.pool,
         TOL_F32,
     );
-    #[cfg(feature = "native-kernels")]
+    #[cfg(feature = "velos_kernels")]
     {
         let cuda = Env::with(hal_api_cuda::CudaBackend)?;
         let mut arena = Arena::new(&cuda.ctx);
@@ -1024,7 +1024,7 @@ fn decode_updates_state_in_place() -> Result<()> {
     let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
     assert_ne!(&want.pool[..3 * slab], &spec.pool_init[..3 * slab]);
     assert_eq!(&want.pool[3 * slab..], &spec.pool_init[3 * slab..]);
-    #[cfg(feature = "native-kernels")]
+    #[cfg(feature = "velos_kernels")]
     cuda_equivalence::compare_decode_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
     Ok(())
 }
@@ -1050,7 +1050,7 @@ fn prefill_then_decode_matches_single_pass() -> Result<()> {
         &single.pool,
         TOL_F32,
     );
-    #[cfg(feature = "native-kernels")]
+    #[cfg(feature = "velos_kernels")]
     {
         let cuda = Env::with(hal_api_cuda::CudaBackend)?;
         let mut arena = Arena::new(&cuda.ctx);
@@ -1085,7 +1085,7 @@ fn dtype_variants_match_backends() -> Result<()> {
             Some(variant_of(dtype)),
             "prefill {dtype:?}"
         );
-        #[cfg(feature = "native-kernels")]
+        #[cfg(feature = "velos_kernels")]
         cuda_equivalence::compare_prefill_to_cpu(&spec, &want, tol_of(dtype), tol_of(dtype))?;
 
         let spec = DecodeSpec::new(GVA, vec![0, 1], 2).rounded(dtype);
@@ -1095,7 +1095,7 @@ fn dtype_variants_match_backends() -> Result<()> {
             Some(variant_of(dtype)),
             "decode {dtype:?}"
         );
-        #[cfg(feature = "native-kernels")]
+        #[cfg(feature = "velos_kernels")]
         cuda_equivalence::compare_decode_to_cpu(&spec, &want, tol_of(dtype), tol_of(dtype))?;
     }
     Ok(())
@@ -1145,7 +1145,7 @@ fn degenerate_batches_do_not_panic() -> Result<()> {
         &nonempty.out,
         TOL_F32,
     );
-    #[cfg(feature = "native-kernels")]
+    #[cfg(feature = "velos_kernels")]
     {
         let cuda = Env::with(hal_api_cuda::CudaBackend)?;
         let mut arena = Arena::new(&cuda.ctx);
@@ -1170,7 +1170,7 @@ fn degenerate_batches_do_not_panic() -> Result<()> {
     let want = run_decode(&cpu, &mut arena, &spec)?;
     assert!(want.out.is_empty());
     assert_eq!(want.pool, spec.pool_init);
-    #[cfg(feature = "native-kernels")]
+    #[cfg(feature = "velos_kernels")]
     cuda_equivalence::compare_decode_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
     Ok(())
 }
@@ -1568,8 +1568,8 @@ fn trace_reports_both_ops() -> Result<()> {
 // GPU-side oracle would instead be testing a third implementation against the
 // first two.
 //
-// Gated on `native-kernels`, since it needs both a GPU host and the
-// nvcc-compiled archive: run `cargo test --features native-kernels` on a Hopper
+// Gated on `velos_kernels`, since it needs both a GPU host and the
+// nvcc-compiled archive: run `cargo test --features velos_kernels` on a Hopper
 // box. Without the feature the module is empty, so a plain `--workspace` run
 // compiles it away.
 //
@@ -1577,7 +1577,7 @@ fn trace_reports_both_ops() -> Result<()> {
 // own slot. That is what the engine does — a slot is bound to a request for its
 // lifetime — and it is also what the kernels require; see
 // `decode_rejects_a_slot_used_by_two_rows` and its prefill twin.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 mod cuda_equivalence {
     use super::*;
     use hal_api_cuda::CudaBackend;

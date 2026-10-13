@@ -34,7 +34,7 @@ fn addr(p: DevicePtr) -> u64 {
 
 /// Recovers this backend's raw stream from a launch context for native kernel
 /// launchers that take a bare `CUstream`.
-#[cfg(feature = "native-kernels")]
+#[cfg(feature = "velos_kernels")]
 pub(crate) fn raw_stream(
     op: &'static str,
     lc: &hal_api::stream::LaunchCtx<'_>,

@@ -584,7 +584,7 @@
 
 <div class="step" data-code="06">
   <div class="step-head"><span class="step-n">06</span><p class="step-title">CUDA 后端：先 stub，后内核</p></div>
-  <code class="step-where">ops/gated_delta.rs（stub）→ csrc/*.cu + src/kernels.rs + scripts/build_cuda_kernels.sh</code>
+  <code class="step-where">ops/gated_delta.rs（stub）→ csrc/*.cu + src/kernels.rs + scripts/build_velos_kernels.sh</code>
   <p>
     先把入口写成返回 <code>Unsupported</code> 的桩。它让 <code>Kernels</code> 的 supertrait 得到满足、
     workspace 始终可构建，同时诚实地表示「还没实现」。
@@ -593,8 +593,8 @@
   <ul class="plain">
     <li><b>内核</b> — <code>csrc/&lt;op&gt;.cu</code>，一个 C ABI 符号，返回 <code>cudaError_t</code> 作为 <code>int</code>，负数做哨兵值。</li>
     <li><b>FFI</b> — <code>src/kernels.rs</code>，声明 + 把 <code>int</code> 状态映射成带类型的 <code>KernelError</code>。</li>
-    <li><b>构建</b> — <code>scripts/build_cuda_kernels.sh</code>，nvcc 离线编译成 <code>.a</code> 并缓存。</li>
-    <li><b>feature</b> — <code>native-kernels</code>，与 <code>cuda</code> 分开。</li>
+    <li><b>构建</b> — <code>scripts/build_velos_kernels.sh</code>，nvcc 离线编译成 <code>.a</code> 并缓存。</li>
+    <li><b>feature</b> — <code>velos_kernels</code>，与 <code>cuda</code> 分开。</li>
   </ul>
   <p class="why">
     <b>为什么 nvcc 在构建脚本里而不是 build.rs：</b><code>cargo build</code> 绝不该悄悄触发几分钟的 CUDA 编译，
@@ -743,7 +743,7 @@
   <div class="pit-head">feature-gate 的 import 也要 gate</div>
   <span class="pit-tag">只在默认配置下编译失败</span>
   <p>
-    共享的校验函数是 <code>#[cfg(feature = "native-kernels")]</code> 的，
+    共享的校验函数是 <code>#[cfg(feature = "velos_kernels")]</code> 的，
     但 <code>use</code> 语句没有 gate。带 feature 构建一切正常，<b>默认配置编译失败</b>。
   </p>
   <p>两种配置都要跑。这不是多余的谨慎——这次它真的抓到了一个只在一种配置下存在的错误。</p>
@@ -753,7 +753,7 @@
 <h2>交付前的检查单</h2>
 
 <ul class="check">
-  <li><b>两种 feature 配置都跑测试</b> —— 默认配置一遍，带 <code>native-kernels</code> 一遍</li>
+  <li><b>两种 feature 配置都跑测试</b> —— 默认配置一遍，带 <code>velos_kernels</code> 一遍</li>
   <li><b>构建脚本的 exit code 显式检查</b> —— 不要从输出末尾推断成功</li>
   <li><b>clippy 在改动的 crate 上 0 命中</b> —— 两种配置各查一次</li>
   <li><b>能力上报与实际实现一致</b> —— 两个入口都能跑，才上报那个 group</li>

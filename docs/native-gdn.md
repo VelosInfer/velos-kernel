@@ -2,18 +2,19 @@
 
 The CPU backend implements the gated delta rule in Rust. The CUDA backend
 implements prefill and decode in `crates/backends/cuda/csrc/gated_delta.cu`,
-compiled offline with nvcc and linked under the `native-kernels` feature:
+compiled offline with nvcc and linked under the `velos_kernels` feature:
 
 ```text
 HAL tensors and CUDA stream
         -> Rust validation and launch arguments
-        -> C ABI in libvelos_gdn_kernels.a
+        -> C ABI in libvelos_kernels.a
         -> native CUDA kernel
 ```
 
 Building and running these operators requires no Python, PyO3, PyTorch,
-CuTe DSL, or runtime kernel compilation. The native archive builds from
-repository sources and the CUDA toolkit, independently of vendor submodules.
+CuTe DSL, or runtime kernel compilation. The shared Velos archive builds from
+repository sources and the CUDA toolkit, together with the other hand-written
+Velos kernels, independently of vendor submodules.
 
 ## Operator contract
 
@@ -46,10 +47,10 @@ to reach higher throughput.
 On `H20Node04` in `ycy_velos_h20`:
 
 ```bash
-./scripts/build_cuda_kernels.sh sm90
+./scripts/build_velos_kernels.sh sm90
 cargo test --locked --workspace
 cargo test --locked -p velos-kernel \
-  --features native-kernels \
+  --features velos_kernels \
   --test gated_delta
 ```
 
@@ -65,7 +66,7 @@ from scratch in an isolated source directory without vendor submodules.
 `python` and `python3` were replaced on PATH by commands that fail if invoked.
 
 - Default workspace: 102 tests passed.
-- Workspace with `native-kernels`: 112 tests passed, including all 25 GDN
+- Workspace with `velos_kernels`: 112 tests passed, including all 25 GDN
   integration tests.
 - Plain `cuda` backend compile check passed.
 - The workspace Cargo dependency tree, including all optional features, has

@@ -24,8 +24,8 @@ repository.workspace = true
 hal_api = { path = "crates/hal_api" }
 # The CUDA backend is only needed by the GPU tests and only when they run, so it
 # is an optional dependency. Which kernel archive it links is chosen per root
-# feature below (flashinfer / deepgemm forward into the matching backend
-# feature) rather than pinned here, so enabling one never drags in the other's
+# feature below (velos_kernels / flashinfer / deepgemm forward into the matching
+# backend feature) rather than pinned here, so enabling one never drags in the other's
 # offline archive. With every such feature off (the default), it is not compiled
 # at all, so a plain `cargo build` never touches nvcc or a prebuilt archive.
 hal_api_cuda = { path = "crates/backends/cuda", optional = true }
@@ -50,12 +50,11 @@ flashinfer = ["dep:hal_api_cuda", "hal_api_cuda/flashinfer"]
 velos_kernels = ["dep:hal_api_cuda", "hal_api_cuda/velos_kernels"]
 deepgemm = ["dep:hal_api_cuda", "hal_api_cuda/deepgemm"]
 nccl = ["dep:hal_api_cuda", "hal_api_cuda/nccl"]
-native-kernels = ["dep:hal_api_cuda", "hal_api_cuda/native-kernels"]
 
 [[bench]]
 name = "gated_delta"
 harness = false
-required-features = ["native-kernels"]
+required-features = ["velos_kernels"]
 
 [workspace.package]
 version = "0.0.1"
