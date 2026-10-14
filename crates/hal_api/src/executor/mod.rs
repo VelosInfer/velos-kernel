@@ -74,6 +74,7 @@
 mod attention_wrapper;
 mod collective_wrapper;
 mod elementwise_wrapper;
+mod gated_delta_wrapper;
 mod matmul_wrapper;
 mod norm_wrapper;
 mod position_wrapper;

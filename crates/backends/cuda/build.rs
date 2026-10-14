@@ -1,10 +1,10 @@
-//! Thin build script for the optional `flashinfer` and `deepgemm` features.
+//! Thin build script for the optional CUDA kernel archives and NCCL.
 //!
 //! The heavy nvcc compilation lives in `scripts/build_*.sh`, not here: a
 //! `cargo build` must never silently kick off a multi-minute CUDA compile, and
 //! CI / toolkit-less hosts must stay buildable. So this script only *links*
 //! prebuilt artifacts and, when one is absent, fails with an actionable message
-//! pointing at the relevant script. With both features off it does nothing.
+//! pointing at the relevant script. With these features off it does nothing.
 
 use std::path::PathBuf;
 
@@ -69,10 +69,10 @@ fn link_flashinfer() {
 /// Links the offline-compiled Velos hand-written kernels archive under the
 /// `velos_kernels` feature.
 ///
-/// Same offline-AOT model as flashinfer, but our own kernels
-/// (`csrc/velos_kernels.cu`, currently the vectorised elementwise add). It needs
-/// none of FlashInfer's include tree, so its build is a plain seconds-long nvcc
-/// compile — kept independent of the `flashinfer` feature on purpose.
+/// The archive contains all custom CUDA translation units in this repository:
+/// `csrc/velos_kernels.cu` and `csrc/gated_delta.cu`. It needs none of
+/// FlashInfer's include tree, so its build is a plain nvcc compile and remains
+/// independent of the `flashinfer` feature.
 fn link_velos_kernels() {
     if std::env::var_os("CARGO_FEATURE_VELOS_KERNELS").is_none() {
         return;

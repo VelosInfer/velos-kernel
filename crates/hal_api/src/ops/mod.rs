@@ -18,6 +18,7 @@
 pub mod attention;
 pub mod collective;
 pub mod elementwise;
+pub mod gated_delta;
 pub mod matmul;
 pub mod norm;
 pub mod position;

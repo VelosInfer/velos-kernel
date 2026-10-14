@@ -131,6 +131,11 @@ pub enum OpGroup {
     /// Fused attention over both contiguous and paged KV caches, plus the cache
     /// write and block-movement operations that share its layout.
     Attention,
+    /// Gated delta-rule linear attention (Gated DeltaNet): a recurrent
+    /// state-space alternative to softmax attention, carrying a per-head `V×K`
+    /// state that each token folds into with a gated delta update. See
+    /// [`GatedDeltaOps`](crate::ops::gated_delta::GatedDeltaOps).
+    LinearAttention,
     /// Logit post-processing and token sampling.
     Sampling,
     /// Quantize, dequantize, and quantized GEMM.

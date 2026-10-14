@@ -48,12 +48,13 @@ cuda = ["dep:cudarc"]
 # it pulls in cudart + libstdc++. Default builds never touch nvcc.
 flashinfer = ["cuda"]
 
-# Link our own hand-written CUDA kernels (currently the vectorised elementwise
-# `add`) via their FFI wrapper. Deliberately separate from `flashinfer`: these
-# are OUR kernels, in their own translation unit / archive
+# Link all of our hand-written CUDA kernels via their FFI wrappers. This archive
+# contains the vectorised elementwise/transform/quant kernels and the GDN
+# prefill/decode kernels. It is deliberately separate from `flashinfer`: these
+# are OUR kernels, in their own translation units / archive
 # (scripts/build_velos_kernels.sh -> libvelos_kernels.a), carrying none of
-# FlashInfer's include tree, so the build is a seconds-long plain nvcc compile.
-# Same offline-AOT / zero-toolkit-default rules as flashinfer.
+# FlashInfer's include tree, so its build is a plain nvcc compile. Same
+# offline-AOT / zero-toolkit-default rules as flashinfer.
 velos_kernels = ["cuda"]
 
 # Link the DeepGEMM SM90 grouped FP8 GEMM kernels via our FFI wrapper. Same

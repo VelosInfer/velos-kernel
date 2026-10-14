@@ -8,6 +8,7 @@
 mod attention;
 mod collective;
 mod elementwise;
+mod gated_delta;
 mod matmul;
 mod norm;
 mod position;
@@ -259,18 +260,25 @@ pub(crate) struct CudaKernels {
     /// otherwise).
     #[cfg(feature = "cuda")]
     pub(crate) ctx: std::sync::Arc<cudarc::driver::CudaContext>,
+    /// SM count captured at context creation for native GDN grid sizing.
+    #[allow(dead_code)]
+    pub(crate) compute_units: u32,
 }
 
 impl CudaKernels {
     #[cfg(feature = "cuda")]
-    pub(crate) fn new(device: DeviceId, ctx: std::sync::Arc<cudarc::driver::CudaContext>) -> Self {
-        Self { device, ctx }
+    pub(crate) fn new(
+        device: DeviceId,
+        ctx: std::sync::Arc<cudarc::driver::CudaContext>,
+        compute_units: u32,
+    ) -> Self {
+        Self { device, ctx, compute_units }
     }
 
     #[cfg(not(feature = "cuda"))]
     #[expect(dead_code, reason = "called by CudaCtx only under the `cuda` feature")]
     pub(crate) fn new(device: DeviceId) -> Self {
-        Self { device }
+        Self { device, compute_units: 0 }
     }
 }
 

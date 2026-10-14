@@ -19,9 +19,10 @@
 //! events — the parts that map cleanly onto cudarc's driver API. The operator
 //! groups layer on top behind their own features, each reported by
 //! [`DeviceContext::capabilities`] only when its kernel is actually linked in:
-//! `Attention`/`Norm` under `flashinfer`, `Elementwise` under `velos_kernels`
-//! (our own hand-written add), `Matmul` under `deepgemm`, `Collective` under
-//! `nccl`. A featureless `cuda` build honestly reports no op groups.
+//! `Attention`/`Norm`/`Position` under `flashinfer`,
+//! `Elementwise`/`Transform`/`Quant`/`LinearAttention` under `velos_kernels`,
+//! `Matmul` under `deepgemm`, and `Collective` under `nccl`. A featureless
+//! `cuda` build honestly reports no op groups.
 //!
 //! # What cudarc is here for
 //!
@@ -65,7 +66,7 @@
 //! ├── ffi/        raw extern "C" bindings, one file per kernel source,
 //! │   │           each gated on the feature that links its artifact
 //! │   ├── flashinfer.rs  attention + RMSNorm  (flashinfer feature)
-//! │   ├── velos_kernels.rs  our hand-written add (velos_kernels feature)
+//! │   ├── velos_kernels.rs  our hand-written CUDA ops (velos_kernels feature)
 //! │   ├── deepgemm.rs      grouped FP8 GEMM   (deepgemm feature)
 //! │   └── nccl.rs          collectives        (nccl feature)
 //! └── ops/        operator trait impls, one file per group; each calls into
@@ -73,6 +74,9 @@
 //! ```
 
 mod ops;
+
+#[cfg(feature = "velos_kernels")]
+mod kernels;
 
 // Raw FFI bindings, one submodule per external kernel source; each is gated on
 // the feature that links its artifact (see `ffi/mod.rs`).

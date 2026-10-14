@@ -88,6 +88,10 @@ pub use crate::ops::attention::{
     AttentionOps, AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape,
     PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedRagged, ShapeFingerprint,
 };
+pub use crate::ops::gated_delta::{
+    GatedDeltaDecodeData, GatedDeltaOps, GatedDeltaPrefillData, GatedDeltaPrefillOpts,
+    GatedDeltaRagged, GatedDeltaShape, GatedDeltaState,
+};
 pub use crate::ops::collective::{CollectiveOps, CommId, CommProvider, Communicator, ReduceOp};
 pub use crate::ops::elementwise::ElementwiseOps;
 pub use crate::ops::matmul::{GroupedForm, MatmulOps};

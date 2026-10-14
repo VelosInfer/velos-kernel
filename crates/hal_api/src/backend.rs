@@ -144,6 +144,7 @@ pub trait Kernels:
     + crate::ops::position::PositionOps
     + crate::ops::transform::TransformOps
     + crate::ops::quant::QuantOps
+    + crate::ops::gated_delta::GatedDeltaOps
     + Send
     + Sync
 {

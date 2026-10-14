@@ -84,6 +84,7 @@ fn capabilities() -> Capabilities {
             OpGroup::Position,
             OpGroup::Transform,
             OpGroup::Quant,
+            OpGroup::LinearAttention,
         ],
         // Inline execution: no concurrency features. `virtual_memory` is the
         // one feature this backend does offer — `vmem.rs` implements the
@@ -105,6 +106,7 @@ fn capabilities() -> Capabilities {
             // The activation quantizer packs a contiguous src; a strided view is
             // `materialize`d first (same division of labour as every non-Transform group).
             (OpGroup::Quant, LayoutRequirement::Contiguous),
+            (OpGroup::LinearAttention, LayoutRequirement::Contiguous),
         ],
     }
 }

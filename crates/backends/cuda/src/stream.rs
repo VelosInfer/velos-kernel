@@ -32,6 +32,23 @@ fn addr(p: DevicePtr) -> u64 {
     p.base + p.byte_offset as u64
 }
 
+/// Recovers this backend's raw stream from a launch context for native kernel
+/// launchers that take a bare `CUstream`.
+#[cfg(feature = "velos_kernels")]
+pub(crate) fn raw_stream(
+    op: &'static str,
+    lc: &hal_api::stream::LaunchCtx<'_>,
+) -> Result<sys::CUstream> {
+    lc.stream
+        .as_any()
+        .downcast_ref::<CudaStreamHandle>()
+        .map(CudaStreamHandle::raw)
+        .ok_or(KernelError::ForeignHandle {
+            op,
+            backend: BACKEND_NAME,
+        })
+}
+
 /// Polling gap while waiting on a deadline in [`Stream::synchronize_timeout`].
 const POLL_INTERVAL: Duration = Duration::from_micros(200);
 
