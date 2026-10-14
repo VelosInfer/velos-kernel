@@ -114,6 +114,20 @@ pub trait Stream: Send + Sync {
     /// ranges must not overlap.
     fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
 
+    /// Enqueues a copy of `len` bytes from device memory `src` into device
+    /// memory `dst`, both on this stream's device.
+    ///
+    /// The on-device counterpart of [`Stream::copy_h2d`] / [`Stream::copy_d2h`],
+    /// with the same stream-ordered semantics: it returns once submitted and
+    /// runs behind preceding work, so `dst` is only guaranteed to hold the
+    /// copied bytes (and `src` is only safe to overwrite) after a later
+    /// [`Stream::synchronize`] or a recorded [`Event`] completes. Both
+    /// endpoints must address at least `len` bytes of device memory on this
+    /// stream's device, and the two ranges must not overlap. No host memory
+    /// is involved, so nothing needs to be pinned. This is what lets the
+    /// engine snapshot a buffer that is about to be overwritten in place
+    /// (a rolling KV ring) without a round trip through the host.
+    fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
     /// Escape hatch for backend-specific downcasting, e.g. to hand a raw
     /// `cudaStream_t` to a vendor library the kernel layer does not wrap.
     fn as_any(&self) -> &dyn Any;

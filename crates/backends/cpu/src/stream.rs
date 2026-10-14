@@ -91,14 +91,18 @@ impl Stream for CpuStream {
     fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
         copy(dst, src, len)
     }
+    fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        copy(dst, src, len)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
 /// Both "device" and "host" memory are ordinary heap here (`alloc.rs` stores
-/// the virtual address in `DevicePtr::base`), so either copy direction is a
-/// plain, immediate `memcpy` — matching this backend's inline-completion model.
+/// the virtual address in `DevicePtr::base`), so every copy direction —
+/// host→device, device→host and device→device — is a plain, immediate
+/// `memcpy`, matching this backend's inline-completion model.
 fn copy(dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
     if len == 0 {
         return Ok(());
@@ -114,4 +118,59 @@ fn copy(dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use hal_api::device::{DeviceId, DeviceKind};
+    use hal_api::memory::{DeviceAllocator, MemoryKind};
+
+    use super::*;
+    use crate::alloc::CpuAllocator;
+
+    fn dev() -> DeviceId {
+        DeviceId { kind: DeviceKind::Cpu, index: 0 }
+    }
+
+    /// `copy_d2d` moves exactly `len` bytes between two device allocations
+    /// at arbitrary byte offsets, and leaves the bytes around the window
+    /// untouched — the property a KV snapshot copy relies on.
+    #[test]
+    fn copy_d2d_moves_exactly_the_window() {
+        let alloc = CpuAllocator::new(dev());
+        let stream = CpuStream::new(dev(), StreamPriority::Normal);
+        let src = alloc.allocate(64, 64, MemoryKind::Device).unwrap();
+        let dst = alloc.allocate(64, 64, MemoryKind::Device).unwrap();
+
+        // CPU "device" memory is plain heap, so the test can fill and read it
+        // through the raw pointer (the contract in `alloc.rs`).
+        let (sp, dp) = (src.ptr.base as *mut u8, dst.ptr.base as *mut u8);
+        unsafe {
+            for i in 0..64 {
+                sp.add(i).write(i as u8);
+                dp.add(i).write(0xEE);
+            }
+        }
+
+        // Copy src[8..24) into dst[32..48) via byte_offset-addressed endpoints.
+        let at = |a: &hal_api::memory::Allocation, off: usize| DevicePtr {
+            base: a.ptr.base,
+            byte_offset: off,
+        };
+        stream.copy_d2d(at(&dst, 32), at(&src, 8), 16).unwrap();
+
+        for i in 0..64usize {
+            let got = unsafe { dp.add(i).read() };
+            let want = if (32..48).contains(&i) { (i - 32 + 8) as u8 } else { 0xEE };
+            assert_eq!(got, want, "byte {i}");
+        }
+
+        // A zero-length copy is a harmless no-op.
+        stream.copy_d2d(at(&dst, 0), at(&src, 0), 0).unwrap();
+
+        unsafe {
+            alloc.deallocate(src).unwrap();
+            alloc.deallocate(dst).unwrap();
+        }
+    }
 }

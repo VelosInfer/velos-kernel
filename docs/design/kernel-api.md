@@ -401,6 +401,8 @@ pub trait Stream: Send + Sync {
     // 流序主机↔设备拷贝：两端都是 DevicePtr，主机侧应为 HostPinned
     fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
     fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
+    // 流序设备内拷贝：两端都是本流设备上的 DevicePtr，无需 pinned，不得重叠
+    fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -443,7 +445,7 @@ pub trait ComputePartition: Send + Sync {
 - `record_event` 返回新句柄而不是填充调用方给的对象：event 的分配方式各后端差别很大（很多会池化），交给后端决定。
 - `wait_event` 收到别的后端产的 event 时返回 `ForeignHandle`，实现上靠 `as_any` 向下转型。
 - `enqueue_host_callback` 的回调跑在后端自己的线程上，**不得阻塞、不得回头操作这个 stream**。它的用途只有"释放 engine 侧资源"（归还一个 KV block、完成一个请求 future）。
-- `copy_h2d` / `copy_d2h` 把主机↔设备拷贝也收进本层，engine 因此不必点名任何厂商 memcpy。两端都用 `DevicePtr`（主机侧应指向 `HostPinned` 分配），拷贝按字节、**流序**入队：与其它入队一样"提交即返回"，源/目标缓冲要活到之后的 `synchronize`（或事后记录的 `Event`）完成为止。同流拷贝与核函数天然串行，无需额外事件。
+- `copy_h2d` / `copy_d2h` 把主机↔设备拷贝也收进本层，engine 因此不必点名任何厂商 memcpy。两端都用 `DevicePtr`（主机侧应指向 `HostPinned` 分配），拷贝按字节、**流序**入队：与其它入队一样"提交即返回"，源/目标缓冲要活到之后的 `synchronize`（或事后记录的 `Event`）完成为止。同流拷贝与核函数天然串行，无需额外事件。`copy_d2d` 是设备内版本（两端都在本流设备上、不得重叠、无需 pinned），用于给"即将被原地覆写"的缓冲留快照（如滚动 KV ring），不必绕主机。
 - `as_any` 是逃生口：把裸 `cudaStream_t` 交给本层没有封装的厂商库。它的存在是承认抽象不可能完备，但用它的代码就绑定了具体后端。
 
 ### 4.7 `backend` —— 发现与句柄链
