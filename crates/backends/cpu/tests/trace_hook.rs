@@ -95,12 +95,9 @@ fn hook_reports_op_shapes_and_selected_variant() -> Result<()> {
         lifetime: PhantomData,
     };
 
-    // The variant is whatever `ops/norm.rs` registers first for (f32, 4).
-    let variant = if cfg!(target_arch = "aarch64") {
-        "neon_f32x4"
-    } else {
-        "scalar_f32"
-    };
+    // The variant is whatever `ops/norm.rs` registers first for f32: the scalar
+    // oracle, now that the arch-specific fast variant is gone.
+    let variant = "scalar_f32";
 
     let recorder = Arc::new(Recorder::default());
     let gate = exec.add_post_hook(recorder.clone());
