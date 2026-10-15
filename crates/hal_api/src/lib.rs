@@ -81,8 +81,8 @@ pub use crate::element::Element;
 pub use crate::error::{KernelError, Result};
 pub use crate::executor::{DryRun, Executor, HookGate, PinnedScratch, PreHook, PreparedAttn};
 pub use crate::memory::{
-    Allocation, DeviceAllocator, MemoryInfo, MemoryKind, PhysicalBlock, VirtualMemory,
-    VirtualRange, Workspace,
+    Allocation, DeviceAllocator, ImportedMemory, IpcMemHandle, IpcMemory, IpcScope, MemoryInfo,
+    MemoryKind, PhysicalBlock, VirtualMemory, VirtualRange, Workspace,
 };
 pub use crate::ops::attention::{
     AttentionOps, AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape,

@@ -91,6 +91,8 @@ mod error;
 #[cfg(feature = "cuda")]
 mod green;
 #[cfg(feature = "cuda")]
+mod ipc;
+#[cfg(feature = "cuda")]
 mod stream;
 #[cfg(feature = "cuda")]
 mod vmem;

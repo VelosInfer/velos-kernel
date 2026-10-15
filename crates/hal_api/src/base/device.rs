@@ -162,6 +162,10 @@ pub struct FeatureSet {
     /// engine uses to grow the KV cache without reallocating. See
     /// [`VirtualMemory`](crate::memory::VirtualMemory).
     pub virtual_memory: bool,
+    /// Device allocations can be exported to and mapped by other processes, so
+    /// a long-lived owner (a weight daemon) can keep memory resident across
+    /// worker restarts. See [`IpcMemory`](crate::memory::IpcMemory).
+    pub ipc_memory: bool,
     /// Compute units can be split into partitions that do not interfere, which
     /// the engine uses to co-locate prefill and decode. See
     /// [`ComputePartition`](crate::stream::ComputePartition).

@@ -7,13 +7,14 @@ use hal_api::backend::{DeviceContext, Kernels};
 use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGroup};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::{DeviceAllocator, VirtualMemory};
+use hal_api::memory::{DeviceAllocator, IpcMemory, VirtualMemory};
 use hal_api::ops::collective::CommProvider;
 use hal_api::quant::{QuantGranularity, QuantScheme, QuantSchemeSupport, ScaleLayout};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 use crate::alloc::CpuAllocator;
+use crate::ipc::CpuIpcMemory;
 use crate::ops::{CpuCommProvider, CpuKernels};
 use crate::stream::CpuStream;
 use crate::vmem::CpuVirtualMemory;
@@ -86,12 +87,15 @@ fn capabilities() -> Capabilities {
             OpGroup::Quant,
             OpGroup::LinearAttention,
         ],
-        // Inline execution: no concurrency features. `virtual_memory` is the
-        // one feature this backend does offer — `vmem.rs` implements the
-        // contract over the heap with nothing to probe, so the engine's
-        // growable-KV path runs here unchanged.
+        // Inline execution: no concurrency features. `virtual_memory` and
+        // `ipc_memory` are the ones this backend does offer, both with nothing
+        // to probe: `vmem.rs` implements the contract over the heap, so the
+        // engine's growable-KV path runs here unchanged, and `ipc.rs` shares
+        // handles within the process, so the weight-daemon protocol runs with
+        // the owner and the worker as threads.
         features: FeatureSet {
             virtual_memory: true,
+            ipc_memory: true,
             ..FeatureSet::default()
         },
         layout_requirements: vec![
@@ -121,6 +125,8 @@ pub(crate) struct CpuContext {
     /// Always present: `vmem.rs` needs no hardware support to probe, so unlike
     /// CUDA there is no `Option`.
     vmem: CpuVirtualMemory,
+    /// Always present, like `vmem`: `ipc.rs` needs no hardware support.
+    ipc: CpuIpcMemory,
     default_stream: Arc<dyn Stream>,
 }
 
@@ -134,6 +140,7 @@ impl CpuContext {
             kernels: CpuKernels::new(device),
             comm: CpuCommProvider::new(device),
             vmem: CpuVirtualMemory::new(device),
+            ipc: CpuIpcMemory::new(device),
             default_stream: Arc::new(CpuStream::new(device, StreamPriority::Normal)),
         })
     }
@@ -168,6 +175,10 @@ impl DeviceContext for CpuContext {
         // Always offered: `vmem.rs` implements the contract over the heap, so
         // the engine's growable-KV path is the same code here as on CUDA.
         Some(&self.vmem)
+    }
+    fn ipc_memory(&self) -> Option<&dyn IpcMemory> {
+        // Always offered: `ipc.rs` implements the contract within one process.
+        Some(&self.ipc)
     }
     fn root_partition(&self) -> Option<&dyn ComputePartition> {
         // Nothing to partition: this backend runs inline on the calling thread.

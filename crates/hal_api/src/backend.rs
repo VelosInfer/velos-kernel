@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use crate::device::{Capabilities, DeviceId, DeviceProperties};
 use crate::error::Result;
-use crate::memory::{DeviceAllocator, VirtualMemory};
+use crate::memory::{DeviceAllocator, IpcMemory, VirtualMemory};
 use crate::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 /// A vendor runtime that can drive zero or more devices.
@@ -95,6 +95,14 @@ pub trait DeviceContext: Send + Sync {
     /// [`FeatureSet::virtual_memory`](crate::device::FeatureSet::virtual_memory)
     /// is set.
     fn virtual_memory(&self) -> Option<&dyn VirtualMemory>;
+
+    /// Cross-process sharing of device allocations, when
+    /// [`FeatureSet::ipc_memory`](crate::device::FeatureSet::ipc_memory) is set.
+    ///
+    /// `None` by default, so a backend that cannot share memory needs no code.
+    fn ipc_memory(&self) -> Option<&dyn IpcMemory> {
+        None
+    }
 
     /// Compute-unit partitioning, when
     /// [`FeatureSet::compute_partitioning`](crate::device::FeatureSet::compute_partitioning)
