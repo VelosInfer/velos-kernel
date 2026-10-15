@@ -66,6 +66,9 @@ repository = "https://github.com/velos/velos-kernel"
 [workspace.dependencies]
 half = "2"
 thiserror = "2"
+# Raw POSIX syscalls (shm_open/mmap) for the CPU backend's cross-process IPC
+# memory; pinned exactly. Works on Linux and macOS.
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs", "mm", "shm", "param"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

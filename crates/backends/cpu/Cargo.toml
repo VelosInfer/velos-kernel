@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 hal_api = { path = "../../hal_api" }
+# shm_open / mmap for `IpcMemory` (src/shm.rs); the only dependency of this crate.
+rustix = { workspace = true }
 
 [lints]
 workspace = true

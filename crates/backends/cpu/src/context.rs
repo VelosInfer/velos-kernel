@@ -91,8 +91,8 @@ fn capabilities() -> Capabilities {
         // `ipc_memory` are the ones this backend does offer, both with nothing
         // to probe: `vmem.rs` implements the contract over the heap, so the
         // engine's growable-KV path runs here unchanged, and `ipc.rs` shares
-        // handles within the process, so the weight-daemon protocol runs with
-        // the owner and the worker as threads.
+        // Device memory between processes over POSIX shared memory, so the
+        // weight-daemon protocol runs with a real owner and worker process.
         features: FeatureSet {
             virtual_memory: true,
             ipc_memory: true,
@@ -177,7 +177,8 @@ impl DeviceContext for CpuContext {
         Some(&self.vmem)
     }
     fn ipc_memory(&self) -> Option<&dyn IpcMemory> {
-        // Always offered: `ipc.rs` implements the contract within one process.
+        // Always offered: `ipc.rs` shares Device memory between processes via
+        // POSIX shared memory.
         Some(&self.ipc)
     }
     fn root_partition(&self) -> Option<&dyn ComputePartition> {

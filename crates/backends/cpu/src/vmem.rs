@@ -143,7 +143,7 @@ impl VirtualMemory for CpuVirtualMemory {
         // of every later `map` unaligned addresses.
         let slab = self
             .alloc
-            .allocate(size, align.max(GRANULARITY), MemoryKind::Device)?;
+            .allocate_heap(size, align.max(GRANULARITY), MemoryKind::Device)?;
         let range = VirtualRange {
             ptr: slab.ptr,
             size,

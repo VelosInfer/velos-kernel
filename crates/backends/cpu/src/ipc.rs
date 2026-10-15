@@ -1,71 +1,63 @@
-//! CPU `IpcMemory`: handle sharing inside one process, with the contract checks.
+//! CPU `IpcMemory`: real cross-process sharing over POSIX shared memory.
 //!
 //! The trait exists so a long-lived owner (a weight daemon) can keep device
 //! memory across a worker's restart while the worker maps it again
-//! (`memory.rs` docs). Host memory has no cross-process mapping in `std`, and
-//! this backend takes no dependencies (see `vmem.rs`), so this implements the
-//! *contract* the way `ops/collective.rs` does for ranks: "processes" are
-//! threads of one process, which is enough to run the owner/worker protocol on a
-//! host with no GPU.
+//! (`memory.rs` docs). `MemoryKind::Device` allocations on this backend are
+//! named shared-memory blocks (`shm.rs`), so:
 //!
-//! - `export` records the allocation in a process-global table and returns a
-//!   handle naming it. The table is global, not per context, because the owner
-//!   and the importer open their own contexts, exactly as two processes would.
-//! - `import` resolves the handle and returns the same address. CUDA returns a
-//!   different one, so code that works here by comparing exporter and importer
-//!   pointers is already wrong there; do not rely on it.
-//! - `close` only drops the importer's claim; the owner's memory is untouched.
+//! - `export` looks the allocation up and returns a handle naming its block;
+//! - `import` opens that name and `mmap`s it. The importer gets its **own**
+//!   address, different from the owner's even inside one process, exactly as
+//!   with CUDA, so code must never exchange raw pointers;
+//! - `close` unmaps the importer's mapping and leaves the owner's memory alone.
 //!
-//! Two differences are not papered over. A handle exported by another process is
-//! refused (the handle carries the exporter's pid) rather than silently
-//! mapping nothing. And an import in the exporting process works here, whereas
-//! CUDA's legacy IPC is understood to refuse it, so a same-process round trip
-//! proves the protocol, not the driver. Nothing revokes an import when the
-//! owner deallocates — the allocator does not know about this table, so the
-//! "owner must outlive importers" rule stays the caller's to keep.
+//! Works between processes on the same host, on Linux and macOS. Nothing
+//! revokes an import when the owner deallocates: the importer's pages stay valid
+//! until it closes them, but the owner contract ("outlive your importers") is
+//! the caller's to keep, as on CUDA.
+//!
+//! Handle layout: the device index (`u32`, little endian), the allocation's
+//! offset inside its block (`u64`, little endian; non-zero only for alignments
+//! above a page), then the block name (ASCII, see `shm::is_valid_name`).
 //!
 //! Mirrors `crates/backends/cuda/src/ipc.rs` message-for-message where the
 //! checks coincide, so a failure reads the same on either backend.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
 use hal_api::memory::{Allocation, ImportedMemory, IpcMemHandle, IpcMemory, IpcScope, MemoryKind};
 use hal_api::tensor::DevicePtr;
+use rustix::io::Errno;
 
-/// Handle layout: the exporter's pid (`u32`, little endian) then the allocation
-/// base (`u64`, little endian). Fixed width so a malformed handle is rejected by
-/// length alone.
-const HANDLE_BYTES: usize = 12;
+use crate::shm;
 
-/// One exported allocation, keyed by its base address in [`table`].
-struct Exported {
-    device: DeviceId,
-    /// Imports currently open, so `close` can reject a close with no open.
-    imports: usize,
-}
-
-/// The process-global export table. Every [`CpuIpcMemory`] shares it, which is
-/// what stands in for the driver's cross-process handle namespace.
-fn table() -> MutexGuard<'static, HashMap<u64, Exported>> {
-    static TABLE: OnceLock<Mutex<HashMap<u64, Exported>>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        // Nothing inside a critical section can panic, so a poisoned lock only
-        // means an unwinding caller dropped the guard; the data is intact.
-        .unwrap_or_else(|e| e.into_inner())
-}
+/// Bytes of the device index, then the offset, at the front of a handle.
+const INDEX_BYTES: usize = 4;
+const HEADER_BYTES: usize = INDEX_BYTES + 8;
 
 pub(crate) struct CpuIpcMemory {
     device: DeviceId,
+    /// Open imports of this context: returned address -> (mapping start, mapped
+    /// length), so `close` can unmap and can reject a close that matches no
+    /// import.
+    imports: Mutex<HashMap<u64, (u64, usize)>>,
 }
 
 impl CpuIpcMemory {
     pub(crate) fn new(device: DeviceId) -> Self {
-        Self { device }
+        Self {
+            device,
+            imports: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn imports(&self) -> MutexGuard<'_, HashMap<u64, (u64, usize)>> {
+        // No critical section can panic; poison only means an unwinding caller
+        // dropped the guard, and the map is intact.
+        self.imports.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -75,8 +67,7 @@ impl IpcMemory for CpuIpcMemory {
     }
 
     fn scope(&self) -> IpcScope {
-        // The export table is process-global and a foreign pid is refused.
-        IpcScope::InProcess
+        IpcScope::CrossProcess
     }
 
     fn export(&self, alloc: &Allocation) -> Result<IpcMemHandle> {
@@ -96,67 +87,90 @@ impl IpcMemory for CpuIpcMemory {
                 detail: "export needs the allocation's base (byte_offset == 0)".into(),
             });
         }
+        let Some(block) = shm::lookup(alloc.ptr.base) else {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "allocation was not made by this backend's allocator".into(),
+            });
+        };
         // Exporting the same allocation twice yields the same handle, as the
-        // driver does; an existing entry keeps its open-import count.
-        table()
-            .entry(alloc.ptr.base)
-            .or_insert(Exported { device: self.device, imports: 0 });
-        let mut bytes = Vec::with_capacity(HANDLE_BYTES);
-        bytes.extend_from_slice(&std::process::id().to_le_bytes());
-        bytes.extend_from_slice(&alloc.ptr.base.to_le_bytes());
+        // driver does.
+        let mut bytes = Vec::with_capacity(HEADER_BYTES + block.name.len());
+        bytes.extend_from_slice(&self.device.index.to_le_bytes());
+        bytes.extend_from_slice(&(block.offset as u64).to_le_bytes());
+        bytes.extend_from_slice(block.name.as_bytes());
         Ok(IpcMemHandle(bytes))
     }
 
     unsafe fn import(&self, handle: &IpcMemHandle) -> Result<ImportedMemory> {
         const OP: &str = "ipc_import";
-        let bytes: [u8; HANDLE_BYTES] =
-            handle.0.as_slice().try_into().map_err(|_| KernelError::InvalidArgument {
-                op: OP,
-                detail: format!("cpu IPC handle is {HANDLE_BYTES} bytes, got {}", handle.0.len()),
-            })?;
-        let pid = u32::from_le_bytes(bytes[..4].try_into().expect("4-byte slice"));
-        let base = u64::from_le_bytes(bytes[4..].try_into().expect("8-byte slice"));
-        if pid != std::process::id() {
+        let malformed = || KernelError::InvalidArgument {
+            op: OP,
+            detail: format!("cpu IPC handle is malformed ({} bytes)", handle.0.len()),
+        };
+        let (header, name) = handle
+            .0
+            .split_first_chunk::<HEADER_BYTES>()
+            .ok_or_else(malformed)?;
+        let name = std::str::from_utf8(name)
+            .ok()
+            .filter(|n| shm::is_valid_name(n))
+            .ok_or_else(malformed)?;
+        let index = u32::from_le_bytes(header[..INDEX_BYTES].try_into().expect("4-byte slice"));
+        let offset = u64::from_le_bytes(header[INDEX_BYTES..].try_into().expect("8-byte slice"));
+        if index != self.device.index {
             return Err(KernelError::InvalidArgument {
                 op: OP,
                 detail: format!(
-                    "handle was exported by process {pid}; the cpu backend can only share \
-                     within one process"
+                    "handle was exported on {:?} index {index}, this context is {:?}",
+                    self.device.kind, self.device
                 ),
             });
         }
-        let mut table = table();
-        let Some(entry) = table.get_mut(&base) else {
-            return Err(KernelError::InvalidArgument {
+        let (map_base, len) = shm::import(name).map_err(|e| match e {
+            Errno::NOENT => KernelError::InvalidArgument {
                 op: OP,
                 detail: "handle does not name an exported allocation".into(),
-            });
-        };
-        if entry.device != self.device {
-            return Err(KernelError::InvalidArgument {
+            },
+            e => KernelError::Driver {
                 op: OP,
-                detail: format!(
-                    "handle was exported on {:?}, this context is {:?}",
-                    entry.device, self.device
-                ),
-            });
-        }
-        entry.imports += 1;
-        Ok(ImportedMemory { ptr: DevicePtr { base, byte_offset: 0 }, device: self.device })
+                code: i64::from(e.raw_os_error()),
+                message: e.to_string(),
+            },
+        })?;
+        let base = match usize::try_from(offset) {
+            Ok(off) if off < len => map_base + off as u64,
+            _ => {
+                // SAFETY: just mapped by `import` above, never handed out.
+                let _ = unsafe { shm::unmap(map_base, len) };
+                return Err(malformed());
+            }
+        };
+        self.imports().insert(base, (map_base, len));
+        Ok(ImportedMemory {
+            ptr: DevicePtr {
+                base,
+                byte_offset: 0,
+            },
+            device: self.device,
+        })
     }
 
     unsafe fn close(&self, mapping: ImportedMemory) -> Result<()> {
         const OP: &str = "ipc_close";
-        let mut table = table();
-        match table.get_mut(&mapping.ptr.base) {
-            Some(entry) if entry.device == self.device && entry.imports > 0 => {
-                entry.imports -= 1;
-                Ok(())
-            }
-            _ => Err(KernelError::InvalidArgument {
+        let (map_base, len) = (mapping.device == self.device)
+            .then(|| self.imports().remove(&mapping.ptr.base))
+            .flatten()
+            .ok_or_else(|| KernelError::InvalidArgument {
                 op: OP,
                 detail: "mapping is not an open import of this context".into(),
-            }),
-        }
+            })?;
+        // SAFETY: `map_base`/`len` are what `import` recorded, and removing the entry
+        // above makes this the only unmap of it.
+        unsafe { shm::unmap(map_base, len) }.map_err(|e| KernelError::Driver {
+            op: OP,
+            code: i64::from(e.raw_os_error()),
+            message: e.to_string(),
+        })
     }
 }

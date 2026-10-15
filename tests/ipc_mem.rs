@@ -7,16 +7,17 @@
 //!    and a visible GPU. It covers what both backends promise: the capability
 //!    flag matches the object, `export` rejects what it cannot cover, `import`
 //!    rejects malformed handles.
-//! 2. A real cross-process test (CUDA only). CUDA legacy IPC refuses to open a
-//!    handle in the exporting process, so the only honest check is a second
-//!    process: this test binary re-executes itself as the "worker", imports the
-//!    owner's allocation, verifies the owner's bytes, rewrites them, and exits.
-//!    The owner then reads the worker's writes, and a second worker repeats the
-//!    cycle against the same allocation (the worker-restart case that motivates
-//!    the feature).
+//! 2. A real cross-process test, on both backends (the CPU one over POSIX shared
+//!    memory, so it runs on Linux and macOS alike). CUDA legacy IPC refuses to
+//!    open a handle in the exporting process, so the only honest check is a
+//!    second process: this test binary re-executes itself as the "worker",
+//!    imports the owner's allocation, verifies the owner's bytes, rewrites them,
+//!    and exits. The owner then reads the worker's writes, and a second worker
+//!    repeats the cycle against the same allocation (the worker-restart case that
+//!    motivates the feature).
 //!
-//! The CPU round trip with its thread-as-process stand-in lives next to the
-//! backend in `crates/backends/cpu/tests/ipc.rs`.
+//! Single-process CPU checks live next to the backend in
+//! `crates/backends/cpu/tests/ipc.rs`.
 
 use std::sync::Arc;
 
@@ -138,13 +139,11 @@ fn contract_cuda() -> Result<()> {
     contract(&ctx, other.as_ref())
 }
 
-/// Real cross-process sharing over CUDA legacy IPC.
-#[cfg(feature = "cuda")]
+/// Real cross-process sharing: CUDA legacy IPC, and POSIX shared memory on CPU.
 mod cross_process {
     use std::process::Command;
 
     use hal_api::tensor::DevicePtr;
-    use hal_api_cuda::CudaBackend;
 
     use super::*;
 
@@ -154,6 +153,7 @@ mod cross_process {
 
     /// Environment the owner hands to the worker; unset in a normal test run.
     const ENV_HANDLE: &str = "VELOS_IPC_HANDLE";
+    const ENV_BACKEND: &str = "VELOS_IPC_BACKEND";
     const ENV_DEVICE: &str = "VELOS_IPC_DEVICE";
     const ENV_GENERATION: &str = "VELOS_IPC_GENERATION";
 
@@ -195,12 +195,28 @@ mod cross_process {
         Ok(unsafe { std::slice::from_raw_parts(stage.get().ptr.base as *const u8, len) }.to_vec())
     }
 
+    /// Opens device `index` of the named backend; `None` when the host has no
+    /// such device (a CUDA build on a machine without a GPU).
+    fn open_device(backend: &str, index: u32) -> Result<Option<(DeviceId, Arc<dyn DeviceContext>)>> {
+        let backend: Box<dyn KernelBackend> = match backend {
+            "cpu" => Box::new(CpuBackend),
+            #[cfg(feature = "cuda")]
+            "cuda" => Box::new(hal_api_cuda::CudaBackend),
+            other => panic!("backend `{other}` is not built into this test"),
+        };
+        let Some(device) = backend.devices()?.into_iter().find(|d| d.index == index) else {
+            return Ok(None);
+        };
+        Ok(Some((device, backend.open(device)?)))
+    }
+
     /// Runs this test binary again as the worker: `worker_main` below, selected
     /// by name, with the handle in its environment. Returns the worker's stderr.
-    fn run_worker(device: DeviceId, handle: &IpcMemHandle, generation: u8) -> String {
+    fn run_worker(backend: &str, device: DeviceId, handle: &IpcMemHandle, generation: u8) -> String {
         let out = Command::new(std::env::current_exe().expect("test binary path"))
             .args(["cross_process::worker_main", "--exact", "--nocapture", "--test-threads=1"])
             .env(ENV_HANDLE, hex(&handle.0))
+            .env(ENV_BACKEND, backend)
             .env(ENV_DEVICE, device.index.to_string())
             .env(ENV_GENERATION, generation.to_string())
             .output()
@@ -219,9 +235,8 @@ mod cross_process {
         let generation: u8 = std::env::var(ENV_GENERATION).unwrap().parse().unwrap();
         let handle = IpcMemHandle(unhex(&handle));
 
-        let backend = CudaBackend;
-        let device = *backend.devices()?.iter().find(|d| d.index == index).expect("device visible");
-        let ctx = backend.open(device)?;
+        let backend = std::env::var(ENV_BACKEND).unwrap();
+        let (_, ctx) = open_device(&backend, index)?.expect("device visible to the worker");
         // SAFETY: the handle was exported on this device by the owner process,
         // which keeps the allocation alive until this process has exited.
         let mapping = unsafe { ipc(&ctx).import(&handle) }?;
@@ -245,42 +260,48 @@ mod cross_process {
     /// The owner allocates and fills; one worker process verifies and rewrites
     /// it; a second worker, started after the first has exited, sees that
     /// rewrite. The allocation survives both workers, as a weight daemon's does.
-    #[test]
-    fn workers_share_the_owners_memory_across_restarts() -> Result<()> {
-        let backend = CudaBackend;
-        let Some(&device) = backend.devices()?.first() else {
-            eprintln!("[cuda] no CUDA device visible — skipping");
+    fn share_across_restarts(backend: &str) -> Result<()> {
+        let Some((device, owner)) = open_device(backend, 0)? else {
+            eprintln!("[{backend}] no device visible — skipping");
             return Ok(());
         };
-        let owner = backend.open(device)?;
         assert_eq!(ipc(&owner).scope(), hal_api::memory::IpcScope::CrossProcess);
 
         let buf = Owned::new(&owner, SIZE, MemoryKind::Device)?;
         upload(&owner, buf.get().ptr, &fill(0))?;
         let handle = ipc(&owner).export(&buf.get())?;
-        assert_eq!(handle.0.len(), 64);
         // Exporting again names the same allocation, with the same handle.
         assert_eq!(ipc(&owner).export(&buf.get())?, handle);
 
-        let log = run_worker(device, &handle, 0);
+        let log = run_worker(backend, device, &handle, 0);
         assert!(log.contains("worker: verified generation 0"), "worker did not run its body:\n{log}");
         // The first worker's writes are visible to the owner.
         assert!(download(&owner, buf.get().ptr, SIZE)? == fill(1), "owner did not see gen 1");
 
         // Restart: a new process maps the same handle and finds the new data.
-        let log = run_worker(device, &handle, 1);
+        let log = run_worker(backend, device, &handle, 1);
         assert!(log.contains("worker: verified generation 1"), "worker did not run its body:\n{log}");
         assert!(download(&owner, buf.get().ptr, SIZE)? == fill(2), "owner did not see gen 2");
         Ok(())
     }
 
+    #[test]
+    fn cpu_workers_share_the_owners_memory_across_restarts() -> Result<()> {
+        share_across_restarts("cpu")
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_workers_share_the_owners_memory_across_restarts() -> Result<()> {
+        share_across_restarts("cuda")
+    }
+
     /// A 64-byte handle the driver never issued must come back as an error, not
     /// a mapping.
+    #[cfg(feature = "cuda")]
     #[test]
     fn import_of_a_forged_handle_is_an_error() -> Result<()> {
-        let backend = CudaBackend;
-        let Some(&device) = backend.devices()?.first() else { return Ok(()) };
-        let ctx = backend.open(device)?;
+        let Some((_, ctx)) = open_device("cuda", 0)? else { return Ok(()) };
         // SAFETY: a forged handle is the misuse under test; the driver must refuse it.
         let r = unsafe { ipc(&ctx).import(&IpcMemHandle(vec![0xA5; 64])) };
         assert!(r.is_err(), "forged handle was accepted");
