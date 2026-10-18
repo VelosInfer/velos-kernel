@@ -9,13 +9,19 @@
 //! projections formed in-kernel for decode). `q`/`k`/`v`/`out` are generic over
 //! [`Element`] with f32 accumulation; the gates and the recurrent-state pool
 //! are always f32.
+//!
+//! The two companion ops ride along: [`causal_conv1d`](GatedDeltaOps::causal_conv1d)
+//! (storage-dtype rolling state, f32 accumulation) and
+//! [`gdn_gating`](GatedDeltaOps::gdn_gating), which reuses [`decode_gates`] so
+//! prefill and decode form identical gates.
 
 use hal_api::dtype::DType;
 use hal_api::element::Element;
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::gated_delta::{
-    GatedDeltaDecodeData, GatedDeltaOps, GatedDeltaPrefillData, GatedDeltaPrefillOpts,
-    GatedDeltaRagged, GatedDeltaShape, GatedDeltaState,
+    CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData, GatedDeltaOps,
+    GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
+    GatedDeltaState, GdnGatingData,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::TensorDesc;
@@ -111,6 +117,70 @@ const fn decode_variant<E: Element>(name: &'static str) -> Variant<GatedDeltaKey
         k.dtype == E::DTYPE
     }
     Variant { name, usable: usable::<E>, kernel: gated_delta_decode_scalar::<E> }
+}
+
+/// Raw operands for one causal-conv1d launch. `x`/`weight`/`out`/`pool` share
+/// the storage dtype the variant casts to; the index arrays are host copies.
+struct ConvArgs {
+    x: *const u8,
+    weight: *const u8,
+    out: *mut u8,
+    pool: *mut u8,
+    cu_seqlens: *const i32,
+    state_indices: *const i32,
+    num_sequences: usize,
+    channels: usize,
+    width: usize,
+    use_initial_state: bool,
+    silu: bool,
+}
+
+/// Raw operands for one gating launch: `a`/`b` in the storage dtype, the
+/// per-head parameters and both outputs f32.
+struct GatingArgs {
+    a: *const u8,
+    b: *const u8,
+    a_log: *const f32,
+    dt_bias: *const f32,
+    g: *mut f32,
+    beta: *mut f32,
+    rows: usize,
+    hv: usize,
+}
+
+type ConvFn = unsafe fn(&ConvArgs);
+type GatingFn = unsafe fn(&GatingArgs);
+
+static CAUSAL_CONV1D: VariantSet<GatedDeltaKey, ConvFn> = VariantSet {
+    op: "causal_conv1d",
+    candidates: &[
+        conv_variant::<f32>("scalar_f32"),
+        conv_variant::<hal_api::element::f16>("scalar_f16"),
+        conv_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+static GDN_GATING: VariantSet<GatedDeltaKey, GatingFn> = VariantSet {
+    op: "gdn_gating",
+    candidates: &[
+        gating_variant::<f32>("scalar_f32"),
+        gating_variant::<hal_api::element::f16>("scalar_f16"),
+        gating_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+const fn conv_variant<E: Element>(name: &'static str) -> Variant<GatedDeltaKey, ConvFn> {
+    fn usable<E: Element>(k: &GatedDeltaKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant { name, usable: usable::<E>, kernel: causal_conv1d_scalar::<E> }
+}
+
+const fn gating_variant<E: Element>(name: &'static str) -> Variant<GatedDeltaKey, GatingFn> {
+    fn usable<E: Element>(k: &GatedDeltaKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant { name, usable: usable::<E>, kernel: gdn_gating_scalar::<E> }
 }
 
 // ── per-token recurrence, shared by both entry points ────────────────────────
@@ -279,6 +349,77 @@ unsafe fn gated_delta_decode_scalar<E: Element>(a: &DecodeArgs) {
     }
 }
 
+/// Reference depthwise causal conv: per sequence and channel, a rolling window
+/// of the last `W − 1` inputs (seeded from the pool slot, or zeros) feeds taps
+/// `0..W−1`; tap `W − 1` takes the current token. f32 accumulation, one
+/// rounding at the store. The window is written back as the slot's new state —
+/// a zero-length sequence thus leaves it as seeded. The window only ever holds
+/// values that came from storage, so the write-back is exact.
+unsafe fn causal_conv1d_scalar<E: Element>(a: &ConvArgs) {
+    unsafe {
+        let x = a.x as *const E;
+        let w = a.weight as *const E;
+        let out = a.out as *mut E;
+        let pool = a.pool as *mut E;
+        let (c_n, wd) = (a.channels, a.width);
+        let wm1 = wd - 1;
+        let mut win = vec![0.0f32; wm1];
+
+        for seq in 0..a.num_sequences {
+            let t0 = *a.cu_seqlens.add(seq) as usize;
+            let t1 = *a.cu_seqlens.add(seq + 1) as usize;
+            let slot = *a.state_indices.add(seq) as usize;
+            for c in 0..c_n {
+                let st = pool.add((slot * c_n + c) * wm1);
+                for j in 0..wm1 {
+                    win[j] = if a.use_initial_state { (*st.add(j)).to_f32() } else { 0.0 };
+                }
+                let wrow = w.add(c * wd);
+                for t in t0..t1 {
+                    let xv = (*x.add(t * c_n + c)).to_f32();
+                    let mut acc = (*wrow.add(wm1)).to_f32() * xv;
+                    for j in 0..wm1 {
+                        acc += (*wrow.add(j)).to_f32() * win[j];
+                    }
+                    if a.silu {
+                        acc /= 1.0 + (-acc).exp();
+                    }
+                    *out.add(t * c_n + c) = E::from_f32(acc);
+                    if wm1 > 0 {
+                        win.rotate_left(1);
+                        win[wm1 - 1] = xv;
+                    }
+                }
+                for j in 0..wm1 {
+                    *st.add(j) = E::from_f32(win[j]);
+                }
+            }
+        }
+    }
+}
+
+/// Reference gating: [`decode_gates`] element-wise, so prefill's `g`/`beta`
+/// match what decode forms in-kernel bit for bit.
+unsafe fn gdn_gating_scalar<E: Element>(a: &GatingArgs) {
+    unsafe {
+        let ap = a.a as *const E;
+        let bp = a.b as *const E;
+        for r in 0..a.rows {
+            for h in 0..a.hv {
+                let i = r * a.hv + h;
+                let (g, beta) = decode_gates(
+                    (*ap.add(i)).to_f32(),
+                    (*bp.add(i)).to_f32(),
+                    *a.a_log.add(h),
+                    *a.dt_bias.add(h),
+                );
+                *a.g.add(i) = g;
+                *a.beta.add(i) = beta;
+            }
+        }
+    }
+}
+
 // ── shape / argument validation ───────────────────────────────────────────
 
 /// Exact-shape check against a small expected extent list.
@@ -324,6 +465,50 @@ fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Validates a ragged batch and its per-sequence slots: `cu_seqlens` has
+/// `num_sequences + 1` entries, is 0-based, non-decreasing and ends at
+/// `total_tokens` (the scans index rows with it, so an out-of-range value is
+/// unsafe); then one in-range slot per sequence. The ragged layout is checked
+/// before the slot array so a malformed one is reported as such regardless of
+/// the slots' shape.
+fn check_ragged(
+    op: &'static str,
+    ragged: &GatedDeltaRagged<'_>,
+    slots: &[i32],
+    pool_size: usize,
+) -> Result<()> {
+    let t = ragged.total_tokens as usize;
+    let ns = ragged.num_sequences as usize;
+    let cu = ragged.cu_seqlens_host;
+    if cu.len() != ns + 1 {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: format!("cu_seqlens_host len {} != num_sequences + 1 = {}", cu.len(), ns + 1),
+        });
+    }
+    if cu[0] != 0 || *cu.last().unwrap() as usize != t {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: "cu_seqlens must start at 0 and end at total_tokens".into(),
+        });
+    }
+    for w in cu.windows(2) {
+        if w[1] < w[0] || w[1] as usize > t {
+            return Err(KernelError::InvalidArgument {
+                op,
+                detail: "cu_seqlens must be non-decreasing and within total_tokens".into(),
+            });
+        }
+    }
+    if slots.len() != ns {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: format!("state_indices_host len {} != num_sequences {ns}", slots.len()),
+        });
+    }
+    check_slots(op, slots, pool_size)
 }
 
 impl GatedDeltaOps for CpuKernels {
@@ -385,46 +570,7 @@ impl GatedDeltaOps for CpuKernels {
         expect_shape(OP, "out", &data.out.desc, &[t, hv, vd])?;
         expect_shape(OP, "state pool", &state.pool.desc, &[ps, hv, vd, kd])?;
 
-        if ragged.cu_seqlens_host.len() != ns + 1 {
-            return Err(KernelError::InvalidArgument {
-                op: OP,
-                detail: format!(
-                    "cu_seqlens_host len {} != num_sequences + 1 = {}",
-                    ragged.cu_seqlens_host.len(),
-                    ns + 1
-                ),
-            });
-        }
-        // Boundaries must be 0-based, non-decreasing, and end at total_tokens —
-        // the scan indexes rows with them, so an out-of-range value is unsafe.
-        // Validated before the state-index length so a malformed ragged layout
-        // is reported as such regardless of the slot array's shape.
-        if ragged.cu_seqlens_host[0] != 0
-            || *ragged.cu_seqlens_host.last().unwrap() as usize != t
-        {
-            return Err(KernelError::InvalidArgument {
-                op: OP,
-                detail: "cu_seqlens must start at 0 and end at total_tokens".into(),
-            });
-        }
-        for w in ragged.cu_seqlens_host.windows(2) {
-            if w[1] < w[0] || w[1] as usize > t {
-                return Err(KernelError::InvalidArgument {
-                    op: OP,
-                    detail: "cu_seqlens must be non-decreasing and within total_tokens".into(),
-                });
-            }
-        }
-        if state.state_indices_host.len() != ns {
-            return Err(KernelError::InvalidArgument {
-                op: OP,
-                detail: format!(
-                    "state_indices_host len {} != num_sequences {ns}",
-                    state.state_indices_host.len()
-                ),
-            });
-        }
-        check_slots(OP, state.state_indices_host, ps)?;
+        check_ragged(OP, ragged, state.state_indices_host, ps)?;
 
         let variant = GATED_DELTA_PREFILL.select(&GatedDeltaKey { dtype: data.q.desc.dtype })?;
         let args = PrefillArgs {
@@ -538,6 +684,129 @@ impl GatedDeltaOps for CpuKernels {
             hv,
             k_dim: kd,
             v_dim: vd,
+        };
+        unsafe { (variant.kernel)(&args) };
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
+
+    fn causal_conv1d(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &CausalConv1dData<'_>,
+        state: CausalConv1dState<'_>,
+        opts: &CausalConv1dOpts,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "causal_conv1d";
+
+        check_operands(
+            OP,
+            self.device,
+            &[
+                Operand { desc: &data.x.desc, device: data.x.device },
+                Operand { desc: &data.weight.desc, device: data.weight.device },
+                Operand { desc: &data.out.desc, device: data.out.device },
+                Operand { desc: &state.pool.desc, device: state.pool.device },
+            ],
+        )?;
+        if data.weight.desc.shape.rank != 2 {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: "weight [C, W]".into(),
+                actual: format!("rank {}", data.weight.desc.shape.rank),
+            });
+        }
+        let (c, wd) = (data.weight.desc.shape.dims[0], data.weight.desc.shape.dims[1]);
+        if wd == 0 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "conv width W must be at least 1".into(),
+            });
+        }
+        let t = ragged.total_tokens as usize;
+        let ps = state.pool_size as usize;
+        expect_shape(OP, "x", &data.x.desc, &[t, c])?;
+        expect_shape(OP, "out", &data.out.desc, &[t, c])?;
+        expect_shape(OP, "conv state pool", &state.pool.desc, &[ps, c, wd - 1])?;
+        if t > 0 && data.out.ptr == data.x.ptr {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "out must not alias x".into(),
+            });
+        }
+        check_ragged(OP, ragged, state.state_indices_host, ps)?;
+
+        let variant = CAUSAL_CONV1D.select(&GatedDeltaKey { dtype: data.x.desc.dtype })?;
+        let args = ConvArgs {
+            x: host_ptr(data.x.ptr) as *const u8,
+            weight: host_ptr(data.weight.ptr) as *const u8,
+            out: host_ptr(data.out.ptr),
+            pool: host_ptr(state.pool.ptr),
+            cu_seqlens: ragged.cu_seqlens_host.as_ptr(),
+            state_indices: state.state_indices_host.as_ptr(),
+            num_sequences: ragged.num_sequences as usize,
+            channels: c,
+            width: wd,
+            use_initial_state: opts.use_initial_state,
+            silu: opts.silu,
+        };
+        unsafe { (variant.kernel)(&args) };
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
+
+    fn gdn_gating(&self, data: &GdnGatingData<'_>, _lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+        const OP: &str = "gdn_gating";
+
+        // a/b share the storage dtype; the parameters and outputs are f32.
+        check_operands(
+            OP,
+            self.device,
+            &[
+                Operand { desc: &data.a.desc, device: data.a.device },
+                Operand { desc: &data.b.desc, device: data.b.device },
+            ],
+        )?;
+        check_operands(
+            OP,
+            self.device,
+            &[
+                Operand { desc: &data.a_log.desc, device: data.a_log.device },
+                Operand { desc: &data.dt_bias.desc, device: data.dt_bias.device },
+                Operand { desc: &data.g.desc, device: data.g.device },
+                Operand { desc: &data.beta.desc, device: data.beta.device },
+            ],
+        )?;
+        if data.a_log.desc.dtype != DType::F32 {
+            return Err(KernelError::DTypeMismatch {
+                op: OP,
+                expected: DType::F32,
+                actual: data.a_log.desc.dtype,
+            });
+        }
+        if data.a.desc.shape.rank != 2 {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: "a [T, HV]".into(),
+                actual: format!("rank {}", data.a.desc.shape.rank),
+            });
+        }
+        let (rows, hv) = (data.a.desc.shape.dims[0], data.a.desc.shape.dims[1]);
+        expect_shape(OP, "b", &data.b.desc, &[rows, hv])?;
+        expect_shape(OP, "a_log", &data.a_log.desc, &[hv])?;
+        expect_shape(OP, "dt_bias", &data.dt_bias.desc, &[hv])?;
+        expect_shape(OP, "g", &data.g.desc, &[rows, hv])?;
+        expect_shape(OP, "beta", &data.beta.desc, &[rows, hv])?;
+
+        let variant = GDN_GATING.select(&GatedDeltaKey { dtype: data.a.desc.dtype })?;
+        let args = GatingArgs {
+            a: host_ptr(data.a.ptr) as *const u8,
+            b: host_ptr(data.b.ptr) as *const u8,
+            a_log: host_ptr(data.a_log.ptr) as *const f32,
+            dt_bias: host_ptr(data.dt_bias.ptr) as *const f32,
+            g: host_ptr(data.g.ptr) as *mut f32,
+            beta: host_ptr(data.beta.ptr) as *mut f32,
+            rows,
+            hv,
         };
         unsafe { (variant.kernel)(&args) };
         Ok(LaunchInfo::with_variant(variant.name))
@@ -790,4 +1059,143 @@ mod tests {
         check_decode::<bf16>(1e-1);
     }
 
+    /// Runs the registered conv variant for `E` over a ragged batch; returns
+    /// `(out, pool)`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_conv<E: Element>(
+        x: &[E], w: &[E], pool: &[E], cu: &[i32], slots: &[i32],
+        c: usize, wd: usize, use_init: bool, silu: bool,
+    ) -> (Vec<E>, Vec<E>) {
+        let t = *cu.last().unwrap() as usize;
+        let mut out = vec![E::from_f32(0.0); t * c];
+        let mut pool = pool.to_vec();
+        let args = ConvArgs {
+            x: x.as_ptr() as *const u8,
+            weight: w.as_ptr() as *const u8,
+            out: out.as_mut_ptr() as *mut u8,
+            pool: pool.as_mut_ptr() as *mut u8,
+            cu_seqlens: cu.as_ptr(),
+            state_indices: slots.as_ptr(),
+            num_sequences: cu.len() - 1,
+            channels: c,
+            width: wd,
+            use_initial_state: use_init,
+            silu,
+        };
+        let variant = CAUSAL_CONV1D.select(&GatedDeltaKey { dtype: E::DTYPE }).unwrap();
+        unsafe { (variant.kernel)(&args) };
+        (out, pool)
+    }
+
+    /// Independent f64 oracle: prepend the `W − 1` state columns (or zeros) to
+    /// each sequence, slide the full window, keep the last `W − 1` as state.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_conv<E: Element>(
+        x: &[E], w: &[E], pool: &[E], cu: &[i32], slots: &[i32],
+        c: usize, wd: usize, use_init: bool, silu: bool,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let t = *cu.last().unwrap() as usize;
+        let mut out = vec![0.0f64; t * c];
+        let mut pool: Vec<f64> = pool.iter().map(|v| v.to_f32() as f64).collect();
+        for (seq, b) in cu.windows(2).enumerate() {
+            let (t0, t1) = (b[0] as usize, b[1] as usize);
+            let slot = slots[seq] as usize;
+            for ch in 0..c {
+                let st = (slot * c + ch) * (wd - 1);
+                let mut xs: Vec<f64> = (0..wd - 1)
+                    .map(|j| if use_init { pool[st + j] } else { 0.0 })
+                    .collect();
+                xs.extend((t0..t1).map(|tok| x[tok * c + ch].to_f32() as f64));
+                for (i, tok) in (t0..t1).enumerate() {
+                    let mut acc: f64 =
+                        (0..wd).map(|j| w[ch * wd + j].to_f32() as f64 * xs[i + j]).sum();
+                    if silu {
+                        acc /= 1.0 + (-acc).exp();
+                    }
+                    out[tok * c + ch] = acc;
+                }
+                let tail = &xs[xs.len() - (wd - 1)..];
+                pool[st..st + wd - 1].copy_from_slice(tail);
+            }
+        }
+        (out, pool)
+    }
+
+    /// Conv against the oracle for one `E`: three sequences — one longer than
+    /// the window, one shorter than `W − 1` (its state reaches back into the
+    /// seed), one empty (state passes through) — with and without seed/SiLU.
+    /// Then a chunked continuation must reproduce the single pass bit for bit:
+    /// the window only holds stored values, so the split is exact.
+    fn check_conv<E: Element + std::fmt::Debug + PartialEq>(tol: f64) {
+        let (c, wd) = (3usize, 4usize);
+        let cu = [0i32, 6, 7, 7];
+        let slots = [2i32, 0, 1];
+        let t = 7usize;
+        let x = fill::<E>(t * c, 0.37, 0.2);
+        let w = fill::<E>(c * wd, 0.61, 0.4);
+        let seed = fill::<E>(3 * c * (wd - 1), 0.23, 0.9);
+
+        for &(use_init, silu) in &[(false, false), (true, false), (true, true)] {
+            let (got_out, got_pool) = run_conv(&x, &w, &seed, &cu, &slots, c, wd, use_init, silu);
+            let (exp_out, exp_pool) = ref_conv(&x, &w, &seed, &cu, &slots, c, wd, use_init, silu);
+            for (g, e) in got_out.iter().zip(&exp_out) {
+                assert!((g.to_f32() as f64 - e).abs() <= tol, "conv out: {g:?} vs {e}");
+            }
+            for (g, e) in got_pool.iter().zip(&exp_pool) {
+                assert_eq!(g.to_f32() as f64, *e, "conv state must be exact copies");
+            }
+        }
+
+        // Single pass over one 6-token sequence vs. chunks of 1, 2, 3 tokens.
+        let full = &x[..6 * c];
+        let (one_out, one_pool) = run_conv(full, &w, &seed, &[0, 6], &[1], c, wd, true, true);
+        let mut pool = seed.clone();
+        let mut out = Vec::new();
+        for (lo, hi) in [(0usize, 1usize), (1, 3), (3, 6)] {
+            let n = (hi - lo) as i32;
+            let (o, p) = run_conv(&full[lo * c..hi * c], &w, &pool, &[0, n], &[1], c, wd, true, true);
+            out.extend(o);
+            pool = p;
+        }
+        assert_eq!(out, one_out, "chunked conv output");
+        assert_eq!(pool, one_pool, "chunked conv state");
+    }
+
+    #[test]
+    fn conv_matches_oracle_and_chunks_exactly() {
+        check_conv::<f32>(1e-5);
+        check_conv::<f16>(1e-2);
+        check_conv::<bf16>(5e-2);
+    }
+
+    /// Gating is `decode_gates` element-wise: the exact values decode forms.
+    #[test]
+    fn gating_matches_decode_gates() {
+        let (rows, hv) = (3usize, 4usize);
+        let a = fill::<bf16>(rows * hv, 0.7, 0.1);
+        let b = fill::<bf16>(rows * hv, 0.9, 0.5);
+        let a_log: Vec<f32> = (0..hv).map(|i| -1.0 + i as f32 * 0.4).collect();
+        let dt_bias: Vec<f32> = (0..hv).map(|i| 0.2 * i as f32 - 0.3).collect();
+        let mut g = vec![0.0f32; rows * hv];
+        let mut beta = vec![0.0f32; rows * hv];
+        let args = GatingArgs {
+            a: a.as_ptr() as *const u8,
+            b: b.as_ptr() as *const u8,
+            a_log: a_log.as_ptr(),
+            dt_bias: dt_bias.as_ptr(),
+            g: g.as_mut_ptr(),
+            beta: beta.as_mut_ptr(),
+            rows,
+            hv,
+        };
+        let variant = GDN_GATING.select(&GatedDeltaKey { dtype: DType::Bf16 }).unwrap();
+        assert_eq!(variant.name, "scalar_bf16");
+        unsafe { (variant.kernel)(&args) };
+        for i in 0..rows * hv {
+            let h = i % hv;
+            let want = decode_gates(a[i].to_f32(), b[i].to_f32(), a_log[h], dt_bias[h]);
+            assert_eq!((g[i], beta[i]), want);
+            assert!(g[i] > 0.0 && g[i] <= 1.0 && (0.0..=1.0).contains(&beta[i]));
+        }
+    }
 }

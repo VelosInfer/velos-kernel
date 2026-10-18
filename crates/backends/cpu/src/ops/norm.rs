@@ -83,6 +83,53 @@ const fn gemma_scalar_variant<E: Element>(name: &'static str) -> Variant<RmsNorm
     }
 }
 
+/// `l2_norm` has no weight but a post-scale, so its own signature.
+type L2NormFn = unsafe fn(y: *mut u8, x: *const u8, rows: usize, hidden: usize, eps: f32, scale: f32);
+
+static L2_NORM: VariantSet<RmsNormKey, L2NormFn> = VariantSet {
+    op: "l2_norm",
+    candidates: &[
+        l2_scalar_variant::<f32>("scalar_f32"),
+        l2_scalar_variant::<hal_api::element::f16>("scalar_f16"),
+        l2_scalar_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+const fn l2_scalar_variant<E: Element>(name: &'static str) -> Variant<RmsNormKey, L2NormFn> {
+    fn usable<E: Element>(k: &RmsNormKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant {
+        name,
+        usable: usable::<E>,
+        kernel: l2_norm_scalar::<E>,
+    }
+}
+
+/// `rms_norm_gated` adds the gate operand to the [`RmsNormFn`] signature.
+type RmsNormGatedFn =
+    unsafe fn(y: *mut u8, x: *const u8, z: *const u8, w: *const u8, rows: usize, hidden: usize, eps: f32);
+
+static RMS_NORM_GATED: VariantSet<RmsNormKey, RmsNormGatedFn> = VariantSet {
+    op: "rms_norm_gated",
+    candidates: &[
+        gated_scalar_variant::<f32>("scalar_f32"),
+        gated_scalar_variant::<hal_api::element::f16>("scalar_f16"),
+        gated_scalar_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+const fn gated_scalar_variant<E: Element>(name: &'static str) -> Variant<RmsNormKey, RmsNormGatedFn> {
+    fn usable<E: Element>(k: &RmsNormKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant {
+        name,
+        usable: usable::<E>,
+        kernel: rms_norm_gated_scalar::<E>,
+    }
+}
+
 /// Shared operand validation for the norm family. Returns `(rows, hidden)` on
 /// success. Both `rms_norm` and `gemma_rms_norm` have the identical operand
 /// contract (`input`/`out` same shape, `weight` == `[hidden]`, one dtype,
@@ -125,6 +172,43 @@ fn validate_norm(
             actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
         });
     }
+    let rows: usize = input.desc.shape.dims[..rank - 1]
+        .iter()
+        .product::<usize>()
+        .max(1);
+    Ok((rows, hidden))
+}
+
+/// Operand validation for `l2_norm`: [`validate_norm`] without the weight.
+fn validate_l2(
+    op: &'static str,
+    device: DeviceId,
+    out: &TensorMut<'_>,
+    input: &TensorRef<'_>,
+) -> Result<(usize, usize)> {
+    check_operands(
+        op,
+        device,
+        &[
+            Operand { desc: &input.desc, device: input.device },
+            Operand { desc: &out.desc, device: out.device },
+        ],
+    )?;
+    let rank = input.desc.shape.rank as usize;
+    if rank == 0 {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: "input must have rank >= 1".into(),
+        });
+    }
+    if out.desc.shape != input.desc.shape {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("{:?}", &input.desc.shape.dims[..rank]),
+            actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
+        });
+    }
+    let hidden = input.desc.shape.dims[rank - 1];
     let rows: usize = input.desc.shape.dims[..rank - 1]
         .iter()
         .product::<usize>()
@@ -189,6 +273,70 @@ impl NormOps for CpuKernels {
         }
         Ok(LaunchInfo::with_variant(variant.name))
     }
+
+    fn l2_norm(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        eps: f32,
+        scale: f32,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "l2_norm";
+
+        let (rows, hidden) = validate_l2(OP, self.device, &out, &input)?;
+        let key = RmsNormKey {
+            dtype: input.desc.dtype,
+        };
+        let variant = L2_NORM.select(&key)?;
+        unsafe { (variant.kernel)(host_ptr(out.ptr), host_ptr(input.ptr), rows, hidden, eps, scale) }
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
+
+    fn rms_norm_gated(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        gate: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "rms_norm_gated";
+
+        let (rows, hidden) = validate_norm(OP, self.device, &out, &input, &weight)?;
+        check_operands(
+            OP,
+            self.device,
+            &[
+                Operand { desc: &input.desc, device: input.device },
+                Operand { desc: &gate.desc, device: gate.device },
+            ],
+        )?;
+        if gate.desc.shape != input.desc.shape {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: format!("gate {:?}", &input.desc.shape.dims[..input.desc.shape.rank as usize]),
+                actual: format!("{:?}", &gate.desc.shape.dims[..gate.desc.shape.rank as usize]),
+            });
+        }
+        let key = RmsNormKey {
+            dtype: input.desc.dtype,
+        };
+        let variant = RMS_NORM_GATED.select(&key)?;
+        unsafe {
+            (variant.kernel)(
+                host_ptr(out.ptr),
+                host_ptr(input.ptr),
+                host_ptr(gate.ptr),
+                host_ptr(weight.ptr),
+                rows,
+                hidden,
+                eps,
+            )
+        }
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
 }
 
 // ── variants ────────────────────────────────────────────────────────────────
@@ -241,6 +389,67 @@ unsafe fn gemma_rms_norm_scalar<E: Element>(y: *mut u8, x: *const u8, w: *const 
             let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
             for i in 0..hidden {
                 let v = (*row_in.add(i)).to_f32() * inv_rms * (1.0 + (*w.add(i)).to_f32());
+                *row_out.add(i) = E::from_f32(v);
+            }
+        }
+    }
+}
+
+/// L2 reference variant: like [`rms_norm_scalar`] but with the **sum** of
+/// squares (no mean), no weight, and a uniform post-scale. Same f32
+/// accumulation and exact-aliasing contract.
+unsafe fn l2_norm_scalar<E: Element>(y: *mut u8, x: *const u8, rows: usize, hidden: usize, eps: f32, scale: f32) {
+    unsafe {
+        let x = x as *const E;
+        let y = y as *mut E;
+        for r in 0..rows {
+            let row_in = x.add(r * hidden);
+            let row_out = y.add(r * hidden);
+            let mut sum_sq = 0.0f32;
+            for i in 0..hidden {
+                let v = (*row_in.add(i)).to_f32();
+                sum_sq += v * v;
+            }
+            let inv = scale / (sum_sq + eps).sqrt();
+            for i in 0..hidden {
+                *row_out.add(i) = E::from_f32((*row_in.add(i)).to_f32() * inv);
+            }
+        }
+    }
+}
+
+/// Gated reference variant: [`rms_norm_scalar`] times `silu(gate)`, all in
+/// f32 with one rounding at the store. Exact aliasing of `y` with `x` is safe
+/// for the same reason (element `i` of `x` and `z` is read before `y[i]` is
+/// written).
+unsafe fn rms_norm_gated_scalar<E: Element>(
+    y: *mut u8,
+    x: *const u8,
+    z: *const u8,
+    w: *const u8,
+    rows: usize,
+    hidden: usize,
+    eps: f32,
+) {
+    unsafe {
+        let x = x as *const E;
+        let z = z as *const E;
+        let w = w as *const E;
+        let y = y as *mut E;
+        for r in 0..rows {
+            let row_in = x.add(r * hidden);
+            let row_gate = z.add(r * hidden);
+            let row_out = y.add(r * hidden);
+            let mut sum_sq = 0.0f32;
+            for i in 0..hidden {
+                let v = (*row_in.add(i)).to_f32();
+                sum_sq += v * v;
+            }
+            let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
+            for i in 0..hidden {
+                let g = (*row_gate.add(i)).to_f32();
+                let silu = g / (1.0 + (-g).exp());
+                let v = (*row_in.add(i)).to_f32() * inv_rms * (*w.add(i)).to_f32() * silu;
                 *row_out.add(i) = E::from_f32(v);
             }
         }
@@ -390,5 +599,98 @@ mod tests {
         check_gemma_dtype::<f32>(0.0);
         check_gemma_dtype::<f16>(0.0);
         check_gemma_dtype::<bf16>(0.0);
+    }
+
+    /// Row inputs shared by the l2 / gated checks.
+    fn sample_rows<E: Element>(rows: usize, hidden: usize, phase: f32) -> Vec<E> {
+        (0..rows * hidden)
+            .map(|i| E::from_f32((i as f32 * 0.7 + phase).sin() * 2.0))
+            .collect()
+    }
+
+    fn check_l2_dtype<E: Element + std::fmt::Debug>(tol: f32) {
+        const ROWS: usize = 3;
+        let (eps, scale) = (1e-6, 0.25);
+        for hidden in [1usize, 3, 4, 7, 8, 64, 100] {
+            let x: Vec<E> = sample_rows(ROWS, hidden, 0.0);
+            // Oracle in f64: sum of squares (not the mean), times `scale`.
+            let expected: Vec<f64> = (0..ROWS)
+                .flat_map(|r| {
+                    let row = &x[r * hidden..(r + 1) * hidden];
+                    let ss: f64 = row.iter().map(|v| (v.to_f32() as f64).powi(2)).sum();
+                    let inv = scale as f64 / (ss + eps as f64).sqrt();
+                    row.iter().map(move |v| v.to_f32() as f64 * inv).collect::<Vec<_>>()
+                })
+                .collect();
+
+            let key = RmsNormKey { dtype: E::DTYPE };
+            for v in L2_NORM.candidates.iter().filter(|v| (v.usable)(&key)) {
+                // In place, exercising the exact-aliasing allowance.
+                let mut got = x.clone();
+                let p = got.as_mut_ptr() as *mut u8;
+                unsafe { (v.kernel)(p, p, ROWS, hidden, eps, scale) };
+                for (a, b) in got.iter().zip(&expected) {
+                    let diff = (a.to_f32() as f64 - b).abs();
+                    assert!(diff <= tol as f64, "l2 `{}` at hidden={hidden}: {a:?} vs {b}", v.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn l2_variants_agree_with_oracle_per_dtype() {
+        check_l2_dtype::<f32>(1e-6);
+        check_l2_dtype::<f16>(1e-3);
+        check_l2_dtype::<bf16>(4e-3);
+    }
+
+    fn check_gated_dtype<E: Element + std::fmt::Debug>(tol: f32) {
+        const ROWS: usize = 3;
+        let eps = 1e-6;
+        for hidden in [1usize, 3, 4, 7, 8, 64, 100] {
+            let x: Vec<E> = sample_rows(ROWS, hidden, 0.0);
+            let z: Vec<E> = sample_rows(ROWS, hidden, 1.3);
+            let w: Vec<E> = (0..hidden).map(|i| E::from_f32(1.0 + i as f32 * 0.01)).collect();
+            let expected: Vec<f64> = (0..ROWS)
+                .flat_map(|r| {
+                    let (row, gate) = (&x[r * hidden..(r + 1) * hidden], &z[r * hidden..(r + 1) * hidden]);
+                    let ms: f64 = row.iter().map(|v| (v.to_f32() as f64).powi(2)).sum::<f64>() / hidden as f64;
+                    let inv = 1.0 / (ms + eps as f64).sqrt();
+                    (0..hidden)
+                        .map(|i| {
+                            let g = gate[i].to_f32() as f64;
+                            row[i].to_f32() as f64 * inv * w[i].to_f32() as f64 * g / (1.0 + (-g).exp())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+
+            let key = RmsNormKey { dtype: E::DTYPE };
+            for v in RMS_NORM_GATED.candidates.iter().filter(|v| (v.usable)(&key)) {
+                let mut got = vec![E::from_f32(0.0); ROWS * hidden];
+                unsafe {
+                    (v.kernel)(
+                        got.as_mut_ptr() as *mut u8,
+                        x.as_ptr() as *const u8,
+                        z.as_ptr() as *const u8,
+                        w.as_ptr() as *const u8,
+                        ROWS,
+                        hidden,
+                        eps,
+                    );
+                }
+                for (a, b) in got.iter().zip(&expected) {
+                    let diff = (a.to_f32() as f64 - b).abs();
+                    assert!(diff <= tol as f64, "gated `{}` at hidden={hidden}: {a:?} vs {b}", v.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gated_variants_agree_with_oracle_per_dtype() {
+        check_gated_dtype::<f32>(1e-5);
+        check_gated_dtype::<f16>(1e-2);
+        check_gated_dtype::<bf16>(4e-2);
     }
 }

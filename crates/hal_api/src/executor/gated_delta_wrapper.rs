@@ -11,8 +11,9 @@
 use super::Executor;
 use crate::error::Result;
 use crate::ops::gated_delta::{
-    GatedDeltaDecodeData, GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged,
-    GatedDeltaShape, GatedDeltaState,
+    CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData,
+    GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
+    GatedDeltaState, GdnGatingData,
 };
 use crate::stream::LaunchInfo;
 use crate::trace::Operand;
@@ -71,6 +72,47 @@ impl Executor {
         self.intercept("gated_delta_decode", &operands, || {
             self.kernels()
                 .gated_delta_decode(shape, data, state, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`GatedDeltaOps::causal_conv1d`](crate::ops::gated_delta::GatedDeltaOps::causal_conv1d)
+    /// on the bound stream: the depthwise causal convolution over the ragged
+    /// batch, continuing and updating each sequence's rolling state.
+    pub fn causal_conv1d(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &CausalConv1dData<'_>,
+        state: CausalConv1dState<'_>,
+        opts: &CausalConv1dOpts,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "x", desc: data.x.desc },
+            Operand { name: "weight", desc: data.weight.desc },
+            Operand { name: "out", desc: data.out.desc },
+            Operand { name: "state", desc: state.pool.desc },
+        ];
+        self.intercept("causal_conv1d", &operands, || {
+            self.kernels()
+                .causal_conv1d(ragged, data, state, opts, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`GatedDeltaOps::gdn_gating`](crate::ops::gated_delta::GatedDeltaOps::gdn_gating)
+    /// on the bound stream: forms prefill's `g` / `beta` from the raw
+    /// projections.
+    pub fn gdn_gating(&self, data: &GdnGatingData<'_>) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "a", desc: data.a.desc },
+            Operand { name: "b", desc: data.b.desc },
+            Operand { name: "a_log", desc: data.a_log.desc },
+            Operand { name: "dt_bias", desc: data.dt_bias.desc },
+            Operand { name: "g", desc: data.g.desc },
+            Operand { name: "beta", desc: data.beta.desc },
+        ];
+        self.intercept("gdn_gating", &operands, || {
+            self.kernels().gdn_gating(data, &self.launch_ctx())
         })
     }
 }

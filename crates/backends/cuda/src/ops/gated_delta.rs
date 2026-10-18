@@ -2,8 +2,9 @@
 //!
 //! # Where the kernels come from
 //!
-//! The hand-written CUDA kernels in `csrc/gated_delta.cu` are compiled offline
-//! into `libvelos_kernels.a` and linked under `velos_kernels`. The Rust
+//! The hand-written CUDA kernels in `csrc/gated_delta.cu` (the scan) and
+//! `csrc/gdn_aux.cu` (the causal conv and the gate computation) are compiled
+//! offline into `libvelos_kernels.a` and linked under `velos_kernels`. The Rust
 //! launch sites call their C ABI directly, with no Python, DSL, or runtime JIT.
 //! Decode advances one token per batch row; prefill scans each ragged sequence
 //! in token order. Both split independent state heads and `v` rows across CTAs.
@@ -21,8 +22,9 @@
 
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::gated_delta::{
-    GatedDeltaDecodeData, GatedDeltaOps, GatedDeltaPrefillData, GatedDeltaPrefillOpts,
-    GatedDeltaRagged, GatedDeltaShape, GatedDeltaState,
+    CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData, GatedDeltaOps,
+    GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
+    GatedDeltaState, GdnGatingData,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 
@@ -49,9 +51,10 @@ use hal_api::tensor::TensorDesc;
 // agreement) is shared with the other groups in `ops/mod.rs`. All of it runs
 // before anything is enqueued, so an argument error is synchronous rather than a
 // device fault later (`kernel-api.md` §3.4). The kernels themselves check almost
-// nothing, which is why `csrc/gated_delta.cu` has just two negative sentinels — a
-// dtype it cannot instantiate and a head too wide for its register slices.
-// Everything else is unreachable from here.
+// nothing, which is why `csrc/gated_delta.cu` and `csrc/gdn_aux.cu` have just two
+// negative sentinels each — a dtype they cannot instantiate, and a head (scan) or
+// conv width (aux) too wide for their register slices. Everything else is
+// unreachable from here.
 
 /// Exact-shape check against a small expected extent list.
 #[cfg(feature = "velos_kernels")]
@@ -524,6 +527,180 @@ impl GatedDeltaOps for CudaKernels {
         #[cfg(not(feature = "velos_kernels"))]
         {
             let _ = (shape, data, state, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
+
+    fn causal_conv1d(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &CausalConv1dData<'_>,
+        state: CausalConv1dState<'_>,
+        opts: &CausalConv1dOpts,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "causal_conv1d";
+        #[cfg(feature = "velos_kernels")]
+        {
+            check_operands(
+                OP,
+                self.device,
+                &[
+                    Operand { desc: &data.x.desc, device: data.x.device },
+                    Operand { desc: &data.weight.desc, device: data.weight.device },
+                    Operand { desc: &data.out.desc, device: data.out.device },
+                    Operand { desc: &state.pool.desc, device: state.pool.device },
+                ],
+            )?;
+            if data.weight.desc.shape.rank != 2 {
+                return Err(KernelError::ShapeMismatch {
+                    op: OP,
+                    expected: "weight [C, W]".into(),
+                    actual: format!("rank {}", data.weight.desc.shape.rank),
+                });
+            }
+            let (c, wd) = (data.weight.desc.shape.dims[0], data.weight.desc.shape.dims[1]);
+            if wd == 0 {
+                return Err(KernelError::InvalidArgument {
+                    op: OP,
+                    detail: "conv width W must be at least 1".into(),
+                });
+            }
+            if wd > crate::kernels::MAX_CONV_WIDTH {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: format!(
+                        "conv width {wd} exceeds the kernel's limit of {}",
+                        crate::kernels::MAX_CONV_WIDTH
+                    ),
+                });
+            }
+            let t = ragged.total_tokens as usize;
+            let ns = ragged.num_sequences as usize;
+            let ps = state.pool_size as usize;
+            expect_shape(OP, "x", &data.x.desc, &[t, c])?;
+            expect_shape(OP, "out", &data.out.desc, &[t, c])?;
+            expect_shape(OP, "conv state pool", &state.pool.desc, &[ps, c, wd - 1])?;
+            if t > 0
+                && data.out.ptr.base == data.x.ptr.base
+                && data.out.ptr.byte_offset == data.x.ptr.byte_offset
+            {
+                return Err(KernelError::InvalidArgument {
+                    op: OP,
+                    detail: "out must not alias x".into(),
+                });
+            }
+            check_cu_seqlens(OP, ragged, t, ns)?;
+            if state.state_indices_host.len() != ns {
+                return Err(KernelError::InvalidArgument {
+                    op: OP,
+                    detail: format!(
+                        "state_indices_host len {} != num_sequences {ns}",
+                        state.state_indices_host.len()
+                    ),
+                });
+            }
+            check_slots(OP, state.state_indices_host, ps)?;
+            check_distinct_slots(OP, state.state_indices_host, ps)?;
+
+            if ns == 0 || c == 0 {
+                crate::stream::raw_stream(OP, lc)?;
+                return Ok(LaunchInfo::default());
+            }
+
+            let args = crate::kernels::ConvArgs {
+                x: data.x.ptr,
+                weight: data.weight.ptr,
+                out: data.out.ptr,
+                pool: state.pool.ptr,
+                cu_seqlens: ragged.cu_seqlens,
+                state_indices: state.state_indices,
+                num_sequences: ns,
+                channels: c,
+                width: wd,
+                use_initial_state: opts.use_initial_state,
+                silu: opts.silu,
+                dtype: data.x.desc.dtype,
+            };
+            let stream = crate::stream::raw_stream(OP, lc)?;
+            let variant = crate::kernels::causal_conv1d(OP, &args, stream)?;
+            Ok(LaunchInfo::with_variant(variant))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (ragged, data, state, opts, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
+
+    fn gdn_gating(&self, data: &GdnGatingData<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+        const OP: &str = "gdn_gating";
+        #[cfg(feature = "velos_kernels")]
+        {
+            // a/b share the storage dtype; the parameters and outputs are f32.
+            check_operands(
+                OP,
+                self.device,
+                &[
+                    Operand { desc: &data.a.desc, device: data.a.device },
+                    Operand { desc: &data.b.desc, device: data.b.device },
+                ],
+            )?;
+            check_operands(
+                OP,
+                self.device,
+                &[
+                    Operand { desc: &data.a_log.desc, device: data.a_log.device },
+                    Operand { desc: &data.dt_bias.desc, device: data.dt_bias.device },
+                    Operand { desc: &data.g.desc, device: data.g.device },
+                    Operand { desc: &data.beta.desc, device: data.beta.device },
+                ],
+            )?;
+            if data.a_log.desc.dtype != DType::F32 {
+                return Err(KernelError::DTypeMismatch {
+                    op: OP,
+                    expected: DType::F32,
+                    actual: data.a_log.desc.dtype,
+                });
+            }
+            if data.a.desc.shape.rank != 2 {
+                return Err(KernelError::ShapeMismatch {
+                    op: OP,
+                    expected: "a [T, HV]".into(),
+                    actual: format!("rank {}", data.a.desc.shape.rank),
+                });
+            }
+            let (rows, hv) = (data.a.desc.shape.dims[0], data.a.desc.shape.dims[1]);
+            expect_shape(OP, "b", &data.b.desc, &[rows, hv])?;
+            expect_shape(OP, "a_log", &data.a_log.desc, &[hv])?;
+            expect_shape(OP, "dt_bias", &data.dt_bias.desc, &[hv])?;
+            expect_shape(OP, "g", &data.g.desc, &[rows, hv])?;
+            expect_shape(OP, "beta", &data.beta.desc, &[rows, hv])?;
+
+            let args = crate::kernels::GatingArgs {
+                a: data.a.ptr,
+                b: data.b.ptr,
+                a_log: data.a_log.ptr,
+                dt_bias: data.dt_bias.ptr,
+                g: data.g.ptr,
+                beta: data.beta.ptr,
+                rows,
+                hv,
+                dtype: data.a.desc.dtype,
+            };
+            let stream = crate::stream::raw_stream(OP, lc)?;
+            let variant = crate::kernels::gdn_gating(OP, &args, stream)?;
+            Ok(LaunchInfo::with_variant(variant))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (data, lc);
             Err(KernelError::Unsupported {
                 op: OP,
                 backend: BACKEND_NAME,
