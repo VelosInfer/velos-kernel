@@ -12,13 +12,19 @@
 //!
 //! # Scale layout
 //!
-//! Block scales are read row-major over blocks. For a `Block { rows, cols }`
-//! scheme the scale of logical element `(row, c)` (with `row` taken *globally*,
-//! i.e. `g·m + r` in the masked form) is
-//! `scale[(row / rows) · kblocks + c / cols]`, where `kblocks = ⌈k / cols⌉`; the
-//! weight adds a leading `g · nblocks · kblocks` group offset with
-//! `nblocks = ⌈n / rows⌉`. Activations use `rows == 1` (per-token), weights a
-//! square `128×128` tile — the two recipes the FP8 kernels use.
+//! Each operand reads its block scales in the layout DeepGEMM's SM90 FP8 kernel
+//! consumes, so this reference validates the *exact* `sfa`/`sfb` the GPU path
+//! reads: the activation scale (`sfa`, `rows == 1` per-token) is
+//! [`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned), the weight scale
+//! (`sfb`, square `128×128` tile) is [`RowMajor`](ScaleLayout::RowMajor).
+//!
+//! For a `Block { rows, cols }` scheme with `kblocks = ⌈k / cols⌉`, block
+//! `(mb, kb)` sits at [`ScaleLayout::index`]`(mb, kb, nblocks, kblocks)` over the
+//! grid `nblocks = ⌈outer / rows⌉`. The weight (`sfb`, row-major) adds a leading
+//! `g · nblocks · kblocks` group offset. The activation (`sfa`, MN-major) is a
+//! single flat grid over all rows in the dense/contiguous forms; in the masked
+//! form each group carries an independent MN-major block, offset by
+//! `g · num_scales(⌈m / rows⌉, kblocks)` (the TMA alignment padding is per group).
 
 use hal_api::dtype::DType;
 use hal_api::element::{bf16, f16, Element};
@@ -44,14 +50,21 @@ fn fp8_block_dims(scheme: QuantScheme) -> Option<(usize, usize)> {
     }
 }
 
-/// The reference indexes block scales row-major (`super`'s "Scale layout"),
-/// so it accepts only [`ScaleLayout::RowMajor`] operands and rejects a
-/// DeepGEMM-oriented MN-major `sfa` explicitly rather than mis-reading it.
-fn require_row_major(op: &'static str, name: &str, layout: ScaleLayout) -> Result<()> {
-    if layout != ScaleLayout::RowMajor {
+/// The reference mirrors DeepGEMM's SM90 `sfa`/`sfb` split — the activation
+/// scale [`MnMajorTmaAligned`](ScaleLayout::MnMajorTmaAligned), the weight scale
+/// [`RowMajor`](ScaleLayout::RowMajor) — so it reads the exact operands that
+/// kernel consumes. A mismatched layout is rejected explicitly rather than
+/// mis-read.
+fn require_scale_layout(
+    op: &'static str,
+    name: &str,
+    actual: ScaleLayout,
+    expected: ScaleLayout,
+) -> Result<()> {
+    if actual != expected {
         return Err(KernelError::UnsupportedConfig {
             op,
-            detail: format!("{name} scales must be RowMajor for the CPU reference, got {layout:?}"),
+            detail: format!("{name} scales must be {expected:?} for the CPU reference, got {actual:?}"),
         });
     }
     Ok(())
@@ -91,8 +104,8 @@ impl MatmulOps for CpuKernels {
                 detail: "grouped_gemm reference accepts only FP8 e4m3 block-scale operands".into(),
             });
         };
-        require_row_major(OP, "a", a.scale_layout)?;
-        require_row_major(OP, "b", b.scale_layout)?;
+        require_scale_layout(OP, "a", a.scale_layout, ScaleLayout::MnMajorTmaAligned)?;
+        require_scale_layout(OP, "b", b.scale_layout, ScaleLayout::RowMajor)?;
 
         // SAFETY: pointers are this backend's host addresses; the descriptors
         // and block dims below address in-bounds elements, and dtype dispatch
@@ -145,8 +158,8 @@ impl MatmulOps for CpuKernels {
                 detail: "quant_gemm reference accepts only FP8 e4m3 block-scale operands".into(),
             });
         };
-        require_row_major(OP, "a", a.scale_layout)?;
-        require_row_major(OP, "b", b.scale_layout)?;
+        require_scale_layout(OP, "a", a.scale_layout, ScaleLayout::MnMajorTmaAligned)?;
+        require_scale_layout(OP, "b", b.scale_layout, ScaleLayout::RowMajor)?;
 
         // SAFETY: pointers are this backend's host addresses; the descriptors
         // and block dims below address in-bounds elements, and dtype dispatch
@@ -245,14 +258,18 @@ unsafe fn run<O: Element>(
         let a_kblocks = k.div_ceil(a_cols);
         let b_kblocks = k.div_ceil(b_cols);
         let b_nblocks = n.div_ceil(b_rows);
+        let a_layout = a.scale_layout; // MN-major `sfa`, validated by the caller
 
         // Dequantized dot product of global activation row `row_g` with weight
-        // row `(g, ni)`.
-        let dot = |row_g: usize, g: usize, ni: usize| -> f32 {
+        // row `(g, ni)`. `a_mb`/`a_sf_base`/`a_nblocks` place `sfa` in its
+        // (MN-major) layout: `a_mb` is the block-row within the `a_nblocks`-tall
+        // grid, `a_sf_base` the group's flat offset (0 for the single-grid
+        // dense/contiguous forms).
+        let dot = |row_g: usize, g: usize, ni: usize, a_mb: usize, a_sf_base: usize, a_nblocks: usize| -> f32 {
             let mut acc = 0.0f32;
             for c in 0..k {
-                let av = fp8_e4m3_to_f32(*a_ptr.add(row_g * k + c))
-                    * *a_scale.add((row_g / a_rows) * a_kblocks + c / a_cols);
+                let a_sf = a_sf_base + a_layout.index(a_mb, c / a_cols, a_nblocks, a_kblocks);
+                let av = fp8_e4m3_to_f32(*a_ptr.add(row_g * k + c)) * *a_scale.add(a_sf);
                 let bv = fp8_e4m3_to_f32(*b_ptr.add((g * n + ni) * k + c))
                     * *b_scale.add(g * b_nblocks * b_kblocks + (ni / b_rows) * b_kblocks + c / b_cols);
                 acc += av * bv;
@@ -263,6 +280,7 @@ unsafe fn run<O: Element>(
         match form {
             GroupedForm::Contiguous { m_indices } => {
                 let m = out.desc.shape.dims[0]; // out is [m, n]
+                let a_nblocks = m.div_ceil(a_rows); // one flat `sfa` grid over all rows
                 let mi = host_ptr(m_indices.ptr) as *const i32;
                 for r in 0..m {
                     let gid = *mi.add(r);
@@ -271,19 +289,22 @@ unsafe fn run<O: Element>(
                     }
                     let g = gid as usize;
                     for ni in 0..n {
-                        *out_ptr.add(r * n + ni) = O::from_f32(dot(r, g, ni));
+                        *out_ptr.add(r * n + ni) = O::from_f32(dot(r, g, ni, r / a_rows, 0, a_nblocks));
                     }
                 }
             }
             GroupedForm::Masked { masked_m, .. } => {
                 let m = out.desc.shape.dims[1]; // out is [num_groups, m, n]
+                let a_nblocks = m.div_ceil(a_rows); // per-group `sfa` grid
+                let group_stride = a_layout.num_scales(a_nblocks, a_kblocks);
                 let mm = host_ptr(masked_m.ptr) as *const i32;
                 for g in 0..g_count {
                     let valid = (*mm.add(g)).max(0) as usize;
                     for r in 0..valid {
                         let row_g = g * m + r;
                         for ni in 0..n {
-                            *out_ptr.add(row_g * n + ni) = O::from_f32(dot(row_g, g, ni));
+                            *out_ptr.add(row_g * n + ni) =
+                                O::from_f32(dot(row_g, g, ni, r / a_rows, g * group_stride, a_nblocks));
                         }
                     }
                 }
@@ -323,13 +344,15 @@ unsafe fn run_dense<O: Element>(
         let (b_rows, b_cols) = b_blk;
         let a_kblocks = k.div_ceil(a_cols);
         let b_kblocks = k.div_ceil(b_cols);
+        let a_nblocks = m.div_ceil(a_rows); // one flat MN-major `sfa` grid
+        let a_layout = a.scale_layout; // MN-major `sfa`, validated by the caller
 
         for r in 0..m {
             for ni in 0..n {
                 let mut acc = 0.0f32;
                 for c in 0..k {
-                    let av = fp8_e4m3_to_f32(*a_ptr.add(r * k + c))
-                        * *a_scale.add((r / a_rows) * a_kblocks + c / a_cols);
+                    let a_sf = a_layout.index(r / a_rows, c / a_cols, a_nblocks, a_kblocks);
+                    let av = fp8_e4m3_to_f32(*a_ptr.add(r * k + c)) * *a_scale.add(a_sf);
                     let bv = fp8_e4m3_to_f32(*b_ptr.add(ni * k + c))
                         * *b_scale.add((ni / b_rows) * b_kblocks + c / b_cols);
                     acc += av * bv;
@@ -417,7 +440,44 @@ mod tests {
     fn rand_scales(n: usize, seed: usize) -> Vec<f32> {
         (0..n).map(|i| 0.25 + unit(seed + i)).collect()
     }
-    /// Test-side FP8 view over the given host buffers.
+    /// Aligns an outer block count to the FP8 TMA granule (4 f32 scales), matching
+    /// [`ScaleLayout::MnMajorTmaAligned`].
+    fn tma_align(nblocks: usize) -> usize {
+        nblocks.next_multiple_of(4)
+    }
+    /// An MN-major-TMA-aligned `sfa` buffer for an `nblocks × kblocks` grid: block
+    /// `(mb, kb)` at `kb · align(nblocks) + mb`, the alignment pad zero-filled. The
+    /// values are the same `rand_scales` sequence a row-major buffer would carry —
+    /// only the *placement* differs — so the reference reads back each block's
+    /// scale unchanged, isolating the layout under test.
+    fn mn_major_scales(nblocks: usize, kblocks: usize, seed: usize) -> Vec<f32> {
+        let mut buf = vec![0.0f32; kblocks * tma_align(nblocks)];
+        for mb in 0..nblocks {
+            for kb in 0..kblocks {
+                buf[kb * tma_align(nblocks) + mb] = 0.25 + unit(seed + mb * kblocks + kb);
+            }
+        }
+        buf
+    }
+    /// Per-group MN-major `sfa` (masked form): `groups` independent MN-major grids
+    /// laid end to end, each `kblocks · align(nblocks)` long, matching the per-group
+    /// stride the reference applies.
+    fn mn_major_scales_grouped(groups: usize, nblocks: usize, kblocks: usize, seed: usize) -> Vec<f32> {
+        let stride = kblocks * tma_align(nblocks);
+        let mut buf = vec![0.0f32; groups * stride];
+        for g in 0..groups {
+            for mb in 0..nblocks {
+                for kb in 0..kblocks {
+                    buf[g * stride + kb * tma_align(nblocks) + mb] =
+                        0.25 + unit(seed + g * nblocks * kblocks + mb * kblocks + kb);
+                }
+            }
+        }
+        buf
+    }
+    /// Test-side FP8 view over the given host buffers. `sfa` (per-token, `rows == 1`)
+    /// is MN-major-TMA-aligned; the weight scale (`rows == 128`) is row-major —
+    /// the same split the SM90 kernel and the CPU reference validate.
     #[allow(clippy::too_many_arguments)]
     fn fp8<'s>(
         packed: &[u8], packed_dims: &[usize], scales: &[f32], rows: usize, cols: usize,
@@ -429,7 +489,7 @@ mod tests {
             group_bias: None,
             scheme: QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows, cols } },
             pack: PackFormat::Linear,
-            scale_layout: ScaleLayout::RowMajor,
+            scale_layout: if rows == 1 { ScaleLayout::MnMajorTmaAligned } else { ScaleLayout::RowMajor },
             logical_shape: { let mut s = Shape { rank: packed_dims.len() as u8, dims: [0; MAX_RANK] }; s.dims[..packed_dims.len()].copy_from_slice(packed_dims); s },
         }
     }
@@ -444,7 +504,7 @@ mod tests {
         const G: usize = 2;
         let (akb, bkb, bnb) = (K / BLK, K / BLK, N / BLK);
         let a_bytes = rand_fp8(M * K, 1);
-        let a_scale = rand_scales(M * akb, 100);
+        let a_scale = mn_major_scales(M, akb, 100); // contiguous: one flat MN-major grid
         let b_bytes = rand_fp8(G * N * K, 2);
         let b_scale = rand_scales(G * bnb * bkb, 200);
         let m_indices: Vec<i32> = (0..M).map(|r| (r % G) as i32).collect();
@@ -462,7 +522,7 @@ mod tests {
             for ni in 0..N {
                 let mut acc = 0f32;
                 for c in 0..K {
-                    let av = fp8_e4m3_to_f32(a_bytes[r * K + c]) * a_scale[r * akb + c / BLK];
+                    let av = fp8_e4m3_to_f32(a_bytes[r * K + c]) * a_scale[(c / BLK) * tma_align(M) + r];
                     let bv = fp8_e4m3_to_f32(b_bytes[(g * N + ni) * K + c])
                         * b_scale[g * bnb * bkb + (ni / BLK) * bkb + c / BLK];
                     acc += av * bv;
@@ -482,7 +542,7 @@ mod tests {
         const G: usize = 2;
         let (akb, bkb, bnb) = (K / BLK, K / BLK, N / BLK);
         let a_bytes = rand_fp8(G * M * K, 3);
-        let a_scale = rand_scales(G * M * akb, 300);
+        let a_scale = mn_major_scales_grouped(G, M, akb, 300); // masked: per-group MN-major grids
         let b_bytes = rand_fp8(G * N * K, 4);
         let b_scale = rand_scales(G * bnb * bkb, 400);
         let masked_m = vec![3i32, 2i32];
@@ -495,6 +555,7 @@ mod tests {
         // SAFETY: all pointers address the host Vecs above, sized to the shapes.
         unsafe { run::<bf16>(&out, &a, &b, &GroupedForm::Masked { masked_m: mm, expected_m: 2 }, (1, BLK), (BLK, BLK)) };
 
+        let a_stride = akb * tma_align(M); // one group's MN-major `sfa` span
         for g in 0..G {
             let valid = masked_m[g] as usize;
             for r in 0..valid {
@@ -502,7 +563,8 @@ mod tests {
                 for ni in 0..N {
                     let mut acc = 0f32;
                     for c in 0..K {
-                        let av = fp8_e4m3_to_f32(a_bytes[row_g * K + c]) * a_scale[row_g * akb + c / BLK];
+                        let av = fp8_e4m3_to_f32(a_bytes[row_g * K + c])
+                            * a_scale[g * a_stride + (c / BLK) * tma_align(M) + r];
                         let bv = fp8_e4m3_to_f32(b_bytes[(g * N + ni) * K + c])
                             * b_scale[g * bnb * bkb + (ni / BLK) * bkb + c / BLK];
                         acc += av * bv;
@@ -522,7 +584,7 @@ mod tests {
         const M: usize = 5;
         let (akb, bkb) = (K / BLK, K / BLK);
         let a_bytes = rand_fp8(M * K, 5);
-        let a_scale = rand_scales(M * akb, 500);
+        let a_scale = mn_major_scales(M, akb, 500); // dense: one flat MN-major grid
         let b_bytes = rand_fp8(N * K, 6);
         let b_scale = rand_scales((N / BLK) * bkb, 600);
         let ob: Vec<bf16> = vec![bf16::from_f32(0.0); M * N];
@@ -537,7 +599,7 @@ mod tests {
             for ni in 0..N {
                 let mut acc = 0f32;
                 for c in 0..K {
-                    let av = fp8_e4m3_to_f32(a_bytes[r * K + c]) * a_scale[r * akb + c / BLK];
+                    let av = fp8_e4m3_to_f32(a_bytes[r * K + c]) * a_scale[(c / BLK) * tma_align(M) + r];
                     let bv = fp8_e4m3_to_f32(b_bytes[ni * K + c])
                         * b_scale[(ni / BLK) * bkb + c / BLK];
                     acc += av * bv;

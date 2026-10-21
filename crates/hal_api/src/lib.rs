@@ -79,10 +79,10 @@ pub use crate::device::{Capabilities, DeviceId, DeviceKind, DeviceProperties, Fe
 pub use crate::dtype::{AccumDType, DType, DTypeClass};
 pub use crate::element::Element;
 pub use crate::error::{KernelError, Result};
-pub use crate::executor::{DryRun, Executor, HookGate, PreHook, PreparedAttn};
+pub use crate::executor::{DryRun, Executor, HookGate, PinnedScratch, PreHook, PreparedAttn};
 pub use crate::memory::{
-    Allocation, DeviceAllocator, MemoryInfo, MemoryKind, PhysicalBlock, VirtualMemory,
-    VirtualRange, Workspace,
+    Allocation, DeviceAllocator, ImportedMemory, IpcMemHandle, IpcMemory, IpcScope, MemoryInfo,
+    MemoryKind, PhysicalBlock, VirtualMemory, VirtualRange, Workspace,
 };
 pub use crate::ops::attention::{
     AttentionOps, AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape,
@@ -99,7 +99,8 @@ pub use crate::ops::norm::NormOps;
 pub use crate::ops::quant::QuantOps;
 pub use crate::ops::transform::TransformOps;
 pub use crate::quant::{
-    PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout,
+    PackFormat, QuantGranularity, QuantScheme, QuantSchemeSupport, QuantizedTensorMut,
+    QuantizedTensorRef, ScaleLayout,
 };
 pub use crate::registry::Registry;
 pub use crate::shape::{DimRange, Layout, LayoutRequirement, Shape, Strides, MAX_RANK};

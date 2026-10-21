@@ -50,11 +50,13 @@ pub trait QuantOps {
     ///   `rows × cols` block, arranged as
     ///   [`out.scale_layout`](crate::quant::QuantizedTensorMut) requests:
     ///   [`RowMajor`](crate::quant::ScaleLayout::RowMajor) (length
-    ///   `⌈m / rows⌉ · ⌈k / cols⌉`, the portable layout `quant_gemm` indexes as
-    ///   `scale[(row / rows) · ⌈k / cols⌉ + col / cols]`) or
+    ///   `⌈m / rows⌉ · ⌈k / cols⌉`, block `(mb, kb)` at `mb · ⌈k / cols⌉ + kb` —
+    ///   the portable, shape-derivable layout; it is what `quant_gemm` reads for
+    ///   the `128×128` weight scale `sfb`) or
     ///   [`MnMajorTmaAligned`](crate::quant::ScaleLayout::MnMajorTmaAligned)
     ///   (transposed, m-contiguous, pad rows zero-filled — the DeepGEMM SM90
-    ///   `sfa` layout). Use [`ScaleLayout::num_scales`](crate::quant::ScaleLayout::num_scales)
+    ///   `sfa` layout that `quant_gemm` requires for the per-token activation
+    ///   scale). Use [`ScaleLayout::num_scales`](crate::quant::ScaleLayout::num_scales)
     ///   to size the buffer.
     ///
     /// This op **moves precision, never dtype-casts the container**: `out.packed`

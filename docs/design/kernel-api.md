@@ -181,6 +181,17 @@ pub struct QuantizedTensorRef<'a> {
 
 `PackFormat` 是单独一个字段而不是揉进 `QuantScheme`：两个后端可以都声称支持 `Int4 { PerGroup { 128 } }`，却在位交织方式上不兼容。把这个分歧显式化，engine 才能在加载权重时就选对格式，而不是静默算出垃圾结果。
 
+同理，block scale 的**物理摆放**（`ScaleLayout`）也是操作数契约的一部分，而不是能从 shape 或 arch 猜出来的东西：FP8 SM90 路径要求逐 token 激活 scale（`sfa`，`rows == 1`）是 MN-major、TMA 对齐的，而 `128×128` 权重 scale（`sfb`）是 row-major。因此后端不是只上报 `QuantScheme`，而是上报 `QuantSchemeSupport { scheme, scale_layout }`——每个接受的格式都**绑定**它要读的 scale 布局，两者无法各走各的：
+
+```rust
+pub struct QuantSchemeSupport {
+    pub scheme: QuantScheme,
+    pub scale_layout: ScaleLayout,
+}
+```
+
+engine 据此**产**出后端量化 GEMM 会读的那种摆放，而不是把布局约定硬编码在自己那侧。（CPU 参考后端严格镜像了 SM90 的操作数契约，所以两个后端上报的布局一致，engine 产一份即可。）
+
 ### 3.10 布局：默认 row-major contiguous，strided 是可选能力
 
 `Layout::Contiguous` 是唯一强制所有后端支持的布局。`Layout::Strided` 由 `Capabilities::strided_operands` 声明。
@@ -390,6 +401,8 @@ pub trait Stream: Send + Sync {
     // 流序主机↔设备拷贝：两端都是 DevicePtr，主机侧应为 HostPinned
     fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
     fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
+    // 流序设备内拷贝：两端都是本流设备上的 DevicePtr，无需 pinned，不得重叠
+    fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -432,7 +445,7 @@ pub trait ComputePartition: Send + Sync {
 - `record_event` 返回新句柄而不是填充调用方给的对象：event 的分配方式各后端差别很大（很多会池化），交给后端决定。
 - `wait_event` 收到别的后端产的 event 时返回 `ForeignHandle`，实现上靠 `as_any` 向下转型。
 - `enqueue_host_callback` 的回调跑在后端自己的线程上，**不得阻塞、不得回头操作这个 stream**。它的用途只有"释放 engine 侧资源"（归还一个 KV block、完成一个请求 future）。
-- `copy_h2d` / `copy_d2h` 把主机↔设备拷贝也收进本层，engine 因此不必点名任何厂商 memcpy。两端都用 `DevicePtr`（主机侧应指向 `HostPinned` 分配），拷贝按字节、**流序**入队：与其它入队一样"提交即返回"，源/目标缓冲要活到之后的 `synchronize`（或事后记录的 `Event`）完成为止。同流拷贝与核函数天然串行，无需额外事件。
+- `copy_h2d` / `copy_d2h` 把主机↔设备拷贝也收进本层，engine 因此不必点名任何厂商 memcpy。两端都用 `DevicePtr`（主机侧应指向 `HostPinned` 分配），拷贝按字节、**流序**入队：与其它入队一样"提交即返回"，源/目标缓冲要活到之后的 `synchronize`（或事后记录的 `Event`）完成为止。同流拷贝与核函数天然串行，无需额外事件。`copy_d2d` 是设备内版本（两端都在本流设备上、不得重叠、无需 pinned），用于给"即将被原地覆写"的缓冲留快照（如滚动 KV ring），不必绕主机。
 - `as_any` 是逃生口：把裸 `cudaStream_t` 交给本层没有封装的厂商库。它的存在是承认抽象不可能完备，但用它的代码就绑定了具体后端。
 
 ### 4.7 `backend` —— 发现与句柄链
@@ -510,7 +523,7 @@ pub struct DeviceProperties {
 pub struct Capabilities {
     pub storage_dtypes: Vec<DType>,
     pub compute_dtypes: Vec<DType>,
-    pub quant_schemes: Vec<QuantScheme>,
+    pub quant_schemes: Vec<QuantSchemeSupport>,
     pub max_rank: u8,
     pub strided_operands: bool,
     pub broadcasting: bool,

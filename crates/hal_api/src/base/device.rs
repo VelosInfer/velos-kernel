@@ -1,7 +1,7 @@
 //! Device identity, static properties, and capability reporting.
 
 use crate::dtype::DType;
-use crate::quant::QuantScheme;
+use crate::quant::QuantSchemeSupport;
 use crate::shape::LayoutRequirement;
 
 /// Family of a compute device, i.e. which backend can drive it.
@@ -78,8 +78,11 @@ pub struct Capabilities {
     pub storage_dtypes: Vec<DType>,
     /// Dtypes that arithmetic operations accept as input.
     pub compute_dtypes: Vec<DType>,
-    /// Quantization formats the `Quant` group accepts.
-    pub quant_schemes: Vec<QuantScheme>,
+    /// Quantization formats the `Quant`/`Matmul` groups accept, each paired with
+    /// the block-scale layout the backend requires for it. The engine reads the
+    /// layout to *produce* scales the backend's quantized GEMM will read, rather
+    /// than hardcoding the per-operand convention. See [`QuantSchemeSupport`].
+    pub quant_schemes: Vec<QuantSchemeSupport>,
     /// Highest tensor rank accepted. Never greater than [`MAX_RANK`](crate::shape::MAX_RANK).
     pub max_rank: u8,
     /// Whether non-contiguous operands are accepted at all.
@@ -159,6 +162,10 @@ pub struct FeatureSet {
     /// engine uses to grow the KV cache without reallocating. See
     /// [`VirtualMemory`](crate::memory::VirtualMemory).
     pub virtual_memory: bool,
+    /// Device allocations can be exported to and mapped by other processes, so
+    /// a long-lived owner (a weight daemon) can keep memory resident across
+    /// worker restarts. See [`IpcMemory`](crate::memory::IpcMemory).
+    pub ipc_memory: bool,
     /// Compute units can be split into partitions that do not interfere, which
     /// the engine uses to co-locate prefill and decode. See
     /// [`ComputePartition`](crate::stream::ComputePartition).

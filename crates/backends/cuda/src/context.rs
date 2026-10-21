@@ -12,8 +12,8 @@ use hal_api::backend::{DeviceContext, Kernels};
 use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGroup};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::{DeviceAllocator, VirtualMemory};
-use hal_api::quant::{QuantGranularity, QuantScheme};
+use hal_api::memory::{DeviceAllocator, IpcMemory, VirtualMemory};
+use hal_api::quant::{QuantGranularity, QuantScheme, QuantSchemeSupport, ScaleLayout};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
@@ -21,6 +21,7 @@ use crate::BACKEND_NAME;
 use crate::alloc::CudaAllocator;
 use crate::error::map_driver;
 use crate::green::{self, CudaRootPartition};
+use crate::ipc::CudaIpcMemory;
 use crate::ops::CudaKernels;
 use crate::stream::{CudaStreamHandle, PriorityRange};
 use crate::vmem::CudaVirtualMemory;
@@ -93,7 +94,7 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 /// The two optional-feature flags are passed in rather than hard-coded: both
 /// depend on what this particular device and driver support, probed in
 /// [`CudaCtx::new`].
-fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilities {
+fn capabilities(virtual_memory: bool, compute_partitioning: bool, ipc_memory: bool) -> Capabilities {
     // `cfg!` keeps both arms compiled, so these stay plain conditional values.
     let mut op_groups = Vec::new();
     let mut layout_requirements = Vec::new();
@@ -140,11 +141,25 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
     if cfg!(feature = "deepgemm") {
         storage_dtypes.push(DType::F8E4M3);
         compute_dtypes.push(DType::F8E4M3);
-        quant_schemes.push(QuantScheme::Fp8E4M3 {
-            granularity: QuantGranularity::Block {
-                rows: 128,
-                cols: 128,
+        // Advertise the exact (scheme, scale layout) pairs the SM90 FP8 kernel
+        // reads: the per-token activation scale (`sfa`, rows == 1) MN-major
+        // TMA-aligned (upstream `get_mn_major_tma_aligned_tensor`), the `128×128`
+        // weight scale (`sfb`) row-major. The CPU reference mirrors both, so the
+        // engine produces one layout that is correct on either backend.
+        quant_schemes.push(QuantSchemeSupport {
+            scheme: QuantScheme::Fp8E4M3 {
+                granularity: QuantGranularity::Block { rows: 1, cols: 128 },
             },
+            scale_layout: ScaleLayout::MnMajorTmaAligned,
+        });
+        quant_schemes.push(QuantSchemeSupport {
+            scheme: QuantScheme::Fp8E4M3 {
+                granularity: QuantGranularity::Block {
+                    rows: 128,
+                    cols: 128,
+                },
+            },
+            scale_layout: ScaleLayout::RowMajor,
         });
     }
 
@@ -160,6 +175,7 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool) -> Capabilitie
             concurrent_streams: true,
             pinned_host_memory: true,
             virtual_memory,
+            ipc_memory,
             compute_partitioning,
             // graph_capture / peer / unified land with the features that use
             // them.
@@ -213,6 +229,8 @@ pub(crate) struct CudaCtx {
     /// `None` when the device does not support VMM, which is exactly when
     /// `FeatureSet::virtual_memory` is false.
     vmem: Option<CudaVirtualMemory>,
+    /// Cross-process sharing of device allocations (CUDA legacy IPC).
+    ipc: CudaIpcMemory,
     /// `None` when the driver predates green contexts.
     partitioning: Option<CudaRootPartition>,
     /// Communicator bootstrap for collectives; present only under `nccl`.
@@ -264,13 +282,14 @@ impl CudaCtx {
 
         Ok(Self {
             device,
-            caps: capabilities(vmem.is_some(), partitioning.is_some()),
+            caps: capabilities(vmem.is_some(), partitioning.is_some(), true),
             props,
             allocator: CudaAllocator::new(device, ctx.clone()),
             kernels: CudaKernels::new(device, ctx.clone(), compute_units),
             default_stream,
             priorities,
             vmem,
+            ipc: CudaIpcMemory::new(device, ctx.clone()),
             partitioning,
             #[cfg(feature = "nccl")]
             comm_provider: crate::ffi::nccl::CudaCommProvider::new(ctx.clone()),
@@ -308,6 +327,9 @@ impl DeviceContext for CudaCtx {
     }
     fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
         self.vmem.as_ref().map(|v| v as &dyn VirtualMemory)
+    }
+    fn ipc_memory(&self) -> Option<&dyn IpcMemory> {
+        Some(&self.ipc)
     }
     fn root_partition(&self) -> Option<&dyn ComputePartition> {
         self.partitioning

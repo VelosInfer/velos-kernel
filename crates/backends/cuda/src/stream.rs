@@ -396,6 +396,15 @@ impl Stream for CudaStreamHandle {
         })
     }
 
+    fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        check("stream.copy_d2d", unsafe {
+            sys::cuMemcpyDtoDAsync_v2(addr(dst), addr(src), len, self.raw)
+        })
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

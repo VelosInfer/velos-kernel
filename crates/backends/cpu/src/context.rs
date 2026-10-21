@@ -7,15 +7,17 @@ use hal_api::backend::{DeviceContext, Kernels};
 use hal_api::device::{Capabilities, DeviceId, DeviceProperties, FeatureSet, OpGroup};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::{DeviceAllocator, VirtualMemory};
+use hal_api::memory::{DeviceAllocator, IpcMemory, VirtualMemory};
 use hal_api::ops::collective::CommProvider;
-use hal_api::quant::{QuantGranularity, QuantScheme};
+use hal_api::quant::{QuantGranularity, QuantScheme, QuantSchemeSupport, ScaleLayout};
 use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 use crate::alloc::CpuAllocator;
+use crate::ipc::CpuIpcMemory;
 use crate::ops::{CpuCommProvider, CpuKernels};
 use crate::stream::CpuStream;
+use crate::vmem::CpuVirtualMemory;
 use crate::BACKEND_NAME;
 
 pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
@@ -47,11 +49,26 @@ fn capabilities() -> Capabilities {
         // F8E4M3 is the packed storage of the `Matmul` group's FP8 operands.
         storage_dtypes: vec![DType::F32, DType::F16, DType::Bf16, DType::F8E4M3],
         compute_dtypes: vec![DType::F32, DType::F16, DType::Bf16],
-        // The grouped GEMM decodes FP8 e4m3 with block scales; advertise that
-        // scheme so an engine routing on it reaches this backend.
-        quant_schemes: vec![QuantScheme::Fp8E4M3 {
-            granularity: QuantGranularity::Block { rows: 1, cols: 128 },
-        }],
+        // The grouped/dense GEMM decodes FP8 e4m3 with block scales; advertise
+        // the exact (scheme, scale layout) pairs it reads so an engine routing on
+        // FP8 reaches this backend *and* produces scales in the placement it
+        // validates. The CPU reference strict-mirrors the SM90 operand contract:
+        // the per-token activation scale (`sfa`, rows == 1) is MN-major TMA-aligned
+        // and the `128×128` weight scale (`sfb`) is row-major.
+        quant_schemes: vec![
+            QuantSchemeSupport {
+                scheme: QuantScheme::Fp8E4M3 {
+                    granularity: QuantGranularity::Block { rows: 1, cols: 128 },
+                },
+                scale_layout: ScaleLayout::MnMajorTmaAligned,
+            },
+            QuantSchemeSupport {
+                scheme: QuantScheme::Fp8E4M3 {
+                    granularity: QuantGranularity::Block { rows: 128, cols: 128 },
+                },
+                scale_layout: ScaleLayout::RowMajor,
+            },
+        ],
         max_rank: MAX_RANK as u8,
         // Coarse global default: most groups are contiguous-only. The `Transform`
         // group is the deliberate exception — it exists to *consume* strided
@@ -70,7 +87,17 @@ fn capabilities() -> Capabilities {
             OpGroup::Quant,
             OpGroup::LinearAttention,
         ],
-        features: FeatureSet::default(), // inline execution: no concurrency features
+        // Inline execution: no concurrency features. `virtual_memory` and
+        // `ipc_memory` are the ones this backend does offer, both with nothing
+        // to probe: `vmem.rs` implements the contract over the heap, so the
+        // engine's growable-KV path runs here unchanged, and `ipc.rs` shares
+        // Device memory between processes over POSIX shared memory, so the
+        // weight-daemon protocol runs with a real owner and worker process.
+        features: FeatureSet {
+            virtual_memory: true,
+            ipc_memory: true,
+            ..FeatureSet::default()
+        },
         layout_requirements: vec![
             (OpGroup::Norm, LayoutRequirement::Contiguous),
             (OpGroup::Matmul, LayoutRequirement::Contiguous),
@@ -95,6 +122,11 @@ pub(crate) struct CpuContext {
     allocator: CpuAllocator,
     kernels: CpuKernels,
     comm: CpuCommProvider,
+    /// Always present: `vmem.rs` needs no hardware support to probe, so unlike
+    /// CUDA there is no `Option`.
+    vmem: CpuVirtualMemory,
+    /// Always present, like `vmem`: `ipc.rs` needs no hardware support.
+    ipc: CpuIpcMemory,
     default_stream: Arc<dyn Stream>,
 }
 
@@ -107,6 +139,8 @@ impl CpuContext {
             allocator: CpuAllocator::new(device),
             kernels: CpuKernels::new(device),
             comm: CpuCommProvider::new(device),
+            vmem: CpuVirtualMemory::new(device),
+            ipc: CpuIpcMemory::new(device),
             default_stream: Arc::new(CpuStream::new(device, StreamPriority::Normal)),
         })
     }
@@ -138,8 +172,14 @@ impl DeviceContext for CpuContext {
         None
     }
     fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
-        // Heap allocation only: there is no address reservation to hand out.
-        None
+        // Always offered: `vmem.rs` implements the contract over the heap, so
+        // the engine's growable-KV path is the same code here as on CUDA.
+        Some(&self.vmem)
+    }
+    fn ipc_memory(&self) -> Option<&dyn IpcMemory> {
+        // Always offered: `ipc.rs` shares Device memory between processes via
+        // POSIX shared memory.
+        Some(&self.ipc)
     }
     fn root_partition(&self) -> Option<&dyn ComputePartition> {
         // Nothing to partition: this backend runs inline on the calling thread.

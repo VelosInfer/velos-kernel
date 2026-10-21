@@ -215,3 +215,96 @@ pub trait VirtualMemory: Send + Sync {
     /// [`Event`](crate::stream::Event).
     unsafe fn unmap(&self, range: VirtualRange, offset: usize, size: usize) -> Result<()>;
 }
+
+/// Opaque, backend-defined token that lets another process map an allocation
+/// exported with [`IpcMemory::export`] (e.g. the 64 bytes of a CUDA IPC handle).
+///
+/// Plain bytes on purpose: the owner can ship it over any channel (a socket, a
+/// file) without the transport knowing the backend. It carries neither a size
+/// nor a device; the exporter conveys the size out of band.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpcMemHandle(pub Vec<u8>);
+
+/// An allocation of another process, mapped into this one by
+/// [`IpcMemory::import`].
+///
+/// Plain data with no `Drop`, like [`Allocation`]: the importer decides when the
+/// mapping goes away, via [`IpcMemory::close`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportedMemory {
+    /// Address of the mapping **in this process**. Generally different from the
+    /// exporter's address, so never exchange raw pointers between processes.
+    pub ptr: DevicePtr,
+    /// Device the mapping lives on.
+    pub device: DeviceId,
+}
+
+/// How far an [`IpcMemory`] handle reaches.
+///
+/// A caller that decides how to launch workers (separate processes vs threads
+/// of one process) reads this instead of naming a backend: a handle that cannot
+/// leave the process must not be paired with a worker in another process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IpcScope {
+    /// Handles can be imported by other processes on the same machine (the
+    /// driver's IPC, e.g. CUDA legacy IPC).
+    CrossProcess,
+    /// Handles work only among threads of the exporting process. The contract
+    /// is honoured for protocol testing on hosts with no such driver support;
+    /// a handle from another process is refused.
+    InProcess,
+}
+
+/// Sharing device allocations between processes.
+///
+/// Offered only when [`FeatureSet::ipc_memory`](crate::device::FeatureSet::ipc_memory)
+/// is set, via [`DeviceContext::ipc_memory`](crate::backend::DeviceContext::ipc_memory).
+///
+/// This is what lets a long-lived process (a weight daemon) own device memory
+/// while short-lived ones (engine workers) borrow it: the owner keeps the
+/// allocation alive across a worker's restart, and the new worker maps it again
+/// instead of reloading. The owner allocates through [`DeviceAllocator`] as
+/// usual and exports the result; importers map it and address it by
+/// `ptr + offset`.
+///
+/// Lifetime is the owner's: an import is valid only while the owner keeps the
+/// allocation alive, and the owner must not deallocate it while an importer
+/// still has it mapped.
+pub trait IpcMemory: Send + Sync {
+    /// Device this operates on. Exporter and importer must use the same
+    /// physical device.
+    fn device(&self) -> DeviceId;
+
+    /// How far this implementation's handles reach; see [`IpcScope`].
+    fn scope(&self) -> IpcScope;
+
+    /// Produces a handle another process can [`import`](Self::import).
+    ///
+    /// `alloc` must be a [`MemoryKind::Device`] allocation from this device's
+    /// [`DeviceAllocator`], and it must cover the **whole** allocation the
+    /// backend handed out (`byte_offset == 0`); sub-ranges are addressed by the
+    /// importer via offsets. Backends may reject allocations their sharing
+    /// mechanism cannot cover with
+    /// [`KernelError::InvalidArgument`](crate::KernelError::InvalidArgument).
+    fn export(&self, alloc: &Allocation) -> Result<IpcMemHandle>;
+
+    /// Maps the allocation behind `handle` into this process.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must come from [`export`](Self::export) on the same physical
+    /// device, and the exporting allocation must outlive the returned mapping.
+    /// The mapping's size is not recorded in the handle; the caller must stay
+    /// within the size the exporter reported.
+    unsafe fn import(&self, handle: &IpcMemHandle) -> Result<ImportedMemory>;
+
+    /// Unmaps an import. Does **not** free the owner's memory.
+    ///
+    /// # Safety
+    ///
+    /// `mapping` must come from [`import`](Self::import) on this instance, must
+    /// not be closed twice, and no enqueued-but-unfinished stream work may still
+    /// access it.
+    unsafe fn close(&self, mapping: ImportedMemory) -> Result<()>;
+}

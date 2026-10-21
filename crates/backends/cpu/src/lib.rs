@@ -24,7 +24,10 @@
 //! │               CpuPlugin:  registration record (BackendPlugin)
 //! ├── context.rs  CpuContext: properties, capabilities, handle roots
 //! ├── stream.rs   CpuStream / CpuEvent: inline-completion stream
-//! ├── alloc.rs    CpuAllocator: heap allocation behind DevicePtr
+//! ├── alloc.rs    CpuAllocator: heap / shared-memory allocation behind DevicePtr
+//! ├── vmem.rs     CpuVirtualMemory: heap-slab VirtualMemory + accounting
+//! ├── shm.rs      POSIX shared-memory blocks (rustix) behind Device memory
+//! ├── ipc.rs      CpuIpcMemory: IpcMemory shared across processes
 //! └── ops/        operator implementations, one file per group
 //!     ├── norm.rs       NormOps: rms_norm (scalar oracle + NEON variant,
 //!     │                 dispatched through hal_api::variant::VariantSet)
@@ -38,8 +41,11 @@
 
 mod alloc;
 mod context;
+mod ipc;
 mod ops;
+mod shm;
 mod stream;
+mod vmem;
 
 use std::sync::Arc;
 
