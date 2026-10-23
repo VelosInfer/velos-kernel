@@ -385,3 +385,157 @@ int velos_apply_rope(const void* q, const void* k, void* q_rope, void* k_rope,
 }
 
 }  // extern "C"
+
+// Non-speculative sampling. These shims mirror the pinned FlashInfer sampling,
+// renorm and topk entry points, without Python/TVM or hidden device allocation.
+#include <flashinfer/sampling.cuh>
+#include <flashinfer/topk.cuh>
+#include <flashinfer/air_top_p.cuh>
+
+struct VelosSamplingParams {
+  float* input;
+  void* output;
+  uint8_t* valid;
+  int32_t* indices;
+  float* temperature;
+  int32_t* top_k;
+  float* top_p;
+  float* min_p;
+  uint64_t* seed;
+  uint64_t* offset;
+  float temperature_value;
+  int32_t top_k_value;
+  float top_p_value;
+  float min_p_value;
+  uint64_t seed_value;
+  uint64_t offset_value;
+  uint32_t rows, vocab, samples;
+  int32_t joint, deterministic;
+};
+
+namespace {
+namespace fs = flashinfer::sampling;
+size_t sampling_align(size_t n) { return (n + 255) & ~size_t(255); }
+size_t sampling_softmax_bytes(uint32_t r, uint32_t v) {
+  return r <= 128 && v >= 24576
+      ? sampling_align(size_t(r) * ((size_t(v) + 8191) / 8192) * sizeof(fs::PartialSoftmaxResult)) : 0;
+}
+size_t sampling_radix_bytes(uint32_t r) {
+  // num_groups <= rows. Reset before EVERY invocation, including graph replay.
+  return sampling_align(size_t(r) * sizeof(fs::RadixRowState));
+}
+size_t sampling_air_bytes(uint32_t r, uint32_t v) {
+  using namespace fs::air_top_p;
+  // Reserve the deterministic (larger uint64 histogram) layout for both modes.
+  return sampling_align(sizeof(Counter<float>) * size_t(r)) +
+         sampling_align(sizeof(uint64_t) * NUM_BUCKETS * size_t(r)) +
+         sampling_align(sizeof(IdxT) * NUM_BUCKETS * size_t(r)) +
+         2 * sampling_align(sizeof(float) * size_t(calcBufLen<float>(v)) * r);
+}
+cudaError_t sampling_softmax(float* in, float* out, const VelosSamplingParams& p,
+                            float* temp, float t, void* ws, size_t bytes, cudaStream_t stream) {
+  return fs::OnlineSoftmax<float>(in, out, p.rows, p.vocab, temp, t, ws, bytes, false, stream);
+}
+cudaError_t sampling_topk(float* in, float* out, const VelosSamplingParams& p,
+                         void* ws, bool mask, cudaStream_t stream) {
+  auto status = cudaMemsetAsync(ws, 0, sampling_radix_bytes(p.rows), stream);
+  if (status != cudaSuccess) return status;
+  auto states = static_cast<fs::RadixRowState*>(ws);
+  return mask ? fs::RadixTopKMaskLogitsMultiCTA<float, int32_t>(
+                    in, out, p.top_k, p.rows, p.top_k_value, p.vocab, states, stream)
+              : fs::RadixTopKRenormProbMultiCTA<float, int32_t>(
+                    in, out, p.top_k, p.rows, p.top_k_value, p.vocab, states, stream);
+}
+}  // namespace
+
+extern "C" size_t velos_sampling_workspace_size(int op, uint32_t rows, uint32_t vocab) {
+  switch (op) {
+    case 0: return sampling_softmax_bytes(rows, vocab);
+    case 8: case 10: return sampling_radix_bytes(rows);
+    case 9: return vocab < fs::air_top_p::NUM_BUCKETS ? 0 : sampling_air_bytes(rows, vocab);
+    case 6: case 7:
+      return 2 * sampling_align(size_t(rows) * vocab * sizeof(float)) +
+             std::max(sampling_radix_bytes(rows), sampling_softmax_bytes(rows, vocab));
+    default: return 0;
+  }
+}
+
+extern "C" int velos_sampling(int op, const VelosSamplingParams* params, void* workspace,
+                               size_t workspace_size, cudaStream_t stream) {
+  const auto& p = *params;
+  if (workspace_size < velos_sampling_workspace_size(op, p.rows, p.vocab))
+    return int(cudaErrorInvalidValue);
+  auto out = static_cast<int32_t*>(p.output);
+  auto matrix_out = static_cast<float*>(p.output);
+  auto valid = reinterpret_cast<bool*>(p.valid);
+  const bool deterministic = p.deterministic != 0;
+  switch (op) {
+    case 0:
+      return sampling_softmax(p.input, matrix_out, p, p.temperature, p.temperature_value,
+                              workspace, workspace_size, stream);
+    case 1:
+      return fs::SamplingFromProb<float, int32_t>(p.input, out, valid, p.indices, p.samples,
+          p.vocab, deterministic, p.seed, p.seed_value, p.offset, p.offset_value, stream);
+    case 2:
+      return fs::SamplingFromLogits<float, int32_t>(p.input, out, p.indices, p.samples,
+          p.vocab, deterministic, p.seed, p.seed_value, p.offset, p.offset_value, stream);
+    case 3:
+      // Upstream host signature spells top_k_arr as T*, while the launched
+      // kernel reads IdType*. Match upstream csrc/sampling.cu's pointer cast.
+      return fs::TopKSamplingFromProb<float, int32_t>(p.input, out, valid, p.indices,
+          reinterpret_cast<float*>(p.top_k), p.samples, p.top_k_value, p.vocab,
+          deterministic, p.seed, p.seed_value, p.offset, p.offset_value, stream);
+    case 4:
+      return fs::TopPSamplingFromProb<float, int32_t>(p.input, out, valid, p.indices,
+          p.top_p, p.samples, p.top_p_value, p.vocab, deterministic,
+          p.seed, p.seed_value, p.offset, p.offset_value, stream);
+    case 5:
+      return fs::MinPSamplingFromProb<float, int32_t>(p.input, p.min_p, out, valid,
+          p.indices, p.samples, p.min_p_value, p.vocab, deterministic,
+          p.seed, p.seed_value, p.offset, p.offset_value, stream);
+    case 6: case 7: {
+      const size_t matrix_bytes = sampling_align(size_t(p.rows) * p.vocab * sizeof(float));
+      auto tmp0 = static_cast<float*>(workspace);
+      auto tmp1 = reinterpret_cast<float*>(static_cast<uint8_t*>(workspace) + matrix_bytes);
+      auto scratch = static_cast<uint8_t*>(workspace) + 2 * matrix_bytes;
+      const size_t scratch_size = workspace_size - 2 * matrix_bytes;
+      float* probs = p.input;
+      cudaError_t status;
+      if (p.joint == 0) {
+        status = sampling_topk(p.input, tmp0, p, scratch, op == 7, stream);
+        if (status != cudaSuccess) return status;
+        probs = tmp0;
+        if (op == 7) {
+          status = sampling_softmax(tmp0, tmp1, p, nullptr, 1.0f, scratch, scratch_size, stream);
+          if (status != cudaSuccess) return status;
+          probs = tmp1;
+        }
+        return fs::TopPSamplingFromProb<float, int32_t>(probs, out, valid, p.indices,
+            p.top_p, p.samples, p.top_p_value, p.vocab, deterministic,
+            p.seed, p.seed_value, p.offset, p.offset_value, stream);
+      }
+      if (op == 7) {
+        status = sampling_softmax(p.input, tmp0, p, nullptr, 1.0f, scratch, scratch_size, stream);
+        if (status != cudaSuccess) return status;
+        probs = tmp0;
+      }
+      return fs::TopKTopPSamplingFromProb<float, int32_t>(probs, p.top_k, p.top_p, out,
+          valid, p.indices, p.samples, p.top_k_value, p.top_p_value, p.vocab, deterministic,
+          p.seed, p.seed_value, p.offset, p.offset_value, stream);
+    }
+    case 8: case 10:
+      return sampling_topk(p.input, matrix_out, p, workspace, op == 10, stream);
+    case 9: {
+      if (p.vocab < fs::air_top_p::NUM_BUCKETS)
+        return fs::TopPRenormProb<float>(p.input, matrix_out, p.top_p,
+            p.rows, p.top_p_value, p.vocab, stream);
+      cudaError_t status = deterministic
+          ? fs::air_top_p::AirTopPRenormProb<true, float>(p.input, matrix_out, p.top_p,
+                p.rows, p.top_p_value, p.vocab, workspace, stream)
+          : fs::air_top_p::AirTopPRenormProb<false, float>(p.input, matrix_out, p.top_p,
+                p.rows, p.top_p_value, p.vocab, workspace, stream);
+      return status == cudaSuccess ? cudaGetLastError() : status;
+    }
+    default: return int(cudaErrorInvalidValue);
+  }
+}

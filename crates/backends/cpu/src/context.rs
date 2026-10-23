@@ -77,6 +77,7 @@ fn capabilities() -> Capabilities {
         strided_operands: false,
         broadcasting: false,
         op_groups: vec![
+            OpGroup::Sampling,
             OpGroup::Norm,
             OpGroup::Matmul,
             OpGroup::Attention,
@@ -100,6 +101,7 @@ fn capabilities() -> Capabilities {
         },
         layout_requirements: vec![
             (OpGroup::Norm, LayoutRequirement::Contiguous),
+            (OpGroup::Sampling, LayoutRequirement::Contiguous),
             (OpGroup::Matmul, LayoutRequirement::Contiguous),
             (OpGroup::Attention, LayoutRequirement::Contiguous),
             (OpGroup::Elementwise, LayoutRequirement::Contiguous),
