@@ -194,8 +194,11 @@ pub struct GatedDeltaPrefillOpts {
 /// Device operands for one [`GatedDeltaOps::gated_delta_decode`] call, one token
 /// per batch row.
 ///
-/// `q`/`k`/`v`/`out` share one floating dtype; the raw gate projections are
-/// `f32`. The gates are formed in-kernel (see the [module docs](self)):
+/// `q`/`k`/`v`/`out` share one floating dtype. The raw gate projections `a`/`b`
+/// share a dtype that is either `f32` or that same activation dtype — the
+/// latter is what a model's gate projections emit, so they need no cast before
+/// the launch (as with [`GdnGatingData`]). `A_log`/`dt_bias` are `f32`. The
+/// gates are formed in-kernel, in f32 (see the [module docs](self)):
 /// `α = exp(−exp(A_log) · softplus(a + dt_bias))`, `β = sigmoid(b)`.
 pub struct GatedDeltaDecodeData<'a> {
     /// Query `[batch, num_q_heads, K]`.
@@ -206,9 +209,9 @@ pub struct GatedDeltaDecodeData<'a> {
     pub v: TensorRef<'a>,
     /// Output `[batch, HV, V]`, same dtype as `q`.
     pub out: TensorMut<'a>,
-    /// Raw decay projection `a`, `[batch, HV]`, `f32`.
+    /// Raw decay projection `a`, `[batch, HV]`, `f32` or `q`'s dtype.
     pub a: TensorRef<'a>,
-    /// Raw write-strength projection `b`, `[batch, HV]`, `f32`.
+    /// Raw write-strength projection `b`, `[batch, HV]`, same dtype as `a`.
     pub b: TensorRef<'a>,
     /// Per-head log-decay parameter `A_log`, `[HV]`, `f32`.
     pub a_log: TensorRef<'a>,

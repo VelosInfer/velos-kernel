@@ -27,8 +27,8 @@ unsafe extern "C" {
         k: *const c_void,
         v: *const c_void,
         out: *mut c_void,
-        a: *const f32,
-        b: *const f32,
+        a: *const c_void,
+        b: *const c_void,
         a_log: *const f32,
         dt_bias: *const f32,
         pool: *mut f32,
@@ -41,6 +41,7 @@ unsafe extern "C" {
         k_dim: i32,
         v_dim: i32,
         dtype: i32,
+        gates_f32: i32,
         vblocks: i32,
         stream: *mut c_void,
     ) -> i32;
@@ -219,6 +220,8 @@ pub(crate) struct DecodeArgs {
     /// [`ops::gated_delta::v_blocks_for`](crate::ops::gated_delta).
     pub(crate) vblocks: u32,
     pub(crate) dtype: DType,
+    /// Whether `a`/`b` are `f32`; otherwise they are stored as `dtype`.
+    pub(crate) gates_f32: bool,
 }
 
 /// Enqueues the recurrent-update decode kernel on `stream`, returning the name
@@ -240,8 +243,8 @@ pub(crate) fn gated_delta_decode(
             addr(args.k) as *const c_void,
             addr(args.v) as *const c_void,
             addr(args.out) as *mut c_void,
-            addr(args.a) as *const f32,
-            addr(args.b) as *const f32,
+            addr(args.a) as *const c_void,
+            addr(args.b) as *const c_void,
             addr(args.a_log) as *const f32,
             addr(args.dt_bias) as *const f32,
             addr(args.pool) as *mut f32,
@@ -254,6 +257,7 @@ pub(crate) fn gated_delta_decode(
             args.k_dim as i32,
             args.v_dim as i32,
             dtype,
+            args.gates_f32 as i32,
             args.vblocks as i32,
             stream as *mut c_void,
         )

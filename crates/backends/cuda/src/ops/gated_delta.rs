@@ -424,7 +424,8 @@ impl GatedDeltaOps for CudaKernels {
         const OP: &str = "gated_delta_decode";
         #[cfg(feature = "velos_kernels")]
         {
-            // q/k/v/out share one floating dtype; the gates and the pool are f32.
+            // q/k/v/out share one floating dtype; the raw gates `a`/`b` are f32
+            // or that same dtype; `A_log`/`dt_bias` and the pool are f32.
             check_operands(
                 OP,
                 self.device,
@@ -441,15 +442,29 @@ impl GatedDeltaOps for CudaKernels {
                 &[
                     Operand { desc: &data.a.desc, device: data.a.device },
                     Operand { desc: &data.b.desc, device: data.b.device },
+                ],
+            )?;
+            check_operands(
+                OP,
+                self.device,
+                &[
                     Operand { desc: &data.a_log.desc, device: data.a_log.device },
                     Operand { desc: &data.dt_bias.desc, device: data.dt_bias.device },
                     Operand { desc: &state.pool.desc, device: state.pool.device },
                 ],
             )?;
-            if data.a.desc.dtype != DType::F32 {
+            if data.a_log.desc.dtype != DType::F32 {
                 return Err(KernelError::DTypeMismatch {
                     op: OP,
                     expected: DType::F32,
+                    actual: data.a_log.desc.dtype,
+                });
+            }
+            let gates_f32 = data.a.desc.dtype == DType::F32;
+            if !gates_f32 && data.a.desc.dtype != data.q.desc.dtype {
+                return Err(KernelError::DTypeMismatch {
+                    op: OP,
+                    expected: data.q.desc.dtype,
                     actual: data.a.desc.dtype,
                 });
             }
@@ -519,6 +534,7 @@ impl GatedDeltaOps for CudaKernels {
                 v_dim: vd as u32,
                 vblocks,
                 dtype: data.q.desc.dtype,
+                gates_f32,
             };
             let stream = crate::stream::raw_stream(OP, lc)?;
             let variant = crate::kernels::gated_delta_decode(OP, &args, stream)?;

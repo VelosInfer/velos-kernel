@@ -66,8 +66,11 @@ struct DecodeArgs {
     k: *const u8,
     v: *const u8,
     out: *mut u8,
-    a: *const f32,
-    b: *const f32,
+    /// Raw projections: `f32` when [`gates_f32`](Self::gates_f32), else the
+    /// activation dtype `E`.
+    a: *const u8,
+    b: *const u8,
+    gates_f32: bool,
     a_log: *const f32,
     dt_bias: *const f32,
     pool: *mut f32,
@@ -299,6 +302,18 @@ unsafe fn gated_delta_prefill_scalar<E: Element>(a: &PrefillArgs) {
     }
 }
 
+/// Reads raw gate projection `i`, stored as `f32` or as the activation dtype.
+#[inline]
+unsafe fn gate<E: Element>(p: *const u8, i: usize, f32_gates: bool) -> f32 {
+    unsafe {
+        if f32_gates {
+            *(p as *const f32).add(i)
+        } else {
+            (*(p as *const E).add(i)).to_f32()
+        }
+    }
+}
+
 /// Reference decode: one token per batch row, gates formed in-kernel, state
 /// read-modify-written in place.
 unsafe fn gated_delta_decode_scalar<E: Element>(a: &DecodeArgs) {
@@ -327,8 +342,8 @@ unsafe fn gated_delta_decode_scalar<E: Element>(a: &DecodeArgs) {
                     kbuf[i] = (*k_row.add(i)).to_f32();
                 }
                 let (alpha, beta) = decode_gates(
-                    *a.a.add(j * hv + h),
-                    *a.b.add(j * hv + h),
+                    gate::<E>(a.a, j * hv + h, a.gates_f32),
+                    gate::<E>(a.b, j * hv + h, a.gates_f32),
                     *a.a_log.add(h),
                     *a.dt_bias.add(h),
                 );
@@ -621,15 +636,30 @@ impl GatedDeltaOps for CpuKernels {
             &[
                 Operand { desc: &data.a.desc, device: data.a.device },
                 Operand { desc: &data.b.desc, device: data.b.device },
+            ],
+        )?;
+        check_operands(
+            OP,
+            self.device,
+            &[
                 Operand { desc: &data.a_log.desc, device: data.a_log.device },
                 Operand { desc: &data.dt_bias.desc, device: data.dt_bias.device },
                 Operand { desc: &state.pool.desc, device: state.pool.device },
             ],
         )?;
-        if data.a.desc.dtype != DType::F32 {
+        if data.a_log.desc.dtype != DType::F32 {
             return Err(KernelError::DTypeMismatch {
                 op: OP,
                 expected: DType::F32,
+                actual: data.a_log.desc.dtype,
+            });
+        }
+        // The raw projections are f32, or else exactly the activation dtype.
+        let gates_f32 = data.a.desc.dtype == DType::F32;
+        if !gates_f32 && data.a.desc.dtype != data.q.desc.dtype {
+            return Err(KernelError::DTypeMismatch {
+                op: OP,
+                expected: data.q.desc.dtype,
                 actual: data.a.desc.dtype,
             });
         }
@@ -671,8 +701,9 @@ impl GatedDeltaOps for CpuKernels {
             k: host_ptr(data.k.ptr) as *const u8,
             v: host_ptr(data.v.ptr) as *const u8,
             out: host_ptr(data.out.ptr),
-            a: host_ptr(data.a.ptr) as *const f32,
-            b: host_ptr(data.b.ptr) as *const f32,
+            a: host_ptr(data.a.ptr) as *const u8,
+            b: host_ptr(data.b.ptr) as *const u8,
+            gates_f32,
             a_log: host_ptr(data.a_log.ptr) as *const f32,
             dt_bias: host_ptr(data.dt_bias.ptr) as *const f32,
             pool: host_ptr(state.pool.ptr) as *mut f32,
@@ -1028,8 +1059,9 @@ mod tests {
             k: k.as_ptr() as *const u8,
             v: v.as_ptr() as *const u8,
             out: got_out.as_mut_ptr() as *mut u8,
-            a: a.as_ptr(),
-            b: b.as_ptr(),
+            a: a.as_ptr() as *const u8,
+            b: b.as_ptr() as *const u8,
+            gates_f32: true,
             a_log: a_log.as_ptr(),
             dt_bias: dt_bias.as_ptr(),
             pool: got_pool.as_mut_ptr(),
