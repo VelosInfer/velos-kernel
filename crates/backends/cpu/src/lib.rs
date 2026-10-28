@@ -41,6 +41,7 @@
 
 mod alloc;
 mod context;
+mod graph;
 mod ipc;
 mod ops;
 mod shm;

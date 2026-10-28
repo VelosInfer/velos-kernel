@@ -14,6 +14,7 @@ use hal_api::shape::{LayoutRequirement, MAX_RANK};
 use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 
 use crate::alloc::CpuAllocator;
+use crate::graph::CpuGraphCapture;
 use crate::ipc::CpuIpcMemory;
 use crate::ops::{CpuCommProvider, CpuKernels};
 use crate::stream::CpuStream;
@@ -89,13 +90,16 @@ fn capabilities() -> Capabilities {
             OpGroup::LinearAttention,
             OpGroup::Moe,
         ],
-        // Inline execution: no concurrency features. `virtual_memory` and
-        // `ipc_memory` are the ones this backend does offer, both with nothing
-        // to probe: `vmem.rs` implements the contract over the heap, so the
-        // engine's growable-KV path runs here unchanged, and `ipc.rs` shares
-        // Device memory between processes over POSIX shared memory, so the
-        // weight-daemon protocol runs with a real owner and worker process.
+        // Inline execution: no concurrency features. `virtual_memory`,
+        // `ipc_memory` and `graph_capture` are the ones this backend does
+        // offer, all with nothing to probe: `vmem.rs` implements the contract
+        // over the heap, so the engine's growable-KV path runs here unchanged;
+        // `ipc.rs` shares Device memory between processes over POSIX shared
+        // memory, so the weight-daemon protocol runs with a real owner and
+        // worker process; and `graph.rs` records and replays a stream's work in
+        // software, so the engine's graph path runs on a host with no GPU.
         features: FeatureSet {
+            graph_capture: true,
             virtual_memory: true,
             ipc_memory: true,
             ..FeatureSet::default()
@@ -131,6 +135,8 @@ pub(crate) struct CpuContext {
     vmem: CpuVirtualMemory,
     /// Always present, like `vmem`: `ipc.rs` needs no hardware support.
     ipc: CpuIpcMemory,
+    /// Always present, like `vmem`: `graph.rs` is pure software.
+    graph: CpuGraphCapture,
     default_stream: Arc<dyn Stream>,
 }
 
@@ -145,6 +151,7 @@ impl CpuContext {
             comm: CpuCommProvider::new(device),
             vmem: CpuVirtualMemory::new(device),
             ipc: CpuIpcMemory::new(device),
+            graph: CpuGraphCapture::new(device),
             default_stream: Arc::new(CpuStream::new(device, StreamPriority::Normal)),
         })
     }
@@ -173,7 +180,10 @@ impl DeviceContext for CpuContext {
         &self.default_stream
     }
     fn graph_capture(&self) -> Option<&dyn GraphCapture> {
-        None
+        // Always offered: `graph.rs` records a stream's work as closures and
+        // replays them, so the engine's graph path is the same code here as on
+        // CUDA.
+        Some(&self.graph)
     }
     fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
         // Always offered: `vmem.rs` implements the contract over the heap, so

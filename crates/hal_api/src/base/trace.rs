@@ -88,6 +88,10 @@ pub struct OpCall<'a> {
     /// single implementation, when it declines to report, or when the launch
     /// failed before dispatch.
     pub variant: Option<&'static str>,
+    /// The launch was issued while the executor's stream was being captured,
+    /// so it was *recorded* into a graph rather than run. Replays of that graph
+    /// are reported once each, as `graph_launch`, not per recorded op.
+    pub captured: bool,
 }
 
 /// `rms_norm cpu:0 out=F32[4,8] input=F32[4,8] weight=F32[8] variant=neon_f32x4`
@@ -99,6 +103,9 @@ impl fmt::Display for OpCall<'_> {
         }
         if let Some(variant) = self.variant {
             write!(f, " variant={variant}")?;
+        }
+        if self.captured {
+            f.write_str(" captured")?;
         }
         Ok(())
     }
@@ -216,6 +223,7 @@ mod tests {
             },
             operands,
             variant,
+            captured: false,
         }
     }
 
@@ -244,6 +252,9 @@ mod tests {
             call(&operands[2..], None).to_string(),
             "rms_norm cpu:0 weight=F32[8]"
         );
+        // A recorded (not executed) launch is marked as such.
+        let recorded = OpCall { captured: true, ..call(&operands[2..], None) };
+        assert_eq!(recorded.to_string(), "rms_norm cpu:0 weight=F32[8] captured");
     }
 
     #[test]

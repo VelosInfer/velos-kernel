@@ -28,6 +28,7 @@ use hal_api::variant::{Variant, VariantSet};
 
 use super::fp8::{f32_to_e4m3, E4M3_MAX};
 use super::{host_ptr, CpuKernels};
+use crate::stream::submit;
 
 /// Selection key: the *source* element type. The pack is source-dtype-generic
 /// (read as `E`, widen to f32, encode), so the dtype alone picks the variant.
@@ -83,7 +84,7 @@ impl QuantOps for CpuKernels {
         &self,
         out: QuantizedTensorMut<'_>,
         src: TensorRef<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace
+        lc: &LaunchCtx<'_>, // inline execution (or recorded): no workspace
     ) -> Result<LaunchInfo> {
         const OP: &str = "quantize";
 
@@ -171,20 +172,13 @@ impl QuantOps for CpuKernels {
 
         let key = QuantizeKey { dtype: src.desc.dtype };
         let variant = QUANTIZE.select(&key)?;
+        let (kernel, packed, scales, x, layout) =
+            (variant.kernel, out.packed.ptr, out.scales.ptr, src.ptr, out.scale_layout);
         // SAFETY: dtype-checked pointers; `m`/`k` describe in-bounds elements of
         // both the contiguous src and packed buffers; scales sized above.
-        unsafe {
-            (variant.kernel)(
-                host_ptr(out.packed.ptr),
-                host_ptr(out.scales.ptr) as *mut f32,
-                host_ptr(src.ptr),
-                m,
-                k,
-                rows,
-                cols,
-                out.scale_layout,
-            );
-        }
+        submit(lc, move || unsafe {
+            kernel(host_ptr(packed), host_ptr(scales) as *mut f32, host_ptr(x), m, k, rows, cols, layout);
+        });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 }

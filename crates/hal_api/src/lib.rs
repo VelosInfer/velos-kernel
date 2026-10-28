@@ -105,8 +105,8 @@ pub use crate::quant::{
 pub use crate::registry::Registry;
 pub use crate::shape::{DimRange, Layout, LayoutRequirement, Shape, Strides, MAX_RANK};
 pub use crate::stream::{
-    ComputePartition, Event, ExecutableGraph, GraphCapture, LaunchCtx, LaunchInfo, Stream,
-    StreamPriority,
+    CaptureMode, CaptureOptions, CaptureStatus, ComputePartition, Event, ExecutableGraph,
+    GraphCapture, LaunchCtx, LaunchInfo, Stream, StreamPriority,
 };
 pub use crate::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 pub use crate::variant::{Variant, VariantSet};

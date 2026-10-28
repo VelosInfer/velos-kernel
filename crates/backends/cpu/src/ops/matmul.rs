@@ -37,7 +37,8 @@ use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 
 use super::fp8::fp8_e4m3_to_f32;
-use super::{host_ptr, CpuKernels};
+use super::{detach, detach_mut, host_ptr, CpuKernels};
+use crate::stream::submit;
 
 const OP: &str = "quant_grouped_gemm";
 
@@ -79,7 +80,7 @@ impl MatmulOps for CpuKernels {
         a: QuantizedTensorRef<'_>,
         b: QuantizedTensorRef<'_>,
         form: GroupedForm<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
+        lc: &LaunchCtx<'_>, // inline execution (or recorded)
     ) -> Result<LaunchInfo> {
         if matches!(form, GroupedForm::Offsets { .. }) {
             return Err(KernelError::UnsupportedConfig {
@@ -118,17 +119,19 @@ impl MatmulOps for CpuKernels {
         // SAFETY: pointers are this backend's host addresses; the descriptors
         // and block dims below address in-bounds elements, and dtype dispatch
         // matches the output storage type.
-        match out.desc.dtype {
-            DType::F32 => unsafe { run::<f32>(&out, &a, &b, &form, a_blk, b_blk) },
-            DType::F16 => unsafe { run::<f16>(&out, &a, &b, &form, a_blk, b_blk) },
-            DType::Bf16 => unsafe { run::<bf16>(&out, &a, &b, &form, a_blk, b_blk) },
+        let kernel: GroupedFn = match out.desc.dtype {
+            DType::F32 => run::<f32>,
+            DType::F16 => run::<f16>,
+            DType::Bf16 => run::<bf16>,
             other => {
                 return Err(KernelError::UnsupportedConfig {
                     op: OP,
                     detail: format!("quant_grouped_gemm reference supports F32/F16/Bf16 output, got {other:?}"),
                 })
             }
-        }
+        };
+        let (out, a, b, form) = (detach_mut(&out), detach_quant(a), detach_quant(b), detach_form(form));
+        submit(lc, move || unsafe { kernel(&out, &a, &b, &form, a_blk, b_blk) });
         Ok(LaunchInfo::with_variant("scalar"))
     }
 
@@ -179,7 +182,7 @@ impl MatmulOps for CpuKernels {
         out: TensorMut<'_>,
         a: QuantizedTensorRef<'_>,
         b: QuantizedTensorRef<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
+        lc: &LaunchCtx<'_>, // inline execution (or recorded)
     ) -> Result<LaunchInfo> {
         const OP: &str = "quant_gemm";
         // Operand contract: FP8 e4m3 packed inputs, right device, block scales —
@@ -214,17 +217,19 @@ impl MatmulOps for CpuKernels {
         // SAFETY: pointers are this backend's host addresses; the descriptors
         // and block dims below address in-bounds elements, and dtype dispatch
         // matches the output storage type.
-        match out.desc.dtype {
-            DType::F32 => unsafe { run_dense::<f32>(&out, &a, &b, a_blk, b_blk) },
-            DType::F16 => unsafe { run_dense::<f16>(&out, &a, &b, a_blk, b_blk) },
-            DType::Bf16 => unsafe { run_dense::<bf16>(&out, &a, &b, a_blk, b_blk) },
+        let kernel: DenseFn = match out.desc.dtype {
+            DType::F32 => run_dense::<f32>,
+            DType::F16 => run_dense::<f16>,
+            DType::Bf16 => run_dense::<bf16>,
             other => {
                 return Err(KernelError::UnsupportedConfig {
                     op: OP,
                     detail: format!("quant_gemm reference supports F32/F16/Bf16 output, got {other:?}"),
                 })
             }
-        }
+        };
+        let (out, a, b) = (detach_mut(&out), detach_quant(a), detach_quant(b));
+        submit(lc, move || unsafe { kernel(&out, &a, &b, a_blk, b_blk) });
         Ok(LaunchInfo::with_variant("scalar"))
     }
 
@@ -233,7 +238,7 @@ impl MatmulOps for CpuKernels {
         out: TensorMut<'_>,
         a: TensorRef<'_>,
         b: TensorRef<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
+        lc: &LaunchCtx<'_>, // inline execution (or recorded)
     ) -> Result<LaunchInfo> {
         const OP: &str = "gemm";
         // Plain float GEMM: a/b/out share one float dtype, no quantization.
@@ -259,18 +264,65 @@ impl MatmulOps for CpuKernels {
         // SAFETY: pointers are this backend's host addresses; the descriptors
         // address in-bounds elements, and dtype dispatch matches the storage type
         // of all three operands (checked equal above).
-        match out.desc.dtype {
-            DType::F32 => unsafe { run_gemm::<f32>(&out, &a, &b) },
-            DType::F16 => unsafe { run_gemm::<f16>(&out, &a, &b) },
-            DType::Bf16 => unsafe { run_gemm::<bf16>(&out, &a, &b) },
+        let kernel: GemmFn = match out.desc.dtype {
+            DType::F32 => run_gemm::<f32>,
+            DType::F16 => run_gemm::<f16>,
+            DType::Bf16 => run_gemm::<bf16>,
             other => {
                 return Err(KernelError::UnsupportedConfig {
                     op: OP,
                     detail: format!("gemm reference supports F32/F16/Bf16, got {other:?}"),
                 })
             }
-        }
+        };
+        let (out, a, b) = (detach_mut(&out), detach(a), detach(b));
+        submit(lc, move || unsafe { kernel(&out, &a, &b) });
         Ok(LaunchInfo::with_variant("scalar"))
+    }
+}
+
+// ── recording support ───────────────────────────────────────────────────────
+
+/// The dtype-monomorphised kernels, picked before submission so the recorded
+/// launch is a plain call.
+type GroupedFn = unsafe fn(
+    &TensorMut<'_>,
+    &QuantizedTensorRef<'_>,
+    &QuantizedTensorRef<'_>,
+    &GroupedForm<'_>,
+    (usize, usize),
+    (usize, usize),
+);
+type DenseFn = unsafe fn(
+    &TensorMut<'_>,
+    &QuantizedTensorRef<'_>,
+    &QuantizedTensorRef<'_>,
+    (usize, usize),
+    (usize, usize),
+);
+type GemmFn = unsafe fn(&TensorMut<'_>, &TensorRef<'_>, &TensorRef<'_>);
+
+/// [`detach`] for every view inside a quantized operand.
+fn detach_quant(q: QuantizedTensorRef<'_>) -> QuantizedTensorRef<'static> {
+    QuantizedTensorRef {
+        packed: detach(q.packed),
+        scales: detach(q.scales),
+        zero_points: q.zero_points.map(detach),
+        group_bias: q.group_bias.map(detach),
+        scheme: q.scheme,
+        pack: q.pack,
+        scale_layout: q.scale_layout,
+        logical_shape: q.logical_shape,
+    }
+}
+
+/// [`detach`] for the grouping metadata's view.
+fn detach_form(form: GroupedForm<'_>) -> GroupedForm<'static> {
+    match form {
+        GroupedForm::Contiguous { m_indices } => GroupedForm::Contiguous { m_indices: detach(m_indices) },
+        GroupedForm::Masked { masked_m, expected_m } => {
+            GroupedForm::Masked { masked_m: detach(masked_m), expected_m }
+        }
     }
 }
 

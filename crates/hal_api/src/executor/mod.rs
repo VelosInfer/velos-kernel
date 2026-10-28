@@ -94,6 +94,7 @@ use crate::backend::{DeviceContext, Kernels};
 use crate::error::Result;
 use crate::memory::{Allocation, MemoryKind, Workspace};
 use crate::stream::{LaunchCtx, LaunchInfo, Stream};
+use crate::stream::{CaptureOptions, CaptureStatus, ExecutableGraph};
 use crate::tensor::{DevicePtr, TensorMut};
 use crate::trace::{self, OpCall, OpTrace, Operand};
 
@@ -312,6 +313,9 @@ impl Executor {
                 device: self.ctx.device(),
                 operands,
                 variant: result.as_ref().ok().and_then(variant),
+                // Asked only when someone is listening, so an untraced launch
+                // never pays for the capture-state query.
+                captured: self.is_capturing(),
             };
             for g in &self.post {
                 if g.gate.is_enabled() {
@@ -484,12 +488,120 @@ impl Executor {
     /// runs, so dropping it after prepare is fine). This is a plain host
     /// allocation, outside any device arena, so it does not affect a sizing dry
     /// run's measured device high-water mark.
+    ///
+    /// Rejected with
+    /// [`KernelError::CaptureViolation`](crate::KernelError::CaptureViolation) while this executor's
+    /// stream is capturing: a page-locked allocation is not recordable, and the
+    /// guard's free-on-drop would leave a captured copy reading freed memory.
     pub fn pinned_scratch(&self, bytes: usize) -> Result<PinnedScratch> {
+        if self.is_capturing() {
+            return Err(crate::KernelError::CaptureViolation {
+                op: "pinned_scratch",
+                reason: "allocating page-locked memory cannot be recorded",
+            });
+        }
         let alloc = self
             .ctx
             .allocator()
             .allocate(bytes.max(1), 64, MemoryKind::HostPinned)?;
         Ok(PinnedScratch { ctx: self.ctx.clone(), alloc })
+    }
+}
+
+// ── graph capture ───────────────────────────────────────────────────────────
+
+impl Executor {
+    /// Records everything `f` enqueues through this executor into a graph.
+    ///
+    /// A convenience over the bound context's
+    /// [`GraphCapture`](crate::stream::GraphCapture) that pairs the calls for
+    /// the caller: it begins capturing this executor's stream, runs `f`, and
+    /// ends the capture — or, if `f` fails (or panics), aborts it and returns
+    /// `f`'s error, never the abort's. Which work goes into a graph, and at which
+    /// sizes, is entirely the caller's decision: launches inside `f` are
+    /// forwarded exactly as outside it, and nothing here looks at which
+    /// operations they are.
+    ///
+    /// Errors:
+    /// - [`KernelError::CaptureViolation`](crate::KernelError::CaptureViolation) in sizing (dry-run) mode, where every
+    ///   op is skipped and the graph would be empty;
+    /// - [`KernelError::Unsupported`](crate::KernelError::Unsupported) when the context offers no capture (see
+    ///   [`FeatureSet::graph_capture`](crate::device::FeatureSet::graph_capture));
+    /// - whatever `begin_capture`, `f`, or `end_capture` reports.
+    pub fn capture<F>(&self, opts: CaptureOptions, f: F) -> Result<Box<dyn ExecutableGraph>>
+    where
+        F: FnOnce(&Executor) -> Result<()>,
+    {
+        const OP: &str = "capture";
+        if self.is_sizing() {
+            return Err(crate::KernelError::CaptureViolation {
+                op: OP,
+                reason: "sizing (dry-run) mode skips every op, so the graph would be empty",
+            });
+        }
+        let capture = self.ctx.graph_capture().ok_or(crate::KernelError::Unsupported {
+            op: OP,
+            backend: self.kernels().backend_name(),
+        })?;
+        capture.begin_capture(&*self.stream, opts)?;
+        // Disarmed once the capture has been ended or aborted below; still armed
+        // only if `f` unwinds, in which case it aborts on the way out.
+        let mut guard = AbortOnDrop { capture, stream: &*self.stream, armed: true };
+        let recorded = f(self);
+        guard.armed = false;
+        match recorded {
+            Ok(()) => capture.end_capture(&*self.stream),
+            Err(e) => {
+                // First error wins: the caller wants to know why recording
+                // failed, not that cleaning up after it also did.
+                let _ = capture.abort_capture(&*self.stream);
+                Err(e)
+            }
+        }
+    }
+
+    /// Replays `graph` on this executor's stream.
+    ///
+    /// Goes through the same hook funnel as a launch, reported as one
+    /// `graph_launch` with no operands (the recorded ops were reported when they
+    /// were captured), and is skipped in sizing mode like any other launch.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`ExecutableGraph::launch`]: every address the graph recorded
+    /// must still be alive and hold valid input for this replay.
+    pub unsafe fn launch_graph(&self, graph: &dyn ExecutableGraph) -> Result<()> {
+        self.intercept("graph_launch", &[], || {
+            // SAFETY: forwarded verbatim from this method's own contract.
+            unsafe { graph.launch(&*self.stream)? };
+            Ok(LaunchInfo::default())
+        })
+        .map(|_| ())
+    }
+
+    /// Whether this executor's stream is being captured. A failing status query
+    /// counts as "not capturing": it only drives guards and trace marks, and
+    /// the real launch path reports the same failure on its own.
+    fn is_capturing(&self) -> bool {
+        self.stream
+            .capture_status()
+            .is_ok_and(|s| s != CaptureStatus::Idle)
+    }
+}
+
+/// Aborts an open capture if [`Executor::capture`]'s closure unwinds, so a
+/// panicking caller does not leave the stream stuck in capture mode.
+struct AbortOnDrop<'a> {
+    capture: &'a dyn crate::stream::GraphCapture,
+    stream: &'a dyn Stream,
+    armed: bool,
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.capture.abort_capture(self.stream);
+        }
     }
 }
 

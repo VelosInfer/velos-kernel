@@ -26,6 +26,7 @@ use hal_api::tensor::{TensorMut, TensorRef};
 use hal_api::variant::{Variant, VariantSet};
 
 use super::{check_operands, host_ptr, CpuKernels, Operand};
+use crate::stream::submit;
 
 /// Selection key: element type.
 struct RmsNormKey {
@@ -223,7 +224,7 @@ impl NormOps for CpuKernels {
         input: TensorRef<'_>,
         weight: TensorRef<'_>,
         eps: f32,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace needed
+        lc: &LaunchCtx<'_>, // inline execution (or recorded): no workspace needed
     ) -> Result<LaunchInfo> {
         const OP: &str = "rms_norm";
 
@@ -233,16 +234,10 @@ impl NormOps for CpuKernels {
             dtype: input.desc.dtype,
         };
         let variant = RMS_NORM.select(&key)?;
-        unsafe {
-            (variant.kernel)(
-                host_ptr(out.ptr),
-                host_ptr(input.ptr),
-                host_ptr(weight.ptr),
-                rows,
-                hidden,
-                eps,
-            )
-        }
+        let (kernel, y, x, w) = (variant.kernel, out.ptr, input.ptr, weight.ptr);
+        submit(lc, move || unsafe {
+            kernel(host_ptr(y), host_ptr(x), host_ptr(w), rows, hidden, eps)
+        });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 
@@ -252,7 +247,7 @@ impl NormOps for CpuKernels {
         input: TensorRef<'_>,
         weight: TensorRef<'_>,
         eps: f32,
-        _lc: &LaunchCtx<'_>,
+        lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         const OP: &str = "gemma_rms_norm";
 
@@ -261,16 +256,10 @@ impl NormOps for CpuKernels {
             dtype: input.desc.dtype,
         };
         let variant = GEMMA_RMS_NORM.select(&key)?;
-        unsafe {
-            (variant.kernel)(
-                host_ptr(out.ptr),
-                host_ptr(input.ptr),
-                host_ptr(weight.ptr),
-                rows,
-                hidden,
-                eps,
-            )
-        }
+        let (kernel, y, x, w) = (variant.kernel, out.ptr, input.ptr, weight.ptr);
+        submit(lc, move || unsafe {
+            kernel(host_ptr(y), host_ptr(x), host_ptr(w), rows, hidden, eps)
+        });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 

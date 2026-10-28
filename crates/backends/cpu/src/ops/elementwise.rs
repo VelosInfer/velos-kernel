@@ -20,6 +20,7 @@ use hal_api::tensor::{TensorMut, TensorRef};
 use hal_api::variant::{Variant, VariantSet};
 
 use super::{check_operands, host_ptr, CpuKernels, Operand};
+use crate::stream::submit;
 
 /// Selection key: element type only. `add` is a pure element-wise map, so the
 /// element count never changes which variant is correct.
@@ -133,7 +134,7 @@ impl ElementwiseOps for CpuKernels {
         out: TensorMut<'_>,
         a: TensorRef<'_>,
         b: TensorRef<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace needed
+        lc: &LaunchCtx<'_>, // inline execution (or recorded): no workspace needed
     ) -> Result<LaunchInfo> {
         const OP: &str = "add";
 
@@ -159,9 +160,8 @@ impl ElementwiseOps for CpuKernels {
 
         let key = AddKey { dtype: out.desc.dtype };
         let variant = ADD.select(&key)?;
-        unsafe {
-            (variant.kernel)(host_ptr(out.ptr), host_ptr(a.ptr), host_ptr(b.ptr), n)
-        }
+        let (kernel, y, a, b) = (variant.kernel, out.ptr, a.ptr, b.ptr);
+        submit(lc, move || unsafe { kernel(host_ptr(y), host_ptr(a), host_ptr(b), n) });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 
@@ -170,7 +170,7 @@ impl ElementwiseOps for CpuKernels {
         out: TensorMut<'_>,
         gate: TensorRef<'_>,
         x: TensorRef<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace needed
+        lc: &LaunchCtx<'_>, // inline execution (or recorded): no workspace needed
     ) -> Result<LaunchInfo> {
         const OP: &str = "sigmoid_and_mul";
 
@@ -196,9 +196,8 @@ impl ElementwiseOps for CpuKernels {
 
         let key = AddKey { dtype: out.desc.dtype };
         let variant = SIGMOID_AND_MUL.select(&key)?;
-        unsafe {
-            (variant.kernel)(host_ptr(out.ptr), host_ptr(gate.ptr), host_ptr(x.ptr), n)
-        }
+        let (kernel, y, gate, x) = (variant.kernel, out.ptr, gate.ptr, x.ptr);
+        submit(lc, move || unsafe { kernel(host_ptr(y), host_ptr(gate), host_ptr(x), n) });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 

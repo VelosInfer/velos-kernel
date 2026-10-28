@@ -27,7 +27,8 @@ use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::TensorDesc;
 use hal_api::variant::{Variant, VariantSet};
 
-use super::{check_operands, host_ptr, CpuKernels, Operand};
+use super::{check_operands, host_ptr, CpuKernels, Operand, Raw};
+use crate::stream::submit;
 
 /// Selection key: the element type of the `q`/`k`/`v`/`out` operands. The
 /// gates and state pool are f32 regardless, so dtype alone selects the variant.
@@ -534,7 +535,7 @@ impl GatedDeltaOps for CpuKernels {
         data: &GatedDeltaPrefillData<'_>,
         state: GatedDeltaState<'_>,
         opts: &GatedDeltaPrefillOpts,
-        _lc: &LaunchCtx<'_>, // inline execution: no stream ordering or workspace
+        lc: &LaunchCtx<'_>, // inline execution (or recorded): no workspace
     ) -> Result<LaunchInfo> {
         const OP: &str = "gated_delta_prefill";
 
@@ -607,7 +608,10 @@ impl GatedDeltaOps for CpuKernels {
             v_dim: vd,
             use_initial_state: opts.use_initial_state,
         };
-        unsafe { (variant.kernel)(&args) };
+        // The host index arrays travel as raw pointers: a replay re-reads them
+        // (validated only here, at capture time) like every other operand.
+        let (kernel, args) = (variant.kernel, Raw(args));
+        submit(lc, move || unsafe { kernel(args.get()) });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 
@@ -616,7 +620,7 @@ impl GatedDeltaOps for CpuKernels {
         shape: &GatedDeltaShape,
         data: &GatedDeltaDecodeData<'_>,
         state: GatedDeltaState<'_>,
-        _lc: &LaunchCtx<'_>,
+        lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
         const OP: &str = "gated_delta_decode";
 
@@ -716,7 +720,10 @@ impl GatedDeltaOps for CpuKernels {
             k_dim: kd,
             v_dim: vd,
         };
-        unsafe { (variant.kernel)(&args) };
+        // The host index arrays travel as raw pointers: a replay re-reads them
+        // (validated only here, at capture time) like every other operand.
+        let (kernel, args) = (variant.kernel, Raw(args));
+        submit(lc, move || unsafe { kernel(args.get()) });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 

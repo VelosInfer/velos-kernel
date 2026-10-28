@@ -43,6 +43,7 @@ use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 
 use super::{check_operands, host_ptr, CpuKernels, Operand};
+use crate::stream::reject_in_capture;
 
 const OP_AR: &str = "all_reduce";
 
@@ -150,6 +151,12 @@ impl Communicator for CpuCommunicator {
     }
 }
 // COLLECTIVE_OPS_PLACEHOLDER
+/// Why a collective is refused while capturing: it rendezvouses every rank on
+/// a barrier, so a replay on one rank would block unless every rank replayed in
+/// lockstep — a contract this backend does not offer.
+const NOT_RECORDABLE: &str =
+    "a collective rendezvouses all ranks and cannot be replayed on one rank alone";
+
 impl CollectiveOps for CpuKernels {
     fn all_reduce(
         &self,
@@ -157,8 +164,9 @@ impl CollectiveOps for CpuKernels {
         out: TensorMut<'_>,
         input: TensorRef<'_>,
         op: ReduceOp,
-        _lc: &LaunchCtx<'_>,
+        lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
+        reject_in_capture(lc, OP_AR, NOT_RECORDABLE)?;
         let cc = comm_of(comm)?;
         all_reduce_into(self.device, &cc.group, cc.rank as usize, &out, &input, op)?;
         Ok(LaunchInfo::with_variant("cpu-collective"))
@@ -168,8 +176,9 @@ impl CollectiveOps for CpuKernels {
         &self,
         comm: &dyn Communicator,
         batch: &CollectiveBatch<'_>,
-        _lc: &LaunchCtx<'_>,
+        lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
+        reject_in_capture(lc, "submit_group", NOT_RECORDABLE)?;
         let cc = comm_of(comm)?;
         if batch.is_empty() {
             return Ok(LaunchInfo::with_variant("cpu-collective"));

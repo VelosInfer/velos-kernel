@@ -29,8 +29,10 @@ use hal_api::ops::attention::{
     PagedPrefillData, PagedPrefillShape, PagedRagged, ShapeFingerprint,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
+use hal_api::tensor::DevicePtr;
 
-use super::{host_ptr, CpuKernels};
+use super::{detach, detach_mut, host_ptr, CpuKernels, Raw};
+use crate::stream::submit;
 
 /// Preparation handle: carries only the batch fingerprint. There is no
 /// scheduling state — the reference walks the batch itself at launch time.
@@ -88,7 +90,7 @@ impl AttentionOps for CpuKernels {
         data: &PagedPrefillData<'_>,
         _prepared: &dyn AttentionPrepared,
         _ws: PagedAttnWorkspace<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
+        lc: &LaunchCtx<'_>, // inline execution (or recorded)
     ) -> Result<LaunchInfo> {
         // Device + dtype agreement across q/k/v/out (layout is free here: the
         // paged K/V are addressed through explicit strides, not a descriptor).
@@ -107,18 +109,90 @@ impl AttentionOps for CpuKernels {
         // SAFETY: pointers come from this backend's allocator (host addresses),
         // the shapes/strides describe in-bounds elements, and dtype dispatch
         // matches the storage type below.
-        match dt {
-            DType::F32 => unsafe { prefill::<f32>(shape, ragged, data) },
-            DType::F16 => unsafe { prefill::<f16>(shape, ragged, data) },
-            DType::Bf16 => unsafe { prefill::<bf16>(shape, ragged, data) },
+        let kernel: PrefillFn = match dt {
+            DType::F32 => prefill::<f32>,
+            DType::F16 => prefill::<f16>,
+            DType::Bf16 => prefill::<bf16>,
             other => {
                 return Err(KernelError::UnsupportedConfig {
                     op: OP,
                     detail: format!("paged_prefill reference supports F32/F16/Bf16, got {other:?}"),
                 })
             }
-        }
+        };
+        let (shape, ragged, data) = (*shape, RecordedRagged::of(ragged), detach_data(data));
+        submit(lc, move || unsafe { kernel(&shape, &ragged.view(), &data) });
         Ok(LaunchInfo::with_variant("scalar"))
+    }
+}
+
+// ── recording support ───────────────────────────────────────────────────────
+
+/// The dtype-monomorphised kernel, picked before submission.
+type PrefillFn = unsafe fn(&PagedPrefillShape, &PagedRagged<'_>, &PagedPrefillData<'_>);
+
+/// [`PagedRagged`] with its two host slices held as raw (pointer, length), so a
+/// recorded launch can own it. A replay rebuilds the slices from the same
+/// addresses and so reads whatever the caller's arrays hold *then* — the same
+/// thing a captured host→device copy of them would do.
+struct RecordedRagged {
+    qo_indptr_host: Raw<(*const i32, usize)>,
+    kv_page_indptr_host: Raw<(*const i32, usize)>,
+    qo_indptr: DevicePtr,
+    page_indptr: DevicePtr,
+    page_indices: DevicePtr,
+    last_page_len: DevicePtr,
+    page_size: u32,
+    layout: KvLayout,
+}
+
+impl RecordedRagged {
+    fn of(r: &PagedRagged<'_>) -> Self {
+        Self {
+            qo_indptr_host: Raw((r.qo_indptr_host.as_ptr(), r.qo_indptr_host.len())),
+            kv_page_indptr_host: Raw((r.kv_page_indptr_host.as_ptr(), r.kv_page_indptr_host.len())),
+            qo_indptr: r.qo_indptr,
+            page_indptr: r.page_indptr,
+            page_indices: r.page_indices,
+            last_page_len: r.last_page_len,
+            page_size: r.page_size,
+            layout: r.layout,
+        }
+    }
+
+    /// # Safety
+    ///
+    /// Both host arrays must still be alive at their recorded addresses.
+    unsafe fn view(&self) -> PagedRagged<'_> {
+        let (qo, qo_len) = *self.qo_indptr_host.get();
+        let (kv, kv_len) = *self.kv_page_indptr_host.get();
+        PagedRagged {
+            // SAFETY: the caller's obligation above.
+            qo_indptr_host: unsafe { std::slice::from_raw_parts(qo, qo_len) },
+            kv_page_indptr_host: unsafe { std::slice::from_raw_parts(kv, kv_len) },
+            qo_indptr: self.qo_indptr,
+            page_indptr: self.page_indptr,
+            page_indices: self.page_indices,
+            last_page_len: self.last_page_len,
+            page_size: self.page_size,
+            layout: self.layout,
+        }
+    }
+}
+
+/// [`detach`] for every view inside the launch's data operands.
+fn detach_data(d: &PagedPrefillData<'_>) -> PagedPrefillData<'static> {
+    PagedPrefillData {
+        q: detach(d.q),
+        q_stride_row: d.q_stride_row,
+        q_stride_head: d.q_stride_head,
+        k: detach(d.k),
+        v: detach(d.v),
+        k_strides: d.k_strides,
+        v_strides: d.v_strides,
+        out: detach_mut(&d.out),
+        lse: d.lse,
+        sm_scale: d.sm_scale,
     }
 }
 

@@ -18,6 +18,7 @@ use hal_api::tensor::{TensorMut, TensorRef};
 use hal_api::variant::{Variant, VariantSet};
 
 use super::{check_operands, host_ptr, CpuKernels, Operand};
+use crate::stream::submit;
 
 /// Selection key: element type.
 struct RopeKey {
@@ -157,7 +158,7 @@ impl PositionOps for CpuKernels {
         k: TensorRef<'_>,
         pos_ids: TensorRef<'_>,
         params: RopeParams,
-        _lc: &LaunchCtx<'_>, // inline execution: no stream ordering, no workspace
+        lc: &LaunchCtx<'_>, // inline execution (or recorded): no workspace
     ) -> Result<LaunchInfo> {
         const OP: &str = "rope";
 
@@ -165,13 +166,15 @@ impl PositionOps for CpuKernels {
             validate_rope(OP, self.device, &q_out, &k_out, &q, &k, &pos_ids, &params)?;
         let key = RopeKey { dtype: q.desc.dtype };
         let variant = ROPE.select(&key)?;
-        unsafe {
-            (variant.kernel)(
-                host_ptr(q_out.ptr),
-                host_ptr(k_out.ptr),
-                host_ptr(q.ptr),
-                host_ptr(k.ptr),
-                host_ptr(pos_ids.ptr) as *const i32,
+        let kernel = variant.kernel;
+        let (q_out, k_out, q, k, pos_ids) = (q_out.ptr, k_out.ptr, q.ptr, k.ptr, pos_ids.ptr);
+        submit(lc, move || unsafe {
+            kernel(
+                host_ptr(q_out),
+                host_ptr(k_out),
+                host_ptr(q),
+                host_ptr(k),
+                host_ptr(pos_ids) as *const i32,
                 num_tokens,
                 num_qo_heads,
                 num_kv_heads,
@@ -181,7 +184,7 @@ impl PositionOps for CpuKernels {
                 params.rope_scale,
                 params.interleave,
             )
-        }
+        });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 }

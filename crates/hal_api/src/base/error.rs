@@ -150,6 +150,26 @@ pub enum KernelError {
         detail: String,
     },
 
+    /// An operation that is illegal while its stream is being captured was
+    /// rejected before it reached the device; the capture is still intact and
+    /// can be ended or aborted normally.
+    #[error("`{op}` is not allowed while capturing: {reason}")]
+    CaptureViolation {
+        /// Logical operation name.
+        op: &'static str,
+        /// Why the operation cannot be recorded.
+        reason: &'static str,
+    },
+
+    /// The backend invalidated an active capture (an illegal call reached the
+    /// driver, or a forked stream was never joined back). The capture can only
+    /// be aborted; nothing recorded so far is usable.
+    #[error("capture invalidated in `{op}`")]
+    CaptureInvalidated {
+        /// Logical operation name.
+        op: &'static str,
+    },
+
     /// A bug in the backend. Not actionable by the caller.
     #[error("internal backend error: {0}")]
     Internal(String),

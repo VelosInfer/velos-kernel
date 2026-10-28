@@ -25,6 +25,7 @@ use hal_api::tensor::{TensorMut, TensorRef};
 use hal_api::variant::{Variant, VariantSet};
 
 use super::{host_ptr, CpuKernels};
+use crate::stream::submit;
 
 /// Selection key: element type. The repack is dtype-agnostic beyond element
 /// width, so the dtype alone picks the monomorphisation.
@@ -67,7 +68,7 @@ impl TransformOps for CpuKernels {
         &self,
         out: TensorMut<'_>,
         src: TensorRef<'_>,
-        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace needed
+        lc: &LaunchCtx<'_>, // inline execution (or recorded): no workspace needed
     ) -> Result<LaunchInfo> {
         const OP: &str = "materialize";
 
@@ -121,16 +122,17 @@ impl TransformOps for CpuKernels {
             }
         };
 
-        let dims = &src.desc.shape.dims[..rank];
-        let strides = &src_strides.strides[..rank];
         let key = MaterializeKey { dtype: src.desc.dtype };
         let variant = MATERIALIZE.select(&key)?;
+        // The fixed-size shape/stride arrays are copied into the launch, so a
+        // replay walks the extents validated here.
+        let (kernel, y, x, shape) = (variant.kernel, out.ptr, src.ptr, src.desc.shape);
         // SAFETY: dtype-checked pointers, `dims`/`strides` describe indices the
         // caller has asserted live inside both allocations, `out` is contiguous
         // and disjoint from `src`.
-        unsafe {
-            (variant.kernel)(host_ptr(out.ptr), host_ptr(src.ptr), dims, strides);
-        }
+        submit(lc, move || unsafe {
+            kernel(host_ptr(y), host_ptr(x), &shape.dims[..rank], &src_strides.strides[..rank]);
+        });
         Ok(LaunchInfo::with_variant(variant.name))
     }
 

@@ -128,6 +128,18 @@ pub trait Stream: Send + Sync {
     /// engine snapshot a buffer that is about to be overwritten in place
     /// (a rolling KV ring) without a round trip through the host.
     fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
+
+    /// Whether this stream is currently being recorded by a
+    /// [`GraphCapture`].
+    ///
+    /// The single source of truth for "is this stream recording": the executor
+    /// and the backend's own guards ask here rather than tracking capture state
+    /// on the side. Defaults to [`CaptureStatus::Idle`], which is correct for a
+    /// backend without capture support.
+    fn capture_status(&self) -> Result<CaptureStatus> {
+        Ok(CaptureStatus::Idle)
+    }
+
     /// Escape hatch for backend-specific downcasting, e.g. to hand a raw
     /// `cudaStream_t` to a vendor library the kernel layer does not wrap.
     fn as_any(&self) -> &dyn Any;
@@ -209,29 +221,127 @@ impl LaunchInfo {
 /// per-launch submission cost is a significant share of the step. Capturing the
 /// sequence once and replaying it collapses that to a single submission.
 ///
-/// Captured work must be shape-stable and address-stable: the engine has to
-/// keep operand pointers fixed across replays, which is why it pads batches to
-/// bucket sizes when this feature is in use.
+/// Captured work must be shape-stable and address-stable: a replay re-runs the
+/// recorded launches with the shapes, parameters and addresses they had at
+/// capture time, and only the *contents* of the memory they address may change.
+///
+/// This is a recording primitive and nothing more. It knows nothing about
+/// operators, batch sizes or buckets: which work is captured, at which sizes,
+/// and which graph to replay for a given batch is the caller's policy (see
+/// `docs/design/graph-capture.md` §2, §6). Its own checks are limited to the
+/// capture's convergence — begin/end pairing, the stream's state, forked
+/// streams joining back.
 pub trait GraphCapture: Send + Sync {
     /// Begins capturing work enqueued on `stream`.
     ///
-    /// While capturing, operations are recorded rather than executed, and
-    /// anything that synchronises the stream is an error.
-    fn begin_capture(&self, stream: &dyn Stream) -> Result<()>;
+    /// While capturing, work enqueued on `stream` is recorded rather than
+    /// executed, and anything that would synchronise it, query it, or run a host
+    /// callback on it is rejected with
+    /// [`KernelError::CaptureViolation`](crate::KernelError::CaptureViolation).
+    /// Fails the same way if `stream` is already capturing (captures do not
+    /// nest).
+    fn begin_capture(&self, stream: &dyn Stream, opts: CaptureOptions) -> Result<()>;
 
-    /// Ends capture and compiles the recorded sequence.
+    /// Ends capture and instantiates the recorded sequence.
+    ///
+    /// The stream leaves capture mode whether or not this succeeds. Fails with
+    /// [`KernelError::CaptureInvalidated`](crate::KernelError::CaptureInvalidated)
+    /// if the capture was invalidated (including a forked stream that was never
+    /// joined back), and with
+    /// [`KernelError::InvalidArgument`](crate::KernelError::InvalidArgument) if
+    /// `stream` is not capturing.
     fn end_capture(&self, stream: &dyn Stream) -> Result<Box<dyn ExecutableGraph>>;
 
     /// Aborts capture and discards what was recorded, for use on the error path.
+    ///
+    /// Fails with
+    /// [`KernelError::InvalidArgument`](crate::KernelError::InvalidArgument) if
+    /// `stream` is not capturing.
     fn abort_capture(&self, stream: &dyn Stream) -> Result<()>;
 }
 
-/// A compiled, replayable sequence of launches.
-pub trait ExecutableGraph: Send + Sync {
-    /// Enqueues the whole recorded sequence on `stream`.
-    fn launch(&self, stream: &dyn Stream) -> Result<()>;
+/// How strictly unsafe calls are policed while a capture is active.
+///
+/// Maps onto CUDA's stream-capture modes. A backend without such a notion
+/// accepts every mode and behaves as [`CaptureMode::ThreadLocal`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CaptureMode {
+    /// Only unsafe calls made from the capturing thread fail. The default:
+    /// other tensor-parallel worker threads keep allocating and synchronising
+    /// their own streams undisturbed.
+    #[default]
+    ThreadLocal,
+    /// Unsafe calls from any thread fail while this capture is active.
+    Global,
+    /// No policing; the caller takes full responsibility.
+    Relaxed,
+}
 
-    /// Number of launches recorded, for logging and sanity checks.
+/// Options for [`GraphCapture::begin_capture`].
+///
+/// `#[non_exhaustive]` so options can be added without breaking callers; build
+/// one with [`CaptureOptions::default`] or [`CaptureOptions::with_mode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CaptureOptions {
+    /// How strictly unsafe calls are policed during the capture.
+    pub mode: CaptureMode,
+}
+
+impl CaptureOptions {
+    /// Options with the given capture mode and every other option defaulted.
+    pub const fn with_mode(mode: CaptureMode) -> Self {
+        Self { mode }
+    }
+}
+
+/// Capture state of one stream, as reported by [`Stream::capture_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStatus {
+    /// Not capturing: work runs normally.
+    Idle,
+    /// Capturing: work is being recorded.
+    Active,
+    /// Capturing, but the backend has invalidated the capture; only
+    /// [`GraphCapture::abort_capture`] (or a failing
+    /// [`GraphCapture::end_capture`]) is left to do.
+    Invalidated,
+}
+
+/// A compiled, replayable sequence of launches, produced by
+/// [`GraphCapture::end_capture`].
+///
+/// Dropping it releases the graph; a backend must make that safe even while a
+/// replay of it is still in flight.
+pub trait ExecutableGraph: Send + Sync {
+    /// Device the graph was instantiated on.
+    fn device(&self) -> DeviceId;
+
+    /// Enqueues the whole recorded sequence on `stream`.
+    ///
+    /// Enqueue-only, like every other operation: completion is observed through
+    /// stream synchronisation. Launching on a stream that is itself capturing
+    /// records the whole graph into that capture.
+    ///
+    /// # Safety
+    ///
+    /// The replay reads and writes the raw addresses the recorded launches had
+    /// at capture time, and nothing checks them. Every one of them — operands,
+    /// workspaces, host copy sources and destinations — must still be alive,
+    /// and the bytes they hold must be valid input for this replay. If this
+    /// returns an error the stream may hold a partial submission; synchronise
+    /// it before reusing it.
+    unsafe fn launch(&self, stream: &dyn Stream) -> Result<()>;
+
+    /// Uploads the graph's device-side resources ahead of the first
+    /// [`launch`](Self::launch), so the first replay does not pay for it.
+    ///
+    /// Affects latency only, never correctness, and is optional; a backend
+    /// with nothing to upload returns `Ok(())`.
+    fn upload(&self, stream: &dyn Stream) -> Result<()>;
+
+    /// Number of nodes recorded, for logging and sanity checks.
     fn node_count(&self) -> usize;
 
     /// Escape hatch for backend-specific downcasting.

@@ -10,6 +10,12 @@
 //! [`VariantSet`](hal_api::variant::VariantSet) (shared machinery from
 //! the interface crate) and dispatch through it; `norm.rs` is the worked
 //! example. `matmul.rs` and `attention.rs` are single scalar references.
+//!
+//! Every entry point validates eagerly and then hands its kernel call to
+//! [`submit`](crate::stream::submit), which runs it inline or — while the
+//! stream is capturing — records it for replay. The recorded closure must own
+//! what it touches, so views are [`detach`]ed and raw host pointers are wrapped
+//! in [`Raw`] first.
 
 mod attention;
 mod collective;
@@ -30,7 +36,7 @@ use hal_api::backend::Kernels;
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
 use hal_api::shape::Layout;
-use hal_api::tensor::{DevicePtr, TensorDesc};
+use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 
 use crate::BACKEND_NAME;
 
@@ -99,4 +105,44 @@ pub(crate) fn check_operands(
 /// kernels cast to their element type after dtype dispatch.
 pub(crate) fn host_ptr(ptr: DevicePtr) -> *mut u8 {
     (ptr.base + ptr.byte_offset as u64) as *mut u8
+}
+
+// ── recording support, used by every entry point that submits work ──────────
+
+/// Raw launch arguments — host pointers, or structs of them — carried into a
+/// recorded launch.
+///
+/// A recorded launch may run again later, from whichever thread replays the
+/// graph, so its closure must be `Send + Sync + 'static`; raw pointers are
+/// none of those. The addresses themselves are just numbers here (this
+/// backend's "device" memory is the host heap), and keeping them valid for
+/// every replay is the caller's obligation under
+/// [`ExecutableGraph::launch`](hal_api::stream::ExecutableGraph::launch).
+pub(crate) struct Raw<T>(pub(crate) T);
+
+impl<T> Raw<T> {
+    /// The wrapped arguments. Read through this method rather than `.0` inside
+    /// a closure: a field access would let the closure capture the bare,
+    /// non-`Send` field instead of the wrapper.
+    pub(crate) fn get(&self) -> &T {
+        &self.0
+    }
+}
+
+// SAFETY: see the type docs — the wrapped addresses are only dereferenced by
+// the launch they were recorded for, under the replay contract above.
+unsafe impl<T> Send for Raw<T> {}
+// SAFETY: as above; a recorded launch is only ever run, never shared mutably.
+unsafe impl<T> Sync for Raw<T> {}
+
+/// `t` with its borrow cut loose, so a recorded launch can own it. The view
+/// still names the same memory; that the memory outlives every replay is the
+/// replay contract's job, not the borrow checker's.
+pub(crate) fn detach(t: TensorRef<'_>) -> TensorRef<'static> {
+    TensorRef { ptr: t.ptr, desc: t.desc, device: t.device, lifetime: core::marker::PhantomData }
+}
+
+/// [`detach`] for a writable view.
+pub(crate) fn detach_mut(t: &TensorMut<'_>) -> TensorMut<'static> {
+    TensorMut { ptr: t.ptr, desc: t.desc, device: t.device, lifetime: core::marker::PhantomData }
 }
