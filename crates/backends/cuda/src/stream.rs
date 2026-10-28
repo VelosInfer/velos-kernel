@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use cudarc::driver::{DriverError, sys};
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
-use hal_api::stream::{Event, Stream, StreamPriority};
+use hal_api::stream::{CaptureStatus, Event, Stream, StreamPriority};
 use hal_api::tensor::DevicePtr;
 
 use crate::BACKEND_NAME;
@@ -131,6 +131,30 @@ fn stream_is_complete(op: &'static str, raw: sys::CUstream) -> Result<bool> {
     }
 }
 
+/// Capture state of `raw`, straight from the driver.
+fn stream_capture_status(op: &'static str, raw: sys::CUstream) -> Result<CaptureStatus> {
+    use sys::CUstreamCaptureStatus::*;
+    let mut status = CU_STREAM_CAPTURE_STATUS_NONE;
+    check(op, unsafe { sys::cuStreamIsCapturing(raw, &mut status) })?;
+    Ok(match status {
+        CU_STREAM_CAPTURE_STATUS_NONE => CaptureStatus::Idle,
+        CU_STREAM_CAPTURE_STATUS_ACTIVE => CaptureStatus::Active,
+        CU_STREAM_CAPTURE_STATUS_INVALIDATED => CaptureStatus::Invalidated,
+    })
+}
+
+/// Rejects `op` before it reaches the driver if `raw` is capturing.
+///
+/// For the calls a capture cannot hold — waits, completion queries, host
+/// callbacks. Letting them through would not just fail: the driver invalidates
+/// the whole capture, so the caller would lose everything recorded so far.
+fn reject_in_capture(op: &'static str, raw: sys::CUstream, reason: &'static str) -> Result<()> {
+    if stream_capture_status(op, raw)? != CaptureStatus::Idle {
+        return Err(KernelError::CaptureViolation { op, reason });
+    }
+    Ok(())
+}
+
 fn enqueue_host_callback_on(
     op: &'static str,
     raw: sys::CUstream,
@@ -169,6 +193,22 @@ fn enqueue_host_callback_on(
 pub(crate) struct CudaEventHandle {
     device: DeviceId,
     event: sys::CUevent,
+    /// Recorded inside a capture: a node in the graph, not a point in time, so
+    /// it can be waited on by another stream (a fork) but not synchronised,
+    /// queried or timed.
+    captured: bool,
+}
+
+impl CudaEventHandle {
+    fn reject_if_captured(&self, op: &'static str) -> Result<()> {
+        if self.captured {
+            return Err(KernelError::CaptureViolation {
+                op,
+                reason: "the event was recorded inside a capture",
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Drop for CudaEventHandle {
@@ -190,12 +230,14 @@ impl Event for CudaEventHandle {
     }
 
     fn synchronize(&self) -> Result<()> {
+        self.reject_if_captured("event.synchronize")?;
         check("event.synchronize", unsafe {
             sys::cuEventSynchronize(self.event)
         })
     }
 
     fn is_complete(&self) -> Result<bool> {
+        self.reject_if_captured("event.is_complete")?;
         // Non-blocking query: SUCCESS = reached, NOT_READY = pending.
         match unsafe { sys::cuEventQuery(self.event) } {
             sys::CUresult::CUDA_SUCCESS => Ok(true),
@@ -214,6 +256,8 @@ impl Event for CudaEventHandle {
                     op: OP,
                     backend: BACKEND_NAME,
                 })?;
+        self.reject_if_captured(OP)?;
+        start.reject_if_captured(OP)?;
         // The driver reports device time in milliseconds between two events.
         let mut millis: f32 = 0.0;
         check(OP, unsafe {
@@ -317,16 +361,19 @@ impl Stream for CudaStreamHandle {
     }
 
     fn synchronize(&self) -> Result<()> {
+        reject_in_capture("stream.synchronize", self.raw, CANNOT_WAIT)?;
         check("stream.synchronize", unsafe {
             sys::cuStreamSynchronize(self.raw)
         })
     }
 
     fn synchronize_timeout(&self, timeout: Duration) -> Result<()> {
+        reject_in_capture("stream.synchronize_timeout", self.raw, CANNOT_WAIT)?;
         poll_until("stream.synchronize_timeout", timeout, || self.is_complete())
     }
 
     fn is_complete(&self) -> Result<bool> {
+        reject_in_capture("stream.is_complete", self.raw, "a capturing stream cannot be queried")?;
         stream_is_complete("stream.is_complete", self.raw)
     }
 
@@ -335,10 +382,14 @@ impl Stream for CudaStreamHandle {
         let mut event: sys::CUevent = std::ptr::null_mut();
         // Default flags: whether a wait spins or blocks is the engine's choice to
         // make through `synchronize_timeout`, not ours to bake in here.
+        // Asked before recording: recording into a capture leaves the status
+        // unchanged, so this is the event's own status too.
+        let captured = self.capture_status()? != CaptureStatus::Idle;
         check(OP, unsafe { sys::cuEventCreate(&mut event, 0) })?;
         let handle = CudaEventHandle {
             device: self.device,
             event,
+            captured,
         };
         // `handle` owns the event from here, so an enqueue failure below destroys
         // it on drop rather than leaking.
@@ -362,6 +413,13 @@ impl Stream for CudaStreamHandle {
     }
 
     fn enqueue_host_callback(&self, callback: Box<dyn FnOnce() + Send + 'static>) -> Result<()> {
+        // Recorded, it would become a host node that runs on every replay, but
+        // the trampoline frees the `FnOnce` on its first run.
+        reject_in_capture(
+            "stream.enqueue_host_callback",
+            self.raw,
+            "a one-shot host callback cannot be replayed",
+        )?;
         enqueue_host_callback_on("stream.enqueue_host_callback", self.raw, callback)
     }
 
@@ -405,7 +463,14 @@ impl Stream for CudaStreamHandle {
         })
     }
 
+    fn capture_status(&self) -> Result<CaptureStatus> {
+        stream_capture_status("stream.capture_status", self.raw)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
+
+/// Why waiting on a capturing stream is refused.
+const CANNOT_WAIT: &str = "a capturing stream cannot be waited on";

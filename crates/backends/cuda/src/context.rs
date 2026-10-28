@@ -20,6 +20,7 @@ use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 use crate::BACKEND_NAME;
 use crate::alloc::CudaAllocator;
 use crate::error::map_driver;
+use crate::graph::CudaGraphCapture;
 use crate::green::{self, CudaRootPartition};
 use crate::ipc::CudaIpcMemory;
 use crate::ops::CudaKernels;
@@ -91,10 +92,15 @@ pub(crate) fn properties_for(device: DeviceId) -> Result<DeviceProperties> {
 /// rows) so the engine normalises operands up front rather than hitting a
 /// per-launch rejection.
 ///
-/// The two optional-feature flags are passed in rather than hard-coded: both
+/// The optional-feature flags are passed in rather than hard-coded: they
 /// depend on what this particular device and driver support, probed in
 /// [`CudaCtx::new`].
-fn capabilities(virtual_memory: bool, compute_partitioning: bool, ipc_memory: bool) -> Capabilities {
+fn capabilities(
+    virtual_memory: bool,
+    compute_partitioning: bool,
+    ipc_memory: bool,
+    graph_capture: bool,
+) -> Capabilities {
     // `cfg!` keeps both arms compiled, so these stay plain conditional values.
     let mut op_groups = Vec::new();
     let mut layout_requirements = Vec::new();
@@ -188,8 +194,8 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool, ipc_memory: bo
             virtual_memory,
             ipc_memory,
             compute_partitioning,
-            // graph_capture / peer / unified land with the features that use
-            // them.
+            graph_capture,
+            // peer / unified land with the features that use them.
             ..FeatureSet::default()
         },
         layout_requirements,
@@ -244,6 +250,9 @@ pub(crate) struct CudaCtx {
     ipc: CudaIpcMemory,
     /// `None` when the driver predates green contexts.
     partitioning: Option<CudaRootPartition>,
+    /// Stream capture into CUDA Graphs. Always present: every driver this
+    /// backend accepts (CUDA 12.8 bindings) has the capture API.
+    graph: CudaGraphCapture,
     /// Communicator bootstrap for collectives; present only under `nccl`.
     #[cfg(feature = "nccl")]
     comm_provider: crate::ffi::nccl::CudaCommProvider,
@@ -293,7 +302,7 @@ impl CudaCtx {
 
         Ok(Self {
             device,
-            caps: capabilities(vmem.is_some(), partitioning.is_some(), true),
+            caps: capabilities(vmem.is_some(), partitioning.is_some(), true, true),
             props,
             allocator: CudaAllocator::new(device, ctx.clone()),
             kernels: CudaKernels::new(device, ctx.clone(), compute_units),
@@ -302,6 +311,7 @@ impl CudaCtx {
             vmem,
             ipc: CudaIpcMemory::new(device, ctx.clone()),
             partitioning,
+            graph: CudaGraphCapture::new(device, ctx.clone()),
             #[cfg(feature = "nccl")]
             comm_provider: crate::ffi::nccl::CudaCommProvider::new(ctx.clone()),
             ctx,
@@ -334,7 +344,7 @@ impl DeviceContext for CudaCtx {
         &self.default_stream
     }
     fn graph_capture(&self) -> Option<&dyn GraphCapture> {
-        None // FeatureSet::graph_capture is false until capture lands.
+        Some(&self.graph)
     }
     fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
         self.vmem.as_ref().map(|v| v as &dyn VirtualMemory)

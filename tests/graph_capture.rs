@@ -616,3 +616,169 @@ fn transform_replay_matches_eager() {
         ex.materialize(view_mut(out, f32_desc(&[cols, rows]), &ctx), view(src, src_desc, &ctx)).map(drop)
     });
 }
+
+// ── CUDA leg ────────────────────────────────────────────────────────────────
+//
+// The same primitive on real stream capture. Built with the `cuda` feature and
+// skipped when no device is visible. Driven by stream copies only, which need
+// no kernel archive; per-op consistency on CUDA belongs to each op's own test
+// once that op is known to be capturable.
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+    use hal_api::stream::StreamPriority;
+    use hal_api_cuda::CudaBackend;
+
+    fn cuda_ctx() -> Option<Arc<dyn DeviceContext>> {
+        let backend = CudaBackend;
+        let device = *backend.devices().ok()?.first()?;
+        Some(backend.open(device).unwrap())
+    }
+
+    macro_rules! ctx_or_skip {
+        () => {
+            match cuda_ctx() {
+                Some(ctx) => ctx,
+                None => {
+                    eprintln!("no CUDA device visible — skipping");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn cuda_reports_capture() {
+        let ctx = ctx_or_skip!();
+        assert!(ctx.capabilities().features.graph_capture);
+        assert!(ctx.graph_capture().is_some());
+    }
+
+    /// Recorded copies re-read their sources on every replay, and capturing
+    /// itself moves no bytes.
+    #[test]
+    fn cuda_replay_rereads_recorded_sources() {
+        let ctx = ctx_or_skip!();
+        let stream = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
+        let mut arena = Arena::new(&ctx);
+        let n = 256;
+        let host = arena.alloc(n * 4, MemoryKind::HostPinned);
+        let set_host = |v: f32| unsafe {
+            // SAFETY: `host` is a live pinned buffer of `n` f32s, and the stream
+            // is synchronised whenever this runs.
+            std::slice::from_raw_parts_mut(host.base as *mut f32, n).fill(v)
+        };
+        let (staged, out) = (arena.device(n), arena.device_with(&*stream, &vec![0.0; n]));
+
+        let graph = exec
+            .capture(opts(), |ex| {
+                ex.copy_h2d(view_mut(staged, f32_desc(&[n]), &ctx), hal_api::memory::Workspace {
+                    ptr: host,
+                    size: n * 4,
+                    lifetime: PhantomData,
+                })?;
+                stream.copy_d2d(out, staged, n * 4)
+            })
+            .unwrap();
+        assert_eq!(graph.node_count(), 2);
+        assert_eq!(arena.read(&*stream, out, n), vec![0.0; n], "capturing ran nothing");
+
+        graph.upload(&*stream).unwrap();
+        for step in [3.0, 7.0] {
+            set_host(step);
+            replay(&exec, &*stream, &*graph);
+            assert_eq!(arena.read(&*stream, out, n), vec![step; n]);
+        }
+    }
+
+    /// Waits, queries and host callbacks are refused before they reach the
+    /// driver, so the capture survives them.
+    #[test]
+    fn cuda_unrecordable_calls_leave_the_capture_intact() {
+        let ctx = ctx_or_skip!();
+        let stream = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
+        let mut arena = Arena::new(&ctx);
+        let n = 64;
+        let src = arena.device_with(&*stream, &vec![5.0; n]);
+        let out = arena.device_with(&*stream, &vec![0.0; n]);
+
+        let graph = exec
+            .capture(opts(), |ex| {
+                let violation = |r: Result<()>| {
+                    assert!(matches!(r, Err(KernelError::CaptureViolation { .. })), "{r:?}");
+                };
+                violation(stream.synchronize());
+                violation(stream.synchronize_timeout(std::time::Duration::from_millis(1)));
+                violation(stream.is_complete().map(drop));
+                violation(stream.enqueue_host_callback(Box::new(|| {})));
+                violation(ex.pinned_scratch(64).map(drop));
+                let ev = stream.record_event()?;
+                violation(ev.synchronize());
+                violation(ev.is_complete().map(drop));
+                assert_eq!(stream.capture_status()?, CaptureStatus::Active);
+                stream.copy_d2d(out, src, n * 4)
+            })
+            .unwrap();
+        replay(&exec, &*stream, &*graph);
+        assert_eq!(arena.read(&*stream, out, n), vec![5.0; n]);
+    }
+
+    #[test]
+    fn cuda_begin_and_end_must_pair_and_do_not_nest() {
+        let ctx = ctx_or_skip!();
+        let stream = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let cap = ctx.graph_capture().unwrap();
+
+        assert!(matches!(cap.end_capture(&*stream), Err(KernelError::InvalidArgument { .. })));
+        assert!(matches!(cap.abort_capture(&*stream), Err(KernelError::InvalidArgument { .. })));
+        cap.begin_capture(&*stream, opts()).unwrap();
+        assert!(matches!(
+            cap.begin_capture(&*stream, opts()),
+            Err(KernelError::CaptureViolation { .. })
+        ));
+        cap.abort_capture(&*stream).unwrap();
+        assert_eq!(stream.capture_status().unwrap(), CaptureStatus::Idle);
+    }
+
+    /// Fork/join through events: a second stream joins the capture by waiting
+    /// on an event recorded in it, and must be joined back before the end.
+    #[test]
+    fn cuda_fork_join_captures_both_streams_and_unjoined_fork_invalidates() {
+        let ctx = ctx_or_skip!();
+        let main = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let side = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let cap = ctx.graph_capture().unwrap();
+        let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&main));
+        let mut arena = Arena::new(&ctx);
+        let n = 128;
+        let (a, b) = (arena.device_with(&*main, &vec![1.0; n]), arena.device_with(&*main, &vec![2.0; n]));
+        let (oa, ob) = (arena.device_with(&*main, &vec![0.0; n]), arena.device_with(&*main, &vec![0.0; n]));
+
+        // Joined: both copies land in one graph.
+        cap.begin_capture(&*main, opts()).unwrap();
+        let fork = main.record_event().unwrap();
+        side.wait_event(&*fork).unwrap();
+        assert_eq!(side.capture_status().unwrap(), CaptureStatus::Active);
+        main.copy_d2d(oa, a, n * 4).unwrap();
+        side.copy_d2d(ob, b, n * 4).unwrap();
+        let join = side.record_event().unwrap();
+        main.wait_event(&*join).unwrap();
+        let graph = cap.end_capture(&*main).unwrap();
+        assert_eq!(side.capture_status().unwrap(), CaptureStatus::Idle);
+        replay(&exec, &*main, &*graph);
+        assert_eq!(arena.read(&*main, oa, n), vec![1.0; n]);
+        assert_eq!(arena.read(&*main, ob, n), vec![2.0; n]);
+
+        // Not joined back: the driver refuses to end the capture.
+        cap.begin_capture(&*main, opts()).unwrap();
+        let fork = main.record_event().unwrap();
+        side.wait_event(&*fork).unwrap();
+        side.copy_d2d(ob, b, n * 4).unwrap();
+        let r = cap.end_capture(&*main);
+        assert!(matches!(r, Err(KernelError::CaptureInvalidated { .. })), "{:?}", r.err());
+        assert_eq!(main.capture_status().unwrap(), CaptureStatus::Idle);
+    }
+}

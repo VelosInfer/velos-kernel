@@ -266,11 +266,12 @@ graph 层的每项检查都只依赖 stream / graph 的状态，不依赖"当前
   - `end_capture` → `cuStreamEndCapture` → `cuGraphInstantiateWithFlags(flags = 0)` → `cuGraphDestroy` 释放模板图。（`CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD` 只适用于 `cuGraphInstantiateWithParams`，不用。）
   - `launch` → `cuGraphLaunch`；`upload` → `cuGraphUpload`；`Drop` → `cuGraphExecDestroy`。
   - 所需符号均在 cudarc 0.19.9 `sys`（`cuda-12080`）中。
-- **stream guard**：`CudaStreamHandle::capture_status` 用 `cuStreamGetCaptureInfo`。`synchronize`、`synchronize_timeout`、`is_complete` 先查状态，录制中返回 `CaptureViolation`。
+- **stream guard**：`CudaStreamHandle::capture_status` 用 `cuStreamIsCapturing`。`synchronize`、`synchronize_timeout`、`is_complete` 先查状态，录制中返回 `CaptureViolation`。
 - **host callback**：录制中 `enqueue_host_callback` 返回 `CaptureViolation`（`FnOnce` 无法重放，且现有 trampoline 首次执行即释放闭包）。
 - **event**：录制中 `record_event` 产生的 event 只用于 fork/join；对它调 `synchronize` / `is_complete` / `elapsed_since` 返回 `CaptureViolation`。
 - **allocator / VMM**：不逐个调用检查。依赖 ThreadLocal 模式下 driver 报错，经 `map_driver` 变为 `CaptureInvalidated`；文档写明"录制中不得分配"。
-- **错误归因**：`<<<>>>` 之后改用 `cudaPeekAtLastError`，或在 FFI 边界统一一次 `cudaGetLastError`，避免清掉无关错误。
+- **错误归因**：暂不改动 csrc 里的 `cudaGetLastError`。改成 `cudaPeekAtLastError` 不可取：它不清除错误，之后每个算子都会报同一个旧错误。录制失效最终由 `end_capture` 以 `CaptureInvalidated` 报出，归因偏差只影响中间某个算子的返回值。需要精确归因时再在 FFI 边界统一处理。
+- **错误映射**：`map_driver` 把 `CUDA_ERROR_STREAM_CAPTURE_*`（900–906）、`CUDA_ERROR_CAPTURED_EVENT`、`CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD` 映射为 `CaptureInvalidated`，其余仍是 `Driver`。
 - **能力上报**：`capabilities()` 增加 `graph_capture` 参数；`graph_capture()` 返回 `Some`。
 
 ### 5.2 CPU
@@ -358,7 +359,7 @@ FlashInfer 的 plan 在 host 上读每个 batch 的 indptr，产出两类结果�
 | 里程碑 | 内容 | 验收 |
 |---|---|---|
 | M1 | hal_api 接口（§4）、错误变体、Executor 封装、CPU 参考实现、根 `tests/` | CPU 上 §7 全部通过；不带 cuda feature 的 `cargo build` 通过 |
-| M2 | CUDA `graph.rs`、stream / callback / event guard、错误映射、能力上报 | Norm / Elementwise / Position / Transform / Quant / LinearAttention 的 eager 与重放一致 |
+| M2 | CUDA `graph.rs`、stream / callback / event guard、错误映射、能力上报 | `tests/graph_capture.rs` 的 CUDA 段（copy 重放、guard、配对、fork/join）通过；各 op 的 eager 与重放一致性在有 GPU 的机器上补 |
 | M3 | cuBLAS 每流持久 handle + `cublasSetWorkspace`（算子适配） | Matmul 通过一致性测试；PIECEWISE 形态的一层 decode 可录制重放 |
 | 后续 | NCCL capture 验证；按需评估 §8 | — |
 

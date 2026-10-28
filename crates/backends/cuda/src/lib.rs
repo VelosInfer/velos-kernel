@@ -89,6 +89,8 @@ mod context;
 #[cfg(feature = "cuda")]
 mod error;
 #[cfg(feature = "cuda")]
+mod graph;
+#[cfg(feature = "cuda")]
 mod green;
 #[cfg(feature = "cuda")]
 mod ipc;
