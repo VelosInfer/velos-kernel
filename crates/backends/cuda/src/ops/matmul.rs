@@ -158,16 +158,10 @@ impl MatmulOps for CudaKernels {
         }
     }
 
-    fn gemm_workspace_size(&self) -> usize {
-        #[cfg(feature = "cuda")]
-        {
-            crate::ffi::cublas::WORKSPACE_BYTES
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            0
-        }
-    }
+    // No `gemm_workspace_size` override: the cuBLAS path keeps one handle and a
+    // 32 MiB workspace per stream itself (see `ffi::cublas`), because a GEMM
+    // recorded into a graph keeps referencing that workspace on every replay.
+    // Caller scratch would be rebound per call, which a capture cannot record.
 
     fn gemm(
         &self,
@@ -182,7 +176,7 @@ impl MatmulOps for CudaKernels {
         {
             const OP: &str = "gemm";
             let stream = raw_stream(OP, lc)?;
-            self.cublas.gemm(out, a, b, stream, lc.workspace)?;
+            crate::ffi::cublas::gemm(&self.cublas, out, a, b, stream, lc.stream)?;
             Ok(LaunchInfo::with_variant("cublas"))
         }
         #[cfg(not(feature = "cuda"))]

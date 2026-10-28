@@ -743,6 +743,54 @@ mod cuda {
         assert_eq!(stream.capture_status().unwrap(), CaptureStatus::Idle);
     }
 
+    /// cuBLAS `gemm` records and replays bit-identically to an eager run, once
+    /// the stream has issued one GEMM outside a capture (which creates its
+    /// persistent handle and workspace). Before that, a capture refuses it.
+    #[test]
+    fn cuda_gemm_replay_matches_eager_after_warmup() {
+        use half::bf16;
+        let ctx = ctx_or_skip!();
+        let stream = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
+        let mut arena = Arena::new(&ctx);
+        let (m, n, k) = (8, 16, 64);
+        let bf = |dims: &[usize]| TensorDesc { dtype: DType::Bf16, shape: shape(dims), layout: Layout::Contiguous };
+        // bf16 buffers sized in f32 units (2 bf16 per f32) keep the arena helpers.
+        let half_len = |len: usize| len.div_ceil(2);
+        let fill = |arena: &mut Arena, ptr: DevicePtr, len: usize, seed: usize| {
+            let words: Vec<f32> = (0..half_len(len))
+                .map(|i| {
+                    let lo = bf16::from_f32(sample(seed + 2 * i)).to_bits() as u32;
+                    let hi = bf16::from_f32(sample(seed + 2 * i + 1)).to_bits() as u32;
+                    f32::from_bits(lo | (hi << 16))
+                })
+                .collect();
+            arena.write(&*stream, ptr, &words);
+        };
+        let (a, b, out) = (arena.device(half_len(m * k)), arena.device(half_len(n * k)), arena.device(half_len(m * n)));
+        let launch = |ex: &Executor| {
+            ex.gemm(view_mut(out, bf(&[m, n]), &ctx), view(a, bf(&[m, k]), &ctx), view(b, bf(&[n, k]), &ctx))
+                .map(drop)
+        };
+
+        // No handle on this stream yet: the capture refuses, and survives.
+        let r = exec.capture(opts(), |ex| launch(ex));
+        assert!(matches!(r, Err(KernelError::CaptureViolation { .. })), "{:?}", r.err());
+
+        launch(&exec).unwrap(); // warm-up
+        let graph = exec.capture(opts(), |ex| launch(ex)).unwrap();
+        for round in 0..2 {
+            fill(&mut arena, a, m * k, 10_000 * (round + 1));
+            fill(&mut arena, b, n * k, 20_000 * (round + 1));
+            launch(&exec).unwrap();
+            let eager = arena.read(&*stream, out, half_len(m * n));
+            arena.write(&*stream, out, &vec![0.0; half_len(m * n)]);
+            replay(&exec, &*stream, &*graph);
+            let replayed = arena.read(&*stream, out, half_len(m * n));
+            assert_bits_eq(&format!("gemm round {round}"), &replayed, &eager);
+        }
+    }
+
     /// Fork/join through events: a second stream joins the capture by waiting
     /// on an event recorded in it, and must be joined back before the end.
     #[test]

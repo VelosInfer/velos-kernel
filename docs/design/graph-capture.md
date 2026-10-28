@@ -195,7 +195,7 @@ CUDA 侧 `map_driver` 把 `CUDA_ERROR_STREAM_CAPTURE_*` 系列映射到 `Capture
 | op group | CUDA | CPU | 说明 |
 |---|---|---|---|
 | Norm、Elementwise、Position、Transform、Quant、LinearAttention | 可入图 | 可入图 | 审计无 blocker（附录 A.4） |
-| Matmul | M3 后可入图 | 可入图 | CUDA 待 cuBLAS 修复（附录 A.1 #2） |
+| Matmul | 可入图（`gemm`，M3；待 GPU 验证） | 可入图 | cuBLAS 改为每 stream 持久 handle + 显式 workspace（附录 A.1 #2）；同一 stream 的第一次 `gemm` 必须在录制外 |
 | Attention | 不可入图 | 可入图 | CUDA 的 FlashInfer plan 依赖每个 batch 的数据（附录 A.3）；CPU 无 scheduler |
 | Collective | 不可入图 | 不可入图 | NCCL capture 未验证；CPU 单 rank 重放会在 `Barrier` 上阻塞 |
 
@@ -381,7 +381,7 @@ graph 机制之外、各算子与 stream 方法自身的问题，是 §4.3 入�
 | # | 问题 | 位置 | 处理 |
 |---|---|---|---|
 | 1 | 无 capture 实现 | `src/context.rs:325` | M2 |
-| 2 | cuBLAS 每次调用 `cublasCreate` / `cublasDestroy`：前者分配设备资源，后者隐式同步设备并释放默认 workspace（录进图的 GEMM 节点仍引用它）；未调 `cublasSetWorkspace` | `src/ffi/cublas.rs:169,210` | M3：每流持久 handle，首次创建在非录制调用中（录制中首次使用返回 `CaptureViolation`），每次调用 `cublasSetStream` + `cublasSetWorkspace(lc.workspace)` |
+| 2 | cuBLAS 每次调用 `cublasCreate` / `cublasDestroy`：前者分配设备资源，后者隐式同步设备并释放默认 workspace（录进图的 GEMM 节点仍引用它）；未调 `cublasSetWorkspace` | `src/ffi/cublas.rs` | 已修（M3）：`CublasHandles` 按 stream 懒建 handle + 32 MiB workspace（`cublasSetWorkspace`），随 context 释放；录制中首次使用返回 `CaptureViolation`；每次调用只做 `cublasSetStream` + `gemm_ex`。workspace 由后端自持，而不是走 `lc.workspace`：后者需要给 `MatmulOps` 加 workspace 查询，改动面更大，收益只是省掉每 stream 32 MiB |
 | 3 | host callback trampoline 首次执行即释放闭包，重放时 use-after-free 再 double free | `src/stream.rs:145-150` | M2：录制中拒绝 |
 | 4 | 录制中可达的同步 / 查询 / 分配：stream `synchronize` / `synchronize_timeout` / `is_complete`，event `synchronize` / `is_complete` / `elapsed_since`，allocator `malloc_*` / `free_*`，VMM `cuMemCreate` / `cuMemMap` / `cuMemUnmap`，`Executor::pinned_scratch` | `src/stream.rs`、`src/alloc.rs`、`src/vmem.rs`、`hal_api/executor/mod.rs:376-382` | M1/M2：guard + 错误映射 |
 
