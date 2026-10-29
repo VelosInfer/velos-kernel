@@ -101,6 +101,8 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool, ipc_memory: bo
     if cfg!(feature = "flashinfer") {
         op_groups.push(OpGroup::Attention);
         op_groups.push(OpGroup::Norm);
+        op_groups.push(OpGroup::Sampling);
+        layout_requirements.push((OpGroup::Sampling, LayoutRequirement::Contiguous));
         // FlashInfer's norm assumes contiguous rows.
         layout_requirements.push((OpGroup::Norm, LayoutRequirement::Contiguous));
         // FlashInfer's rope assumes contiguous [tokens, heads, head_dim].

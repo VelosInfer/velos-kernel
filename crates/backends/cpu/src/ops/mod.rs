@@ -18,6 +18,7 @@ mod gated_delta;
 mod fp8;
 mod matmul;
 mod norm;
+mod sampling;
 mod position;
 mod quant;
 mod transform;
