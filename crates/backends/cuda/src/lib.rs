@@ -19,7 +19,7 @@
 //! events — the parts that map cleanly onto cudarc's driver API. The operator
 //! groups layer on top behind their own features, each reported by
 //! [`DeviceContext::capabilities`] only when its kernel is actually linked in:
-//! `Attention`/`Norm`/`Position` under `flashinfer`,
+//! `Attention`/`Norm`/`Position`/`Sampling` under `flashinfer`,
 //! `Elementwise`/`Transform`/`Quant`/`LinearAttention` under `velos_kernels`,
 //! `Matmul` under `deepgemm`, and `Collective` under `nccl`. A featureless
 //! `cuda` build honestly reports no op groups.

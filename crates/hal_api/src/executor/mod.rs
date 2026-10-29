@@ -77,6 +77,7 @@ mod elementwise_wrapper;
 mod gated_delta_wrapper;
 mod matmul_wrapper;
 mod norm_wrapper;
+mod sampling_wrapper;
 mod position_wrapper;
 mod quant_wrapper;
 mod transform_wrapper;

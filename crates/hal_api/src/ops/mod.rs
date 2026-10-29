@@ -21,6 +21,7 @@ pub mod elementwise;
 pub mod gated_delta;
 pub mod matmul;
 pub mod norm;
+pub mod sampling;
 pub mod position;
 pub mod quant;
 pub mod transform;

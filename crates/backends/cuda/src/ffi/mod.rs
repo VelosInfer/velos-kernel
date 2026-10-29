@@ -35,3 +35,6 @@ pub(crate) mod flashinfer;
 pub(crate) mod nccl;
 #[cfg(feature = "velos_kernels")]
 pub(crate) mod velos_kernels;
+
+#[cfg(feature = "flashinfer")]
+pub(crate) mod sampling;
