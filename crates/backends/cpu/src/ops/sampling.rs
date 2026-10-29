@@ -9,78 +9,15 @@ impl SamplingOps for CpuKernels {
         check::shape(op, rows, vocab)?;
         Ok(0)
     }
-    fn softmax(&self, args: SamplingTransformArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
-        transform(self, SamplingOp::Softmax, args, lc)
+    fn sample(&self, args: SamplingArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+        sample(self, args, lc)
     }
-    fn sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        sample(self, SamplingOp::SamplingFromProbs, args, lc)
-    }
-    fn sampling_from_logits(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        sample(self, SamplingOp::SamplingFromLogits, args, lc)
-    }
-    fn top_k_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        sample(self, SamplingOp::TopKSamplingFromProbs, args, lc)
-    }
-    fn top_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        sample(self, SamplingOp::TopPSamplingFromProbs, args, lc)
-    }
-    fn min_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        sample(self, SamplingOp::MinPSamplingFromProbs, args, lc)
-    }
-    fn top_k_top_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        sample(self, SamplingOp::TopKTopPSamplingFromProbs, args, lc)
-    }
-    fn top_k_top_p_sampling_from_logits(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        sample(self, SamplingOp::TopKTopPSamplingFromLogits, args, lc)
-    }
-    fn top_k_renorm_probs(
+    fn sampling_transform(
         &self,
         args: SamplingTransformArgs<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
-        transform(self, SamplingOp::TopKRenormProbs, args, lc)
-    }
-    fn top_p_renorm_probs(
-        &self,
-        args: SamplingTransformArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        transform(self, SamplingOp::TopPRenormProbs, args, lc)
-    }
-    fn top_k_mask_logits(
-        &self,
-        args: SamplingTransformArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo> {
-        transform(self, SamplingOp::TopKMaskLogits, args, lc)
+        transform(self, args, lc)
     }
 }
 
@@ -129,27 +66,22 @@ fn nucleus(x: &[f32], p: f32) -> f32 {
     }
     0.0
 }
+// Per-row (k, p, min_p). Thresholds the filter does not name are the identity
+// (vocab, 1, 0), so `filter` can apply all three unconditionally.
 fn threshold(
     op: SamplingOp,
-    opts: &SamplingOptions<'_>,
+    f: &SamplingFilter<'_>,
     kr: usize,
     pr: usize,
     vocab: usize,
 ) -> Result<(usize, f32, f32)> {
-    let k = if op.uses_k() {
-        value(opts.top_k, kr)
-    } else {
-        vocab as i32
-    };
-    let p = if op.uses_p() {
-        value(opts.top_p, pr)
-    } else {
-        1.0
-    };
-    let m = if op == SamplingOp::MinPSamplingFromProbs {
-        value(opts.min_p, pr)
-    } else {
-        0.0
+    let all = vocab as i32;
+    let (k, p, m) = match *f {
+        SamplingFilter::None => (all, 1.0, 0.0),
+        SamplingFilter::TopK(k) => (value(k, pr), 1.0, 0.0),
+        SamplingFilter::TopP(p) => (all, value(p, pr), 0.0),
+        SamplingFilter::MinP(m) => (all, 1.0, value(m, pr)),
+        SamplingFilter::TopKTopP { top_k, top_p, .. } => (value(top_k, kr), value(top_p, pr), 0.0),
     };
     if k <= 0
         || k as usize > vocab
@@ -166,8 +98,8 @@ fn threshold(
     }
     Ok((k as usize, p, m))
 }
-fn filter(x: &mut [f32], op: SamplingOp, opts: &SamplingOptions<'_>, k: usize, p: f32, min_p: f32) {
-    if op.combined() && opts.filter_apply_order == FilterApplyOrder::TopKFirst {
+fn filter(x: &mut [f32], top_k_first: bool, k: usize, p: f32, min_p: f32) {
+    if top_k_first {
         let cut = kth(x, k);
         for v in x.iter_mut() {
             if *v < cut {
@@ -183,13 +115,11 @@ fn filter(x: &mut [f32], op: SamplingOp, opts: &SamplingOptions<'_>, k: usize, p
         }
     } else {
         let mut cut = 0.0f32;
-        if op.uses_k() {
+        if k < x.len() {
             cut = cut.max(kth(x, k));
         }
-        if op.uses_p() {
-            cut = cut.max(nucleus(x, p));
-        }
-        if op == SamplingOp::MinPSamplingFromProbs {
+        cut = cut.max(nucleus(x, p));
+        if min_p > 0.0 {
             cut = cut.max(x.iter().copied().fold(0.0, f32::max) * min_p);
         }
         for v in x.iter_mut() {
@@ -224,23 +154,31 @@ fn input_row(
 }
 fn transform(
     kernels: &CpuKernels,
-    op: SamplingOp,
     a: SamplingTransformArgs<'_>,
     _lc: &LaunchCtx<'_>,
 ) -> Result<LaunchInfo> {
-    let (rows, vocab) = check::transform(op, kernels.device, &a)?;
+    let (op, rows, vocab) = check::transform(kernels.device, &a)?;
+    let f = match a.transform {
+        SamplingTransform::Softmax { .. } => SamplingFilter::None,
+        SamplingTransform::TopKRenormProbs { top_k }
+        | SamplingTransform::TopKMaskLogits { top_k } => SamplingFilter::TopK(top_k),
+        SamplingTransform::TopPRenormProbs { top_p } => SamplingFilter::TopP(top_p),
+    };
     for row in 0..rows {
-        let (k, p, _) = threshold(op, &a.opts, row, row, vocab)?;
+        let (k, p, _) = threshold(op, &f, row, row, vocab)?;
         let mut x = input_row(
             op,
             a.input,
             row,
             vocab,
-            matches!(op, SamplingOp::Softmax | SamplingOp::TopKMaskLogits),
+            matches!(
+                a.transform,
+                SamplingTransform::Softmax { .. } | SamplingTransform::TopKMaskLogits { .. }
+            ),
         )?;
-        match op {
-            SamplingOp::Softmax => {
-                let t = value(a.opts.temperature, row);
+        match a.transform {
+            SamplingTransform::Softmax { temperature } => {
+                let t = value(temperature, row);
                 if !t.is_finite() || t <= 0.0 {
                     return Err(check::invalid(
                         op,
@@ -249,7 +187,7 @@ fn transform(
                 }
                 softmax(&mut x, t);
             }
-            SamplingOp::TopKMaskLogits => {
+            SamplingTransform::TopKMaskLogits { .. } => {
                 let cut = kth(&x, k);
                 for v in &mut x {
                     if *v < cut {
@@ -257,7 +195,7 @@ fn transform(
                     }
                 }
             }
-            _ => filter(&mut x, op, &a.opts, k, p, 0.0),
+            _ => filter(&mut x, false, k, p, 0.0),
         }
         // SAFETY: validated F32 output matrix, disjoint from input by contract.
         unsafe {
@@ -281,13 +219,10 @@ fn uniform(seed: u64, offset: u64, row: usize) -> f64 {
     z ^= z >> 31;
     (z >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
 }
-fn sample(
-    kernels: &CpuKernels,
-    op: SamplingOp,
-    a: SamplingArgs<'_>,
-    _lc: &LaunchCtx<'_>,
-) -> Result<LaunchInfo> {
-    let (rows, vocab, n) = check::sample(op, kernels.device, &a)?;
+fn sample(kernels: &CpuKernels, a: SamplingArgs<'_>, _lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+    let (op, rows, vocab, n) = check::sample(kernels.device, &a)?;
+    let top_k_first = check::top_k_first(&a.filter);
+    let logits = a.source == SamplingInput::Logits;
     let seed = value(a.rng.seed, 0);
     let offset = value(a.rng.offset, 0);
     for row in 0..n {
@@ -301,20 +236,10 @@ fn sample(
         } else {
             row
         };
-        let kr = if op.combined() && a.opts.filter_apply_order == FilterApplyOrder::TopKFirst {
-            src
-        } else {
-            row
-        };
-        let (k, p, m) = threshold(op, &a.opts, kr, row, vocab)?;
-        let logits = matches!(
-            op,
-            SamplingOp::SamplingFromLogits | SamplingOp::TopKTopPSamplingFromLogits
-        );
+        let kr = if top_k_first { src } else { row };
+        let (k, p, m) = threshold(op, &a.filter, kr, row, vocab)?;
         let mut x = input_row(op, a.input, src, vocab, logits)?;
-        if op == SamplingOp::TopKTopPSamplingFromLogits
-            && a.opts.filter_apply_order == FilterApplyOrder::TopKFirst
-        {
+        if logits && top_k_first {
             let cut = kth(&x, k);
             for v in &mut x {
                 if *v < cut {
@@ -322,12 +247,12 @@ fn sample(
                 }
             }
             softmax(&mut x, 1.0);
-            filter(&mut x, SamplingOp::TopPSamplingFromProbs, &a.opts, k, p, m);
+            filter(&mut x, false, vocab, p, m);
         } else {
             if logits {
                 softmax(&mut x, 1.0);
             }
-            filter(&mut x, op, &a.opts, k, p, m);
+            filter(&mut x, top_k_first, k, p, m);
         }
         let u = uniform(seed, offset, row) * x.iter().map(|v| *v as f64).sum::<f64>();
         let mut sum = 0.0;
@@ -342,9 +267,7 @@ fn sample(
         // SAFETY: validated I32 and Bool output vectors, row < n.
         unsafe {
             *host_ptr(a.out.ptr).cast::<i32>().add(row) = token as i32;
-            if let Some(t) = &a.valid {
-                *host_ptr(t.ptr).add(row) = 1;
-            }
+            *host_ptr(a.valid.ptr).add(row) = 1;
         }
     }
     Ok(LaunchInfo::with_variant("scalar_sampling_f32"))

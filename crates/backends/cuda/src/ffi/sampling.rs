@@ -1,5 +1,6 @@
 //! Plain C ABI for the sampling section of flashinfer_ffi.cu.
 use core::ffi::c_void;
+use cudarc::driver::sys;
 use hal_api::ops::sampling::*;
 use hal_api::stream::LaunchCtx;
 use hal_api::tensor::{DevicePtr, TensorRef};
@@ -56,44 +57,37 @@ pub(crate) fn workspace_size(op: SamplingOp, rows: usize, vocab: usize) -> Resul
     Ok(unsafe { velos_sampling_workspace_size(op as i32, rows as u32, vocab as u32) })
 }
 impl Params {
-    fn new(
-        input: TensorRef<'_>,
-        out: DevicePtr,
-        o: SamplingOptions<'_>,
-        rng: SamplingRng<'_>,
-        rows: usize,
-        vocab: usize,
-        n: usize,
-    ) -> Self {
-        let (temperature, temperature_value) = param(o.temperature);
-        let (top_k, top_k_value) = param(o.top_k);
-        let (top_p, top_p_value) = param(o.top_p);
-        let (min_p, min_p_value) = param(o.min_p);
-        let (seed, seed_value) = param(rng.seed);
-        let (offset, offset_value) = param(rng.offset);
+    // Thresholds the selected kernel does not read stay null/identity.
+    fn new(input: TensorRef<'_>, out: DevicePtr, rows: usize, vocab: usize, n: usize) -> Self {
         Self {
             input: addr(input.ptr),
             output: addr(out),
             valid: core::ptr::null_mut(),
             indices: core::ptr::null_mut(),
-            temperature,
-            top_k,
-            top_p,
-            min_p,
-            seed,
-            offset,
-            temperature_value,
-            top_k_value,
-            top_p_value,
-            min_p_value,
-            seed_value,
-            offset_value,
+            temperature: core::ptr::null_mut(),
+            top_k: core::ptr::null_mut(),
+            top_p: core::ptr::null_mut(),
+            min_p: core::ptr::null_mut(),
+            seed: core::ptr::null_mut(),
+            offset: core::ptr::null_mut(),
+            temperature_value: 1.0,
+            top_k_value: vocab as i32,
+            top_p_value: 1.0,
+            min_p_value: 0.0,
+            seed_value: 0,
+            offset_value: 0,
             rows: rows as u32,
             vocab: vocab as u32,
             samples: n as u32,
-            joint: (o.filter_apply_order == FilterApplyOrder::Joint) as i32,
-            deterministic: o.deterministic as i32,
+            joint: 0,
+            deterministic: 0,
         }
+    }
+    fn top_k(&mut self, k: SamplingParam<'_, i32>) {
+        (self.top_k, self.top_k_value) = param(k);
+    }
+    fn top_p(&mut self, p: SamplingParam<'_, f32>) {
+        (self.top_p, self.top_p_value) = param(p);
     }
 }
 fn run(op: SamplingOp, p: &Params, lc: &LaunchCtx<'_>, stream: *mut c_void) -> Result<()> {
@@ -137,20 +131,17 @@ pub(crate) fn transform(
     lc: &LaunchCtx<'_>,
     stream: *mut c_void,
 ) -> Result<()> {
-    run(
-        op,
-        &Params::new(
-            a.input,
-            a.out.ptr,
-            a.opts,
-            SamplingRng::default(),
-            rows,
-            vocab,
-            rows,
-        ),
-        lc,
-        stream,
-    )
+    let mut p = Params::new(a.input, a.out.ptr, rows, vocab, rows);
+    p.deterministic = a.deterministic as i32;
+    match a.transform {
+        SamplingTransform::Softmax { temperature } => {
+            (p.temperature, p.temperature_value) = param(temperature)
+        }
+        SamplingTransform::TopKRenormProbs { top_k }
+        | SamplingTransform::TopKMaskLogits { top_k } => p.top_k(top_k),
+        SamplingTransform::TopPRenormProbs { top_p } => p.top_p(top_p),
+    }
+    run(op, &p, lc, stream)
 }
 pub(crate) fn sample(
     op: SamplingOp,
@@ -159,14 +150,40 @@ pub(crate) fn sample(
     vocab: usize,
     n: usize,
     lc: &LaunchCtx<'_>,
-    stream: *mut c_void,
+    stream: sys::CUstream,
 ) -> Result<()> {
-    let mut p = Params::new(a.input, a.out.ptr, a.opts, a.rng, rows, vocab, n);
-    if let Some(t) = a.valid {
-        p.valid = addr(t.ptr);
-    }
+    let mut p = Params::new(a.input, a.out.ptr, rows, vocab, n);
+    p.valid = addr(a.valid.ptr);
     if let Some(t) = a.indices {
         p.indices = addr(t.ptr);
     }
-    run(op, &p, lc, stream)
+    p.deterministic = a.deterministic as i32;
+    (p.seed, p.seed_value) = param(a.rng.seed);
+    (p.offset, p.offset_value) = param(a.rng.offset);
+    match a.filter {
+        SamplingFilter::None => {}
+        SamplingFilter::TopK(k) => p.top_k(k),
+        SamplingFilter::TopP(t) => p.top_p(t),
+        SamplingFilter::MinP(m) => (p.min_p, p.min_p_value) = param(m),
+        SamplingFilter::TopKTopP {
+            top_k,
+            top_p,
+            order,
+        } => {
+            p.top_k(top_k);
+            p.top_p(top_p);
+            p.joint = (order == FilterApplyOrder::Joint) as i32;
+        }
+    }
+    run(op, &p, lc, stream.cast())?;
+    if op == SamplingOp::SamplingFromLogits {
+        // FlashInfer's SamplingFromLogits has no status output; an unfiltered
+        // draw from valid logits always succeeds, so mark every row valid.
+        // SAFETY: valid is a validated Bool [n] device tensor; the memset is
+        // enqueued on the same validated stream (capturable).
+        crate::error::check(op.name(), unsafe {
+            sys::cuMemsetD8Async(p.valid as sys::CUdeviceptr, 1, n, stream)
+        })?;
+    }
+    Ok(())
 }

@@ -41,18 +41,26 @@ fn parameter<'a, T>(operands: &mut Operands, name: &'static str, p: SamplingPara
         operands.push(Operand { name, desc: t.desc });
     }
 }
-fn options(operands: &mut Operands, op: SamplingOp, o: &SamplingOptions<'_>) {
-    if op == SamplingOp::Softmax {
-        parameter(operands, "temperature", o.temperature);
+fn filter(operands: &mut Operands, f: &SamplingFilter<'_>) {
+    match *f {
+        SamplingFilter::None => {}
+        SamplingFilter::TopK(k) => parameter(operands, "top_k", k),
+        SamplingFilter::TopP(p) => parameter(operands, "top_p", p),
+        SamplingFilter::MinP(m) => parameter(operands, "min_p", m),
+        SamplingFilter::TopKTopP { top_k, top_p, .. } => {
+            parameter(operands, "top_k", top_k);
+            parameter(operands, "top_p", top_p);
+        }
     }
-    if op.uses_k() {
-        parameter(operands, "top_k", o.top_k);
-    }
-    if op.uses_p() {
-        parameter(operands, "top_p", o.top_p);
-    }
-    if op == SamplingOp::MinPSamplingFromProbs {
-        parameter(operands, "min_p", o.min_p);
+}
+fn transform(operands: &mut Operands, t: &SamplingTransform<'_>) {
+    match *t {
+        SamplingTransform::Softmax { temperature } => {
+            parameter(operands, "temperature", temperature)
+        }
+        SamplingTransform::TopKRenormProbs { top_k }
+        | SamplingTransform::TopKMaskLogits { top_k } => parameter(operands, "top_k", top_k),
+        SamplingTransform::TopPRenormProbs { top_p } => parameter(operands, "top_p", top_p),
     }
 }
 impl Executor {
@@ -65,305 +73,45 @@ impl Executor {
     ) -> Result<usize> {
         self.kernels().sampling_workspace_size(op, rows, vocab)
     }
-    /// Forwards to [`SamplingOps::softmax`].
-    pub fn softmax(
+    /// Forwards to [`SamplingOps::sample`], traced under the selected kernel's name.
+    pub fn sample(&self, args: SamplingArgs<'_>, workspace: Workspace<'_>) -> Result<LaunchInfo> {
+        let op = args.op()?;
+        let mut operands = Operands::new(args.input.desc, args.out.desc);
+        operands.push(Operand {
+            name: "valid",
+            desc: args.valid.desc,
+        });
+        if let Some(t) = args.indices {
+            operands.push(Operand {
+                name: "indices",
+                desc: t.desc,
+            });
+        }
+        filter(&mut operands, &args.filter);
+        parameter(&mut operands, "seed", args.rng.seed);
+        parameter(&mut operands, "offset", args.rng.offset);
+        self.intercept(op.name(), operands.as_slice(), || {
+            self.kernels().sample(
+                args,
+                &LaunchCtx {
+                    stream: &*self.stream,
+                    workspace,
+                },
+            )
+        })
+    }
+    /// Forwards to [`SamplingOps::sampling_transform`], traced under the
+    /// selected kernel's name.
+    pub fn sampling_transform(
         &self,
         args: SamplingTransformArgs<'_>,
         workspace: Workspace<'_>,
     ) -> Result<LaunchInfo> {
-        let op = SamplingOp::Softmax;
+        let op = args.op();
         let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
+        transform(&mut operands, &args.transform);
         self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().softmax(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::sampling_from_probs`].
-    pub fn sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::SamplingFromProbs;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        if let Some(t) = &args.valid {
-            operands.push(Operand {
-                name: "valid",
-                desc: t.desc,
-            });
-        }
-        if let Some(t) = args.indices {
-            operands.push(Operand {
-                name: "indices",
-                desc: t.desc,
-            });
-        }
-        parameter(&mut operands, "seed", args.rng.seed);
-        parameter(&mut operands, "offset", args.rng.offset);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().sampling_from_probs(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::sampling_from_logits`].
-    pub fn sampling_from_logits(
-        &self,
-        args: SamplingArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::SamplingFromLogits;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        if let Some(t) = &args.valid {
-            operands.push(Operand {
-                name: "valid",
-                desc: t.desc,
-            });
-        }
-        if let Some(t) = args.indices {
-            operands.push(Operand {
-                name: "indices",
-                desc: t.desc,
-            });
-        }
-        parameter(&mut operands, "seed", args.rng.seed);
-        parameter(&mut operands, "offset", args.rng.offset);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().sampling_from_logits(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::top_k_sampling_from_probs`].
-    pub fn top_k_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::TopKSamplingFromProbs;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        if let Some(t) = &args.valid {
-            operands.push(Operand {
-                name: "valid",
-                desc: t.desc,
-            });
-        }
-        if let Some(t) = args.indices {
-            operands.push(Operand {
-                name: "indices",
-                desc: t.desc,
-            });
-        }
-        parameter(&mut operands, "seed", args.rng.seed);
-        parameter(&mut operands, "offset", args.rng.offset);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().top_k_sampling_from_probs(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::top_p_sampling_from_probs`].
-    pub fn top_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::TopPSamplingFromProbs;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        if let Some(t) = &args.valid {
-            operands.push(Operand {
-                name: "valid",
-                desc: t.desc,
-            });
-        }
-        if let Some(t) = args.indices {
-            operands.push(Operand {
-                name: "indices",
-                desc: t.desc,
-            });
-        }
-        parameter(&mut operands, "seed", args.rng.seed);
-        parameter(&mut operands, "offset", args.rng.offset);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().top_p_sampling_from_probs(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::min_p_sampling_from_probs`].
-    pub fn min_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::MinPSamplingFromProbs;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        if let Some(t) = &args.valid {
-            operands.push(Operand {
-                name: "valid",
-                desc: t.desc,
-            });
-        }
-        if let Some(t) = args.indices {
-            operands.push(Operand {
-                name: "indices",
-                desc: t.desc,
-            });
-        }
-        parameter(&mut operands, "seed", args.rng.seed);
-        parameter(&mut operands, "offset", args.rng.offset);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().min_p_sampling_from_probs(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::top_k_top_p_sampling_from_probs`].
-    pub fn top_k_top_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::TopKTopPSamplingFromProbs;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        if let Some(t) = &args.valid {
-            operands.push(Operand {
-                name: "valid",
-                desc: t.desc,
-            });
-        }
-        if let Some(t) = args.indices {
-            operands.push(Operand {
-                name: "indices",
-                desc: t.desc,
-            });
-        }
-        parameter(&mut operands, "seed", args.rng.seed);
-        parameter(&mut operands, "offset", args.rng.offset);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().top_k_top_p_sampling_from_probs(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::top_k_top_p_sampling_from_logits`].
-    pub fn top_k_top_p_sampling_from_logits(
-        &self,
-        args: SamplingArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::TopKTopPSamplingFromLogits;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        if let Some(t) = &args.valid {
-            operands.push(Operand {
-                name: "valid",
-                desc: t.desc,
-            });
-        }
-        if let Some(t) = args.indices {
-            operands.push(Operand {
-                name: "indices",
-                desc: t.desc,
-            });
-        }
-        parameter(&mut operands, "seed", args.rng.seed);
-        parameter(&mut operands, "offset", args.rng.offset);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().top_k_top_p_sampling_from_logits(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::top_k_renorm_probs`].
-    pub fn top_k_renorm_probs(
-        &self,
-        args: SamplingTransformArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::TopKRenormProbs;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().top_k_renorm_probs(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::top_p_renorm_probs`].
-    pub fn top_p_renorm_probs(
-        &self,
-        args: SamplingTransformArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::TopPRenormProbs;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().top_p_renorm_probs(
-                args,
-                &LaunchCtx {
-                    stream: &*self.stream,
-                    workspace,
-                },
-            )
-        })
-    }
-    /// Forwards to [`SamplingOps::top_k_mask_logits`].
-    pub fn top_k_mask_logits(
-        &self,
-        args: SamplingTransformArgs<'_>,
-        workspace: Workspace<'_>,
-    ) -> Result<LaunchInfo> {
-        let op = SamplingOp::TopKMaskLogits;
-        let mut operands = Operands::new(args.input.desc, args.out.desc);
-        options(&mut operands, op, &args.opts);
-        self.intercept(op.name(), operands.as_slice(), || {
-            self.kernels().top_k_mask_logits(
+            self.kernels().sampling_transform(
                 args,
                 &LaunchCtx {
                     stream: &*self.stream,

@@ -93,13 +93,7 @@ impl Harness {
             lifetime: PhantomData,
         }
     }
-    fn transform(
-        &self,
-        op: SamplingOp,
-        x: &[f32],
-        rows: usize,
-        o: SamplingOptions<'_>,
-    ) -> Result<Vec<f32>> {
+    fn transform(&self, t: SamplingTransform<'_>, x: &[f32], rows: usize) -> Result<Vec<f32>> {
         let vocab = x.len() / rows;
         let input = self.tensor(x, DType::F32, &[rows, vocab]);
         let out = self.output(DType::F32, &[rows, vocab]);
@@ -107,61 +101,44 @@ impl Harness {
         let a = SamplingTransformArgs {
             input,
             out,
-            opts: o,
+            transform: t,
+            deterministic: true,
         };
-        let ws = self.workspace(op, rows, vocab);
-        match op {
-            SamplingOp::Softmax => self.exec.softmax(a, ws),
-            SamplingOp::TopKRenormProbs => self.exec.top_k_renorm_probs(a, ws),
-            SamplingOp::TopPRenormProbs => self.exec.top_p_renorm_probs(a, ws),
-            SamplingOp::TopKMaskLogits => self.exec.top_k_mask_logits(a, ws),
-            _ => panic!("not transform"),
-        }?;
+        let ws = self.workspace(a.op(), rows, vocab);
+        self.exec.sampling_transform(a, ws)?;
         Ok(self.read(ptr, x.len()))
     }
+    #[allow(clippy::too_many_arguments)]
     fn sample(
         &self,
-        op: SamplingOp,
+        source: SamplingInput,
+        filter: SamplingFilter<'_>,
         x: &[f32],
         rows: usize,
         n: usize,
         indices: Option<&[i32]>,
-        o: SamplingOptions<'_>,
         rng: SamplingRng<'_>,
     ) -> Result<Vec<i32>> {
         let vocab = x.len() / rows;
         let input = self.tensor(x, DType::F32, &[rows, vocab]);
         let out = self.output(DType::I32, &[n]);
         let ptr = out.ptr;
-        let valid = (op != SamplingOp::SamplingFromLogits).then(|| self.output(DType::Bool, &[n]));
-        let vp = valid.as_ref().map(|t| t.ptr);
+        let valid = self.output(DType::Bool, &[n]);
+        let vp = valid.ptr;
         let indices = indices.map(|v| self.tensor(v, DType::I32, &[v.len()]));
         let a = SamplingArgs {
             input,
             out,
             valid,
+            source,
+            filter,
             indices,
-            opts: o,
             rng,
+            deterministic: true,
         };
-        let ws = self.workspace(op, rows, vocab);
-        match op {
-            SamplingOp::SamplingFromProbs => self.exec.sampling_from_probs(a, ws),
-            SamplingOp::SamplingFromLogits => self.exec.sampling_from_logits(a, ws),
-            SamplingOp::TopKSamplingFromProbs => self.exec.top_k_sampling_from_probs(a, ws),
-            SamplingOp::TopPSamplingFromProbs => self.exec.top_p_sampling_from_probs(a, ws),
-            SamplingOp::MinPSamplingFromProbs => self.exec.min_p_sampling_from_probs(a, ws),
-            SamplingOp::TopKTopPSamplingFromProbs => {
-                self.exec.top_k_top_p_sampling_from_probs(a, ws)
-            }
-            SamplingOp::TopKTopPSamplingFromLogits => {
-                self.exec.top_k_top_p_sampling_from_logits(a, ws)
-            }
-            _ => panic!("not sample"),
-        }?;
-        if let Some(p) = vp {
-            assert!(self.read::<u8>(p, n).iter().all(|v| *v == 1));
-        }
+        let ws = self.workspace(a.op()?, rows, vocab);
+        self.exec.sample(a, ws)?;
+        assert!(self.read::<u8>(vp, n).iter().all(|v| *v == 1));
         Ok(self.read(ptr, n))
     }
 }
@@ -194,72 +171,103 @@ fn near(actual: &[f32], expected: &[f32]) {
         assert!(a == b || (a - b).abs() < 2e-5, "{actual:?} != {expected:?}");
     }
 }
+/// Every FlashInfer-native (source, filter) combination.
+fn combinations<'a>(
+    k: SamplingParam<'a, i32>,
+    p: SamplingParam<'a, f32>,
+    m: SamplingParam<'a, f32>,
+    order: FilterApplyOrder,
+) -> [(SamplingInput, SamplingFilter<'a>); 7] {
+    use SamplingFilter as F;
+    use SamplingInput::{Logits, Probs};
+    let both = F::TopKTopP {
+        top_k: k,
+        top_p: p,
+        order,
+    };
+    [
+        (Probs, F::None),
+        (Logits, F::None),
+        (Probs, F::TopK(k)),
+        (Probs, F::TopP(p)),
+        (Probs, F::MinP(m)),
+        (Probs, both),
+        (Logits, both),
+    ]
+}
 #[test]
 fn transforms_temperature_ties_and_boundaries() {
     backends(|h| {
-        let mut o = SamplingOptions::default();
-        o.temperature = SamplingParam::Tensor(h.tensor(&[1f32, 2.0], DType::F32, &[2]));
+        let temperature = SamplingParam::Tensor(h.tensor(&[1f32, 2.0], DType::F32, &[2]));
         let log2 = 2f32.ln();
         near(
-            &h.transform(SamplingOp::Softmax, &[0., log2, 0., 2. * log2], 2, o)
-                .unwrap(),
+            &h.transform(
+                SamplingTransform::Softmax { temperature },
+                &[0., log2, 0., 2. * log2],
+                2,
+            )
+            .unwrap(),
             &[1. / 3., 2. / 3., 1. / 3., 2. / 3.],
         );
-        o.top_k = SamplingParam::Scalar(2);
+        let top_k = SamplingParam::Scalar(2);
         near(
-            &h.transform(SamplingOp::TopKRenormProbs, &[0.4, 0.25, 0.25, 0.1], 1, o)
-                .unwrap(),
+            &h.transform(
+                SamplingTransform::TopKRenormProbs { top_k },
+                &[0.4, 0.25, 0.25, 0.1],
+                1,
+            )
+            .unwrap(),
             &[4. / 9., 2.5 / 9., 2.5 / 9., 0.],
         );
         near(
-            &h.transform(SamplingOp::TopKMaskLogits, &[3., 2., 2., -1.], 1, o)
-                .unwrap(),
+            &h.transform(
+                SamplingTransform::TopKMaskLogits { top_k },
+                &[3., 2., 2., -1.],
+                1,
+            )
+            .unwrap(),
             &[3., 2., 2., f32::NEG_INFINITY],
         );
-        o.top_p = SamplingParam::Scalar(0.6);
+        let renorm = |p| SamplingTransform::TopPRenormProbs {
+            top_p: SamplingParam::Scalar(p),
+        };
         near(
-            &h.transform(SamplingOp::TopPRenormProbs, &[0.4, 0.25, 0.25, 0.1], 1, o)
+            &h.transform(renorm(0.6), &[0.4, 0.25, 0.25, 0.1], 1)
                 .unwrap(),
             &[4. / 9., 2.5 / 9., 2.5 / 9., 0.],
         );
-        o.top_p = SamplingParam::Scalar(1.0);
         near(
-            &h.transform(SamplingOp::TopPRenormProbs, &[0.4, 0.25, 0.25, 0.1], 1, o)
+            &h.transform(renorm(1.0), &[0.4, 0.25, 0.25, 0.1], 1)
                 .unwrap(),
             &[0.4, 0.25, 0.25, 0.1],
         );
     });
 }
 #[test]
-fn every_sampling_entry_selects_unique_supported_token() {
+fn every_sampling_combination_selects_unique_supported_token() {
     backends(|h| {
-        let mut o = SamplingOptions::default();
-        o.top_k = SamplingParam::Scalar(1);
-        o.top_p = SamplingParam::Scalar(0.1);
-        o.min_p = SamplingParam::Scalar(1.0);
-        for op in [
-            SamplingOp::SamplingFromProbs,
-            SamplingOp::SamplingFromLogits,
-            SamplingOp::TopKSamplingFromProbs,
-            SamplingOp::TopPSamplingFromProbs,
-            SamplingOp::MinPSamplingFromProbs,
-            SamplingOp::TopKTopPSamplingFromProbs,
-            SamplingOp::TopKTopPSamplingFromLogits,
-        ] {
-            let logits = matches!(
-                op,
-                SamplingOp::SamplingFromLogits | SamplingOp::TopKTopPSamplingFromLogits
-            );
-            let x = if logits {
-                vec![f32::NEG_INFINITY, 0., f32::NEG_INFINITY]
-            } else {
-                vec![0., 1., 0.]
-            };
-            for order in [FilterApplyOrder::Joint, FilterApplyOrder::TopKFirst] {
-                o.filter_apply_order = order;
+        let (k, p, m) = (
+            SamplingParam::Scalar(1),
+            SamplingParam::Scalar(0.1),
+            SamplingParam::Scalar(1.0),
+        );
+        for order in [FilterApplyOrder::Joint, FilterApplyOrder::TopKFirst] {
+            for (source, filter) in combinations(k, p, m, order) {
+                let x = match source {
+                    SamplingInput::Logits => vec![f32::NEG_INFINITY, 0., f32::NEG_INFINITY],
+                    SamplingInput::Probs => vec![0., 1., 0.],
+                };
                 assert_eq!(
-                    h.sample(op, &x, 1, 4, Some(&[0, 0, 0, 0]), o, SamplingRng::default())
-                        .unwrap(),
+                    h.sample(
+                        source,
+                        filter,
+                        &x,
+                        1,
+                        4,
+                        Some(&[0, 0, 0, 0]),
+                        SamplingRng::default()
+                    )
+                    .unwrap(),
                     vec![1; 4]
                 );
             }
@@ -269,31 +277,33 @@ fn every_sampling_entry_selects_unique_supported_token() {
 #[test]
 fn indexed_sampling_and_per_output_thresholds() {
     backends(|h| {
-        let mut o = SamplingOptions::default();
-        o.top_k = SamplingParam::Tensor(h.tensor(&[1i32, 1, 1], DType::I32, &[3]));
+        let top_k = SamplingParam::Tensor(h.tensor(&[1i32, 1, 1], DType::I32, &[3]));
         assert_eq!(
             h.sample(
-                SamplingOp::TopKSamplingFromProbs,
+                SamplingInput::Probs,
+                SamplingFilter::TopK(top_k),
                 &[0.9, 0.1, 0.2, 0.8],
                 2,
                 3,
                 Some(&[1, 0, 1]),
-                o,
                 SamplingRng::default()
             )
             .unwrap(),
             vec![1, 0, 1]
         );
-        o.top_k = SamplingParam::Tensor(h.tensor(&[1i32, 1], DType::I32, &[2]));
-        o.top_p = SamplingParam::Tensor(h.tensor(&[0.5f32, 0.8, 1.0], DType::F32, &[3]));
+        let filter = SamplingFilter::TopKTopP {
+            top_k: SamplingParam::Tensor(h.tensor(&[1i32, 1], DType::I32, &[2])),
+            top_p: SamplingParam::Tensor(h.tensor(&[0.5f32, 0.8, 1.0], DType::F32, &[3])),
+            order: FilterApplyOrder::TopKFirst,
+        };
         assert_eq!(
             h.sample(
-                SamplingOp::TopKTopPSamplingFromProbs,
+                SamplingInput::Probs,
+                filter,
                 &[0.9, 0.1, 0.2, 0.8],
                 2,
                 3,
                 Some(&[1, 0, 1]),
-                o,
                 SamplingRng::default()
             )
             .unwrap(),
@@ -306,17 +316,24 @@ fn distributions_reproducibility_and_filter_order() {
     backends(|h| {
         let n = 12000;
         let indices = vec![0; n];
-        let mut o = SamplingOptions::default();
         let rng = SamplingRng {
             seed: SamplingParam::Scalar(42),
             offset: SamplingParam::Scalar(17),
         };
-        let sample = |op, o, rng| {
-            h.sample(op, &[0.45, 0.3, 0.15, 0.1], 1, n, Some(&indices), o, rng)
-                .unwrap()
+        let sample = |filter, rng| {
+            h.sample(
+                SamplingInput::Probs,
+                filter,
+                &[0.45, 0.3, 0.15, 0.1],
+                1,
+                n,
+                Some(&indices),
+                rng,
+            )
+            .unwrap()
         };
-        let a = sample(SamplingOp::SamplingFromProbs, o, rng);
-        assert_eq!(a, sample(SamplingOp::SamplingFromProbs, o, rng));
+        let a = sample(SamplingFilter::None, rng);
+        assert_eq!(a, sample(SamplingFilter::None, rng));
         for (id, p) in [0.45, 0.3, 0.15, 0.1].iter().enumerate() {
             let rate = a.iter().filter(|x| **x == id as i32).count() as f64 / n as f64;
             assert!((rate - p).abs() < 0.025);
@@ -325,28 +342,28 @@ fn distributions_reproducibility_and_filter_order() {
             seed: SamplingParam::Tensor(h.tensor(&[42u64], DType::U64, &[1])),
             offset: SamplingParam::Tensor(h.tensor(&[17u64], DType::U64, &[1])),
         };
-        assert_eq!(a, sample(SamplingOp::SamplingFromProbs, o, tensor_rng));
+        assert_eq!(a, sample(SamplingFilter::None, tensor_rng));
         assert_ne!(
             a,
             sample(
-                SamplingOp::SamplingFromProbs,
-                o,
+                SamplingFilter::None,
                 SamplingRng {
                     offset: SamplingParam::Scalar(18),
                     ..rng
                 }
             )
         );
-        o.top_k = SamplingParam::Scalar(2);
-        o.top_p = SamplingParam::Scalar(0.5);
-        let a = sample(SamplingOp::TopKTopPSamplingFromProbs, o, rng);
+        let both = |order| SamplingFilter::TopKTopP {
+            top_k: SamplingParam::Scalar(2),
+            top_p: SamplingParam::Scalar(0.5),
+            order,
+        };
+        let a = sample(both(FilterApplyOrder::TopKFirst), rng);
         assert!(a.iter().all(|x| *x == 0));
-        o.filter_apply_order = FilterApplyOrder::Joint;
-        let a = sample(SamplingOp::TopKTopPSamplingFromProbs, o, rng);
+        let a = sample(both(FilterApplyOrder::Joint), rng);
         assert!(a.contains(&1));
         assert!(a.iter().all(|x| *x <= 1));
-        o.min_p = SamplingParam::Scalar(0.5);
-        let a = sample(SamplingOp::MinPSamplingFromProbs, o, rng);
+        let a = sample(SamplingFilter::MinP(SamplingParam::Scalar(0.5)), rng);
         assert!(a.contains(&1));
         assert!(a.iter().all(|x| *x <= 1));
     });
@@ -354,19 +371,23 @@ fn distributions_reproducibility_and_filter_order() {
 #[test]
 fn metadata_and_scalar_errors_are_reported() {
     backends(|h| {
-        let mut o = SamplingOptions::default();
-        o.temperature = SamplingParam::Scalar(0.0);
         assert!(matches!(
-            h.transform(SamplingOp::Softmax, &[1., 2.], 1, o),
+            h.transform(
+                SamplingTransform::Softmax {
+                    temperature: SamplingParam::Scalar(0.0)
+                },
+                &[1., 2.],
+                1
+            ),
             Err(KernelError::InvalidArgument { .. })
         ));
-        o.top_k = SamplingParam::Scalar(3);
+        let mask = |top_k| SamplingTransform::TopKMaskLogits { top_k };
         assert!(h
-            .transform(SamplingOp::TopKMaskLogits, &[1., 2.], 1, o)
+            .transform(mask(SamplingParam::Scalar(3)), &[1., 2.], 1)
             .is_err());
-        o.top_k = SamplingParam::Tensor(h.tensor(&[1f32], DType::F32, &[1]));
+        let wrong_dtype = SamplingParam::Tensor(h.tensor(&[1f32], DType::F32, &[1]));
         assert!(matches!(
-            h.transform(SamplingOp::TopKMaskLogits, &[1., 2.], 1, o),
+            h.transform(mask(wrong_dtype), &[1., 2.], 1),
             Err(KernelError::DTypeMismatch { .. })
         ));
         assert!(h
@@ -379,12 +400,12 @@ fn metadata_and_scalar_errors_are_reported() {
             .is_err());
         assert!(h
             .sample(
-                SamplingOp::SamplingFromProbs,
+                SamplingInput::Probs,
+                SamplingFilter::None,
                 &[0.5, 0.5],
                 1,
                 2,
                 None,
-                SamplingOptions::default(),
                 SamplingRng::default()
             )
             .is_err());
@@ -397,26 +418,34 @@ fn large_vocab_workspace_and_tail_paths() {
         let mut x = vec![-20.; v];
         x[3] = 0.;
         x[v - 1] = 2.;
-        let o = SamplingOptions::default();
-        let p = h.transform(SamplingOp::Softmax, &x, 1, o).unwrap();
+        let softmax = SamplingTransform::Softmax {
+            temperature: SamplingParam::Scalar(1.0),
+        };
+        let p = h.transform(softmax, &x, 1).unwrap();
         assert!((p.iter().sum::<f32>() - 1.).abs() < 2e-5);
         assert!(p[v - 1] > 0.88);
-        let mut o = SamplingOptions::default();
-        o.top_k = SamplingParam::Scalar(1);
-        o.top_p = SamplingParam::Scalar(0.5);
-        let q = h.transform(SamplingOp::TopPRenormProbs, &p, 1, o).unwrap();
+        let (top_k, top_p) = (SamplingParam::Scalar(1), SamplingParam::Scalar(0.5));
+        let q = h
+            .transform(SamplingTransform::TopPRenormProbs { top_p }, &p, 1)
+            .unwrap();
         assert!(q[v - 1] > 0.999);
         assert!(q[3] == 0.);
-        let q = h.transform(SamplingOp::TopKRenormProbs, &p, 1, o).unwrap();
+        let q = h
+            .transform(SamplingTransform::TopKRenormProbs { top_k }, &p, 1)
+            .unwrap();
         assert!(q[v - 1] > 0.999);
         assert_eq!(
             h.sample(
-                SamplingOp::TopKTopPSamplingFromLogits,
+                SamplingInput::Logits,
+                SamplingFilter::TopKTopP {
+                    top_k,
+                    top_p,
+                    order: FilterApplyOrder::TopKFirst
+                },
                 &x,
                 1,
                 1,
                 None,
-                o,
                 SamplingRng::default()
             )
             .unwrap(),
@@ -430,27 +459,49 @@ fn metadata_layout_device_and_validity_contract() {
     backends(|h| {
         let input = h.tensor(&[0.5f32, 0.5], DType::F32, &[1, 2]);
         let ws = h.workspace(SamplingOp::SamplingFromProbs, 1, 2);
-        let args = SamplingArgs {
+        let args = |source, filter, valid_dtype| SamplingArgs {
             input,
             out: h.output(DType::I32, &[1]),
-            valid: None,
+            valid: h.output(valid_dtype, &[1]),
+            source,
+            filter,
             indices: None,
-            opts: SamplingOptions::default(),
             rng: SamplingRng::default(),
+            deterministic: true,
         };
+        let probs = SamplingInput::Probs;
         assert!(matches!(
-            h.exec.sampling_from_probs(args, ws),
-            Err(KernelError::InvalidArgument { .. })
+            h.exec
+                .sample(args(probs, SamplingFilter::None, DType::I32), ws),
+            Err(KernelError::DTypeMismatch { .. })
         ));
+        // Logits support only None and TopKTopP; the rest have no FlashInfer kernel.
+        let k = SamplingParam::Scalar(1);
+        let p = SamplingParam::Scalar(0.5);
+        for filter in [
+            SamplingFilter::TopK(k),
+            SamplingFilter::TopP(p),
+            SamplingFilter::MinP(p),
+        ] {
+            assert!(matches!(
+                h.exec
+                    .sample(args(SamplingInput::Logits, filter, DType::Bool), ws),
+                Err(KernelError::UnsupportedConfig { .. })
+            ));
+        }
+        let softmax = SamplingTransform::Softmax {
+            temperature: SamplingParam::Scalar(1.0),
+        };
         let mut out = h.output(DType::F32, &[1, 2]);
         out.device.index += 1;
         let args = SamplingTransformArgs {
             input,
             out,
-            opts: SamplingOptions::default(),
+            transform: softmax,
+            deterministic: true,
         };
         assert!(matches!(
-            h.exec.softmax(args, ws),
+            h.exec.sampling_transform(args, ws),
             Err(KernelError::DeviceMismatch { .. })
         ));
         let mut bad = input;
@@ -458,10 +509,11 @@ fn metadata_layout_device_and_validity_contract() {
         let args = SamplingTransformArgs {
             input: bad,
             out: h.output(DType::F32, &[1, 2]),
-            opts: SamplingOptions::default(),
+            transform: softmax,
+            deterministic: true,
         };
         assert!(matches!(
-            h.exec.softmax(args, ws),
+            h.exec.sampling_transform(args, ws),
             Err(KernelError::UnsupportedConfig { .. })
         ));
     });
@@ -481,31 +533,28 @@ fn cuda_matches_cpu_transforms_and_sampling_distributions() {
     for d in devices {
         eprintln!("comparing sampling CPU/CUDA on {d:?}");
         let actual = Harness::new(gpu.open(d).unwrap());
-        let mut opts = SamplingOptions::default();
-        opts.top_k = SamplingParam::Scalar(3);
-        opts.top_p = SamplingParam::Scalar(0.8);
-        opts.min_p = SamplingParam::Scalar(0.4);
+        let (k, p, m) = (
+            SamplingParam::Scalar(3),
+            SamplingParam::Scalar(0.8),
+            SamplingParam::Scalar(0.4),
+        );
+        let softmax = SamplingTransform::Softmax {
+            temperature: SamplingParam::Scalar(1.0),
+        };
         for vocab in [257, 32771] {
             let logits: Vec<f32> = (0..2 * vocab)
                 .map(|i| ((i * 17 % 101) as f32 - 50.) / 10.)
                 .collect();
-            let probs = reference
-                .transform(SamplingOp::Softmax, &logits, 2, opts)
-                .unwrap();
-            for op in [
-                SamplingOp::Softmax,
-                SamplingOp::TopKMaskLogits,
-                SamplingOp::TopKRenormProbs,
-                SamplingOp::TopPRenormProbs,
+            let probs = reference.transform(softmax, &logits, 2).unwrap();
+            for (t, input) in [
+                (softmax, &logits),
+                (SamplingTransform::TopKMaskLogits { top_k: k }, &logits),
+                (SamplingTransform::TopKRenormProbs { top_k: k }, &probs),
+                (SamplingTransform::TopPRenormProbs { top_p: p }, &probs),
             ] {
-                let input = if matches!(op, SamplingOp::Softmax | SamplingOp::TopKMaskLogits) {
-                    &logits
-                } else {
-                    &probs
-                };
                 near(
-                    &actual.transform(op, input, 2, opts).unwrap(),
-                    &reference.transform(op, input, 2, opts).unwrap(),
+                    &actual.transform(t, input, 2).unwrap(),
+                    &reference.transform(t, input, 2).unwrap(),
                 );
             }
         }
@@ -515,33 +564,20 @@ fn cuda_matches_cpu_transforms_and_sampling_distributions() {
         let indices = vec![0; n];
         let probabilities = [0.45f32, 0.3, 0.15, 0.1];
         let logits = probabilities.map(f32::ln);
-        for op in [
-            SamplingOp::SamplingFromProbs,
-            SamplingOp::SamplingFromLogits,
-            SamplingOp::TopKSamplingFromProbs,
-            SamplingOp::TopPSamplingFromProbs,
-            SamplingOp::MinPSamplingFromProbs,
-            SamplingOp::TopKTopPSamplingFromProbs,
-            SamplingOp::TopKTopPSamplingFromLogits,
-        ] {
-            let input = if matches!(
-                op,
-                SamplingOp::SamplingFromLogits | SamplingOp::TopKTopPSamplingFromLogits
-            ) {
-                &logits
-            } else {
-                &probabilities
-            };
-            for order in [FilterApplyOrder::Joint, FilterApplyOrder::TopKFirst] {
-                opts.filter_apply_order = order;
+        for order in [FilterApplyOrder::Joint, FilterApplyOrder::TopKFirst] {
+            for (source, filter) in combinations(k, p, m, order) {
+                let input = match source {
+                    SamplingInput::Logits => &logits,
+                    SamplingInput::Probs => &probabilities,
+                };
                 let sample = |h: &Harness| {
                     h.sample(
-                        op,
+                        source,
+                        filter,
                         input,
                         1,
                         n,
                         Some(&indices),
-                        opts,
                         SamplingRng::default(),
                     )
                     .unwrap()
@@ -554,7 +590,7 @@ fn cuda_matches_cpu_transforms_and_sampling_distributions() {
                     let difference = count(&expected).abs_diff(count(&observed)) as f64 / n as f64;
                     assert!(
                         difference < 0.03,
-                        "{op:?}, {order:?}, token {token}: frequency difference {difference}"
+                        "{source:?}, {filter:?}, token {token}: frequency difference {difference}"
                     );
                 }
             }
@@ -582,9 +618,11 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
         let valid_desc = valid.desc;
         let indices = h.tensor(&vec![0i32; n], DType::I32, &[n]);
         let offset = h.tensor(&[17u64], DType::U64, &[1]);
-        let mut opts = SamplingOptions::default();
-        opts.top_k = SamplingParam::Scalar(3);
-        opts.top_p = SamplingParam::Scalar(0.95);
+        let filter = SamplingFilter::TopKTopP {
+            top_k: SamplingParam::Scalar(3),
+            top_p: SamplingParam::Scalar(0.95),
+            order: FilterApplyOrder::TopKFirst,
+        };
         let rng = SamplingRng {
             seed: SamplingParam::Scalar(42),
             offset: SamplingParam::Tensor(offset),
@@ -597,25 +635,27 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
                 device: d,
                 lifetime: PhantomData,
             },
-            valid: Some(TensorMut {
+            valid: TensorMut {
                 ptr: valid_ptr,
                 desc: valid_desc,
                 device: d,
                 lifetime: PhantomData,
-            }),
+            },
+            source: SamplingInput::Probs,
+            filter,
             indices: Some(indices),
-            opts,
             rng,
+            deterministic: true,
         };
         let ws = h.workspace(SamplingOp::TopKTopPSamplingFromProbs, 1, vocab);
         let empty = Workspace { size: 0, ..ws };
         assert!(matches!(
-            h.exec.top_k_top_p_sampling_from_probs(args(), empty),
+            h.exec.sample(args(), empty),
             Err(KernelError::WorkspaceTooSmall { .. })
         ));
         // Warm up lazy CUDA setup before capture. Replays reuse exactly the
         // same workspace, so this also tests clearing radix synchronization state.
-        h.exec.top_k_top_p_sampling_from_probs(args(), ws).unwrap();
+        h.exec.sample(args(), ws).unwrap();
         let eager = h.read::<i32>(output_ptr, n);
         // TODO: enable graph replay/RNG checks once the CUDA backend implements
         // GraphCapture. Keep workspace rejection and eager sampling covered now.
@@ -625,7 +665,7 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
         };
         let stream = &**h.ctx.default_stream();
         capture.begin_capture(stream).unwrap();
-        if let Err(e) = h.exec.top_k_top_p_sampling_from_probs(args(), ws) {
+        if let Err(e) = h.exec.sample(args(), ws) {
             capture.abort_capture(stream).unwrap();
             panic!("sampling capture failed: {e}");
         }

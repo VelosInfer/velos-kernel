@@ -1,5 +1,11 @@
 //! Non-speculative FlashInfer-compatible sampling operations.
 //!
+//! Two entry points: [`SamplingOps::sample`] draws tokens, with
+//! [`SamplingInput`] × [`SamplingFilter`] selecting the kernel, and
+//! [`SamplingOps::sampling_transform`] produces a matrix, selected by
+//! [`SamplingTransform`]. Each variant carries exactly the parameters its
+//! kernel reads.
+//!
 //! All matrices are contiguous F32 `[rows, vocab]`; token outputs and optional
 //! row indices are I32, validity outputs are Bool. Inputs and outputs must not
 //! overlap, including scratch. Device tensor values are caller preconditions:
@@ -66,37 +72,66 @@ impl Default for SamplingRng<'_> {
     }
 }
 
-/// Optional parameters. Each operation reads only its named threshold;
-/// temperature is used only by softmax. Combined logits sampling uses T=1,
-/// matching FlashInfer. Unused threshold fields are ignored.
-#[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
-pub struct SamplingOptions<'a> {
-    /// Positive finite temperature for softmax (zero is not greedy).
-    pub temperature: SamplingParam<'a, f32>,
-    /// Number of candidates, in `1..=vocab`.
-    pub top_k: SamplingParam<'a, i32>,
-    /// Nucleus mass, in `(0, 1]`.
-    pub top_p: SamplingParam<'a, f32>,
-    /// Relative probability threshold, in `[0, 1]`.
-    pub min_p: SamplingParam<'a, f32>,
-    /// Filtering order for combined operations.
-    pub filter_apply_order: FilterApplyOrder,
-    /// Requests the deterministic FlashInfer sampling variant. Does not imply
-    /// cross-backend or cross-hardware bitwise equality.
-    pub deterministic: bool,
+/// What [`SamplingArgs::input`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SamplingInput {
+    /// Normalized probabilities.
+    Probs,
+    /// Logits, softmaxed at T=1 inside the kernel (FlashInfer semantics).
+    /// Apply temperature beforehand with [`SamplingTransform::Softmax`] and
+    /// sample from [`Probs`](Self::Probs) instead.
+    Logits,
 }
-impl Default for SamplingOptions<'_> {
-    fn default() -> Self {
-        Self {
-            temperature: SamplingParam::Scalar(1.0),
-            top_k: SamplingParam::Scalar(1),
-            top_p: SamplingParam::Scalar(1.0),
-            min_p: SamplingParam::Scalar(0.0),
-            filter_apply_order: FilterApplyOrder::TopKFirst,
-            deterministic: true,
-        }
-    }
+
+/// Filter applied before the draw; together with [`SamplingInput`] it selects
+/// the kernel. Only FlashInfer's native combinations are accepted: `Logits`
+/// supports `None` and `TopKTopP`; `Probs` supports every filter. Others are
+/// rejected with [`KernelError::UnsupportedConfig`].
+#[derive(Clone, Copy, Debug)]
+pub enum SamplingFilter<'a> {
+    /// Plain categorical draw.
+    None,
+    /// Number of candidates, in `1..=vocab`.
+    TopK(SamplingParam<'a, i32>),
+    /// Nucleus mass, in `(0, 1]`.
+    TopP(SamplingParam<'a, f32>),
+    /// Relative probability threshold, in `[0, 1]`.
+    MinP(SamplingParam<'a, f32>),
+    /// Top-k and top-p together, combined as `order` says.
+    TopKTopP {
+        /// Number of candidates, in `1..=vocab`.
+        top_k: SamplingParam<'a, i32>,
+        /// Nucleus mass, in `(0, 1]`.
+        top_p: SamplingParam<'a, f32>,
+        /// Filtering order.
+        order: FilterApplyOrder,
+    },
+}
+
+/// Matrix-to-matrix transform selected by [`SamplingTransformArgs`].
+#[derive(Clone, Copy, Debug)]
+pub enum SamplingTransform<'a> {
+    /// Temperature-scaled stable softmax over logits. Temperature is positive
+    /// and finite (zero is not greedy).
+    Softmax {
+        /// Temperature, scalar or per-row.
+        temperature: SamplingParam<'a, f32>,
+    },
+    /// Keep the top-k probabilities and renormalize.
+    TopKRenormProbs {
+        /// Number of candidates, in `1..=vocab`.
+        top_k: SamplingParam<'a, i32>,
+    },
+    /// Keep the top-p nucleus and renormalize.
+    TopPRenormProbs {
+        /// Nucleus mass, in `(0, 1]`.
+        top_p: SamplingParam<'a, f32>,
+    },
+    /// Replace logits below the kth largest with -infinity.
+    TopKMaskLogits {
+        /// Number of candidates, in `1..=vocab`.
+        top_k: SamplingParam<'a, i32>,
+    },
 }
 
 /// Operands for probability transforms and logits masking.
@@ -105,31 +140,59 @@ pub struct SamplingTransformArgs<'a> {
     pub out: TensorMut<'a>,
     /// F32 logits (softmax/masking) or probabilities (renormalization).
     pub input: TensorRef<'a>,
-    /// Relevant temperature or filtering threshold.
-    pub opts: SamplingOptions<'a>,
+    /// Which transform to run, with its parameter.
+    pub transform: SamplingTransform<'a>,
+    /// Requests the deterministic FlashInfer variant where one exists
+    /// (top-p renorm on large vocabularies).
+    pub deterministic: bool,
+}
+impl SamplingTransformArgs<'_> {
+    /// Kernel identity, for scratch-size queries and tracing.
+    pub fn op(&self) -> SamplingOp {
+        match self.transform {
+            SamplingTransform::Softmax { .. } => SamplingOp::Softmax,
+            SamplingTransform::TopKRenormProbs { .. } => SamplingOp::TopKRenormProbs,
+            SamplingTransform::TopPRenormProbs { .. } => SamplingOp::TopPRenormProbs,
+            SamplingTransform::TopKMaskLogits { .. } => SamplingOp::TopKMaskLogits,
+        }
+    }
 }
 
 /// Operands for token selection.
 pub struct SamplingArgs<'a> {
     /// I32 `[samples]` token IDs.
     pub out: TensorMut<'a>,
-    /// Bool `[samples]`; required except for sampling_from_logits, which does
-    /// not produce status. Must be None for that operation.
-    pub valid: Option<TensorMut<'a>>,
-    /// F32 `[rows, vocab]` probabilities or logits as named by the operation.
+    /// Bool `[samples]` sampling status, written by every combination.
+    pub valid: TensorMut<'a>,
+    /// F32 `[rows, vocab]` probabilities or logits, as `source` says.
     pub input: TensorRef<'a>,
+    /// What `input` holds.
+    pub source: SamplingInput,
+    /// Filter applied before the draw.
+    pub filter: SamplingFilter<'a>,
     /// Optional I32 `[samples]` mapping output rows to input rows. Values must
     /// be in `[0, rows)`. Without it samples must equal rows. Threshold vectors
-    /// have `[samples]` entries for direct sampling, but top-k has `[rows]` entries for combined top-k-first; top-p
-    /// always has `[samples]` entries (filter then indexed sampling).
+    /// have `[samples]` entries, except top-k under `TopKTopP` with
+    /// [`FilterApplyOrder::TopKFirst`], which has `[rows]` entries (filter, then
+    /// indexed sampling).
     pub indices: Option<TensorRef<'a>>,
-    /// Relevant filtering thresholds and deterministic flag.
-    pub opts: SamplingOptions<'a>,
     /// Explicit seed and offset.
     pub rng: SamplingRng<'a>,
+    /// Requests the deterministic FlashInfer sampling variant. Does not imply
+    /// cross-backend or cross-hardware bitwise equality.
+    pub deterministic: bool,
+}
+impl SamplingArgs<'_> {
+    /// Kernel identity, for scratch-size queries and tracing. Fails for
+    /// combinations FlashInfer has no kernel for.
+    pub fn op(&self) -> Result<SamplingOp> {
+        SamplingOp::for_sample(self.source, &self.filter)
+    }
 }
 
-/// Identifies a sampling operation for scratch-size queries.
+/// Kernel identity: one per FlashInfer entry point, derived from the arguments
+/// by [`SamplingArgs::op`] / [`SamplingTransformArgs::op`]. Used for
+/// scratch-size queries, trace names and the CUDA shim's op id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum SamplingOp {
@@ -180,33 +243,28 @@ impl SamplingOp {
             Self::Softmax | Self::TopKRenormProbs | Self::TopPRenormProbs | Self::TopKMaskLogits
         )
     }
-    /// Whether top-k is consumed.
-    pub fn uses_k(self) -> bool {
-        matches!(
-            self,
-            Self::TopKSamplingFromProbs
-                | Self::TopKTopPSamplingFromProbs
-                | Self::TopKTopPSamplingFromLogits
-                | Self::TopKRenormProbs
-                | Self::TopKMaskLogits
-        )
-    }
-    /// Whether top-p is consumed.
-    pub fn uses_p(self) -> bool {
-        matches!(
-            self,
-            Self::TopPSamplingFromProbs
-                | Self::TopKTopPSamplingFromProbs
-                | Self::TopKTopPSamplingFromLogits
-                | Self::TopPRenormProbs
-        )
-    }
-    /// Whether this is a combined filter.
-    pub fn combined(self) -> bool {
-        matches!(
-            self,
-            Self::TopKTopPSamplingFromProbs | Self::TopKTopPSamplingFromLogits
-        )
+    /// Kernel for a sampling combination; `UnsupportedConfig` when FlashInfer
+    /// has no native kernel for it.
+    pub fn for_sample(source: SamplingInput, filter: &SamplingFilter<'_>) -> Result<Self> {
+        use SamplingFilter as F;
+        use SamplingInput as I;
+        Ok(match (source, filter) {
+            (I::Probs, F::None) => Self::SamplingFromProbs,
+            (I::Probs, F::TopK(_)) => Self::TopKSamplingFromProbs,
+            (I::Probs, F::TopP(_)) => Self::TopPSamplingFromProbs,
+            (I::Probs, F::MinP(_)) => Self::MinPSamplingFromProbs,
+            (I::Probs, F::TopKTopP { .. }) => Self::TopKTopPSamplingFromProbs,
+            (I::Logits, F::None) => Self::SamplingFromLogits,
+            (I::Logits, F::TopKTopP { .. }) => Self::TopKTopPSamplingFromLogits,
+            (I::Logits, F::TopK(_) | F::TopP(_) | F::MinP(_)) => {
+                return Err(KernelError::UnsupportedConfig {
+                    op: "sample",
+                    detail: "logits support only None and TopKTopP filters; \
+                             softmax first and sample from probs"
+                        .into(),
+                })
+            }
+        })
     }
 }
 
@@ -215,62 +273,13 @@ impl SamplingOp {
 pub trait SamplingOps {
     /// Required bytes for input shape `[rows, vocab]`. An upper bound supporting
     /// either filter order and any indices length; CPU needs no device scratch.
+    /// `op` comes from [`SamplingArgs::op`] / [`SamplingTransformArgs::op`], or
+    /// is named directly when sizing before operands exist.
     fn sampling_workspace_size(&self, op: SamplingOp, rows: usize, vocab: usize) -> Result<usize>;
-    /// softmax: temperature-scaled stable softmax.
-    fn softmax(&self, args: SamplingTransformArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
-    /// sampling_from_probs: FlashInfer-compatible sampling from probs.
-    fn sampling_from_probs(&self, args: SamplingArgs<'_>, lc: &LaunchCtx<'_>)
-        -> Result<LaunchInfo>;
-    /// sampling_from_logits: categorical draw directly from logits (no validity output).
-    fn sampling_from_logits(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// top_k_sampling_from_probs: FlashInfer-compatible top k sampling from probs.
-    fn top_k_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// top_p_sampling_from_probs: FlashInfer-compatible top p sampling from probs.
-    fn top_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// min_p_sampling_from_probs: FlashInfer-compatible min p sampling from probs.
-    fn min_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// top_k_top_p_sampling_from_probs: FlashInfer-compatible top k top p sampling from probs.
-    fn top_k_top_p_sampling_from_probs(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// top_k_top_p_sampling_from_logits: FlashInfer-compatible top k top p sampling from logits.
-    fn top_k_top_p_sampling_from_logits(
-        &self,
-        args: SamplingArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// top_k_renorm_probs: FlashInfer-compatible top k renorm probs.
-    fn top_k_renorm_probs(
-        &self,
-        args: SamplingTransformArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// top_p_renorm_probs: FlashInfer-compatible top p renorm probs.
-    fn top_p_renorm_probs(
-        &self,
-        args: SamplingTransformArgs<'_>,
-        lc: &LaunchCtx<'_>,
-    ) -> Result<LaunchInfo>;
-    /// top_k_mask_logits: replace values below the kth largest with -infinity.
-    fn top_k_mask_logits(
+    /// Draws one token per output row; `source` and `filter` select the kernel.
+    fn sample(&self, args: SamplingArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
+    /// Matrix transform selected by `args.transform`.
+    fn sampling_transform(
         &self,
         args: SamplingTransformArgs<'_>,
         lc: &LaunchCtx<'_>,
@@ -367,51 +376,86 @@ pub mod validation {
             _ => Ok(()),
         }
     }
-    pub fn options(
+    pub fn temperature(
         op: SamplingOp,
         device: DeviceId,
-        o: &SamplingOptions<'_>,
+        t: SamplingParam<'_, f32>,
+        n: usize,
+    ) -> Result<()> {
+        param(op, device, t, DType::F32, n, |x| x.is_finite() && x > 0.0)
+    }
+    pub fn top_k(
+        op: SamplingOp,
+        device: DeviceId,
+        k: SamplingParam<'_, i32>,
+        n: usize,
+        v: usize,
+    ) -> Result<()> {
+        param(op, device, k, DType::I32, n, |x| x > 0 && x as usize <= v)
+    }
+    pub fn top_p(
+        op: SamplingOp,
+        device: DeviceId,
+        p: SamplingParam<'_, f32>,
+        n: usize,
+    ) -> Result<()> {
+        param(op, device, p, DType::F32, n, |x| {
+            x.is_finite() && x > 0.0 && x <= 1.0
+        })
+    }
+    pub fn min_p(
+        op: SamplingOp,
+        device: DeviceId,
+        p: SamplingParam<'_, f32>,
+        n: usize,
+    ) -> Result<()> {
+        param(op, device, p, DType::F32, n, |x| {
+            x.is_finite() && (0.0..=1.0).contains(&x)
+        })
+    }
+    /// Validates threshold metadata. `k_rows` sizes top-k under `TopKTopP`
+    /// (input rows for top-k-first); every other vector has `p_rows` entries.
+    pub fn filter(
+        op: SamplingOp,
+        device: DeviceId,
+        f: &SamplingFilter<'_>,
         k_rows: usize,
         p_rows: usize,
         v: usize,
     ) -> Result<()> {
-        if op == SamplingOp::Softmax {
-            param(op, device, o.temperature, DType::F32, k_rows, |x| {
-                x.is_finite() && x > 0.0
-            })?;
+        match *f {
+            SamplingFilter::None => Ok(()),
+            SamplingFilter::TopK(k) => top_k(op, device, k, p_rows, v),
+            SamplingFilter::TopP(p) => top_p(op, device, p, p_rows),
+            SamplingFilter::MinP(m) => min_p(op, device, m, p_rows),
+            SamplingFilter::TopKTopP {
+                top_k: k, top_p: p, ..
+            } => {
+                top_k(op, device, k, k_rows, v)?;
+                top_p(op, device, p, p_rows)
+            }
         }
-        if op.uses_k() {
-            param(op, device, o.top_k, DType::I32, k_rows, |x| {
-                x > 0 && x as usize <= v
-            })?;
-        }
-        if op.uses_p() {
-            param(op, device, o.top_p, DType::F32, p_rows, |x| {
-                x.is_finite() && x > 0.0 && x <= 1.0
-            })?;
-        }
-        if op == SamplingOp::MinPSamplingFromProbs {
-            param(op, device, o.min_p, DType::F32, p_rows, |x| {
-                x.is_finite() && (0.0..=1.0).contains(&x)
-            })?;
-        }
-        Ok(())
     }
     pub fn transform(
-        op: SamplingOp,
         device: DeviceId,
         a: &SamplingTransformArgs<'_>,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<(SamplingOp, usize, usize)> {
+        let op = a.op();
         let (r, v) = matrix(op, device, &a.input)?;
         tensor(op, device, &a.out.desc, a.out.device, DType::F32, &[r, v])?;
-        options(op, device, &a.opts, r, r, v)?;
-        Ok((r, v))
+        match a.transform {
+            SamplingTransform::Softmax { temperature: t } => temperature(op, device, t, r)?,
+            SamplingTransform::TopKRenormProbs { top_k: k }
+            | SamplingTransform::TopKMaskLogits { top_k: k } => top_k(op, device, k, r, v)?,
+            SamplingTransform::TopPRenormProbs { top_p: p } => top_p(op, device, p, r)?,
+        }
+        Ok((op, r, v))
     }
     pub fn sample(
-        op: SamplingOp,
         device: DeviceId,
         a: &SamplingArgs<'_>,
-    ) -> Result<(usize, usize, usize)> {
+    ) -> Result<(SamplingOp, usize, usize, usize)> {
+        let op = a.op()?;
         let (r, v) = matrix(op, device, &a.input)?;
         if a.out.desc.shape.rank != 1 {
             return Err(invalid(op, "output must have shape [samples]"));
@@ -419,17 +463,7 @@ pub mod validation {
         let n = a.out.desc.shape.dims[0];
         shape(op, n, v)?;
         tensor(op, device, &a.out.desc, a.out.device, DType::I32, &[n])?;
-        if op == SamplingOp::SamplingFromLogits {
-            if a.valid.is_some() {
-                return Err(invalid(op, "sampling_from_logits does not write validity"));
-            }
-        } else {
-            let t = a
-                .valid
-                .as_ref()
-                .ok_or_else(|| invalid(op, "validity output is required"))?;
-            tensor(op, device, &t.desc, t.device, DType::Bool, &[n])?;
-        }
+        tensor(op, device, &a.valid.desc, a.valid.device, DType::Bool, &[n])?;
         if let Some(t) = a.indices {
             tensor(op, device, &t.desc, t.device, DType::I32, &[n])?;
         } else if n != r {
@@ -438,14 +472,20 @@ pub mod validation {
                 "without indices, samples must equal input rows",
             ));
         }
-        let kr = if op.combined() && a.opts.filter_apply_order == FilterApplyOrder::TopKFirst {
-            r
-        } else {
-            n
-        };
-        options(op, device, &a.opts, kr, n, v)?;
+        let kr = if top_k_first(&a.filter) { r } else { n };
+        filter(op, device, &a.filter, kr, n, v)?;
         param(op, device, a.rng.seed, DType::U64, 1, |_| true)?;
         param(op, device, a.rng.offset, DType::U64, 1, |_| true)?;
-        Ok((r, v, n))
+        Ok((op, r, v, n))
+    }
+    /// Whether top-k filters per input row before top-p (combined top-k-first).
+    pub fn top_k_first(f: &SamplingFilter<'_>) -> bool {
+        matches!(
+            f,
+            SamplingFilter::TopKTopP {
+                order: FilterApplyOrder::TopKFirst,
+                ..
+            }
+        )
     }
 }
