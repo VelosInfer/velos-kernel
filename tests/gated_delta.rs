@@ -1101,6 +1101,43 @@ fn dtype_variants_match_backends() -> Result<()> {
     Ok(())
 }
 
+/// Decode's raw gates may be stored in the activation dtype (what a model's gate
+/// projections emit). Widened in-kernel, they must give exactly the f32-gate
+/// result for the same rounded values, on both backends.
+#[test]
+fn decode_accepts_activation_dtype_gates() -> Result<()> {
+    let cpu = Env::new()?;
+    for dtype in [DType::F16, DType::Bf16] {
+        let mut arena = Arena::new(&cpu.ctx);
+        let mut spec = DecodeSpec::new(GVA, vec![1, 0], 2).rounded(dtype);
+        round_all(dtype, &mut spec.a);
+        round_all(dtype, &mut spec.b);
+        let want = run_decode(&cpu, &mut arena, &spec)?;
+
+        let mut narrow = spec.clone();
+        narrow.perturb.a_dtype = Some(dtype);
+        narrow.perturb.b_dtype = Some(dtype);
+        let got = run_decode(&cpu, &mut arena, &narrow)?;
+        assert_close("cpu narrow vs f32 gates output", &got.out, &want.out, 0.0);
+        assert_close("cpu narrow vs f32 gates state", &got.pool, &want.pool, 0.0);
+        #[cfg(feature = "velos_kernels")]
+        cuda_equivalence::compare_decode_to_cpu(&narrow, &want, tol_of(dtype), tol_of(dtype))?;
+
+        // A third dtype is neither f32 nor the activation dtype.
+        let other = if dtype == DType::F16 { DType::Bf16 } else { DType::F16 };
+        let mut bad = spec.clone();
+        bad.perturb.a_dtype = Some(other);
+        bad.perturb.b_dtype = Some(other);
+        let err = decode_err(&cpu, &mut arena, &bad);
+        assert!(
+            matches!(err, KernelError::DTypeMismatch { expected, actual, .. }
+                if expected == dtype && actual == other),
+            "{dtype:?} gates as {other:?}: {err:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Claimed capabilities must agree with both implemented entry points.
 #[test]
 fn capabilities_and_entry_points_agree() -> Result<()> {
@@ -1239,9 +1276,11 @@ fn rejects_mixed_operand_dtypes() -> Result<()> {
     Ok(())
 }
 
-/// The gates and the state pool are f32 by contract, and that must be checked
-/// directly — the operand-list check only establishes that they agree with each
-/// other, so a uniformly f16 gate set has to be caught by the f32 check itself.
+/// Prefill's gates, decode's `A_log`/`dt_bias`, and the state pool are f32 by
+/// contract, and that must be checked directly — the operand-list check only
+/// establishes that they agree with each other, so a uniformly f16 set has to be
+/// caught by the f32 check itself. (Decode's raw `a`/`b` may also be the
+/// activation dtype; see `decode_accepts_activation_dtype_gates`.)
 #[test]
 fn rejects_non_f32_gates_and_pool() -> Result<()> {
     let env = Env::new()?;

@@ -7,6 +7,9 @@
 //! the feature (so without the nvcc-compiled artifact linked in) every entry
 //! point is an `Unsupported` stub, and `context.rs` correspondingly omits
 //! [`OpGroup::Norm`](hal_api::device::OpGroup::Norm) from its capability report.
+//!
+//! `l2_norm` and `rms_norm_gated` are not FlashInfer's: they are our kernels in
+//! `csrc/gdn_aux.cu`, wired through `crate::kernels` under `velos_kernels`.
 
 use hal_api::error::Result;
 use hal_api::ops::norm::NormOps;
@@ -15,7 +18,7 @@ use hal_api::tensor::{TensorMut, TensorRef};
 
 use super::CudaKernels;
 
-#[cfg(feature = "flashinfer")]
+#[cfg(any(feature = "flashinfer", feature = "velos_kernels"))]
 use super::raw_stream;
 // Only the Unsupported stub arm references these; under `flashinfer` the launch
 // site returns through the FFI instead, so they would be dead imports there.
@@ -48,6 +51,152 @@ impl NormOps for CudaKernels {
         const OP: &str = "gemma_rms_norm";
         launch_norm(self, OP, true, out, input, weight, eps, lc)
     }
+
+    // FlashInfer has no fused L2 or gated RMSNorm; these two are our own
+    // kernels in `csrc/gdn_aux.cu`, available under `velos_kernels`.
+    fn l2_norm(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        eps: f32,
+        scale: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        launch_l2_norm(self, out, input, eps, scale, lc)
+    }
+
+    fn rms_norm_gated(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        gate: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        launch_rms_norm_gated(self, out, input, gate, weight, eps, lc)
+    }
+}
+
+#[cfg(feature = "velos_kernels")]
+fn launch_l2_norm(
+    kernels: &CudaKernels,
+    out: TensorMut<'_>,
+    input: TensorRef<'_>,
+    eps: f32,
+    scale: f32,
+    lc: &LaunchCtx<'_>,
+) -> Result<LaunchInfo> {
+    const OP: &str = "l2_norm";
+    let (rows, hidden) = super::validate_l2(OP, kernels.device, &out, &input)?;
+    let stream = raw_stream(OP, lc)?;
+    let variant = crate::kernels::l2_norm(
+        OP,
+        &crate::kernels::L2NormArgs {
+            x: input.ptr,
+            out: out.ptr,
+            rows,
+            hidden,
+            eps,
+            scale,
+            dtype: input.desc.dtype,
+        },
+        stream,
+    )?;
+    Ok(LaunchInfo::with_variant(variant))
+}
+
+#[cfg(feature = "velos_kernels")]
+fn launch_rms_norm_gated(
+    kernels: &CudaKernels,
+    out: TensorMut<'_>,
+    input: TensorRef<'_>,
+    gate: TensorRef<'_>,
+    weight: TensorRef<'_>,
+    eps: f32,
+    lc: &LaunchCtx<'_>,
+) -> Result<LaunchInfo> {
+    use super::{check_operands, Operand};
+    use hal_api::error::KernelError;
+    const OP: &str = "rms_norm_gated";
+    let (rows, hidden) = super::validate_norm(OP, kernels.device, &out, &input, &weight)?;
+    check_operands(
+        OP,
+        kernels.device,
+        &[
+            Operand { desc: &input.desc, device: input.device },
+            Operand { desc: &gate.desc, device: gate.device },
+        ],
+    )?;
+    if gate.desc.shape != input.desc.shape {
+        let rank = input.desc.shape.rank as usize;
+        return Err(KernelError::ShapeMismatch {
+            op: OP,
+            expected: format!("gate {:?}", &input.desc.shape.dims[..rank]),
+            actual: format!("{:?}", &gate.desc.shape.dims[..gate.desc.shape.rank as usize]),
+        });
+    }
+    let stream = raw_stream(OP, lc)?;
+    let variant = crate::kernels::rms_norm_gated(
+        OP,
+        &crate::kernels::GatedNormArgs {
+            x: input.ptr,
+            gate: gate.ptr,
+            weight: weight.ptr,
+            out: out.ptr,
+            rows,
+            hidden,
+            eps,
+            dtype: input.desc.dtype,
+        },
+        stream,
+    )?;
+    Ok(LaunchInfo::with_variant(variant))
+}
+
+#[cfg(not(feature = "velos_kernels"))]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(
+        dead_code,
+        reason = "reached only through CudaKernels, which CudaCtx builds under the `cuda` feature"
+    )
+)]
+fn launch_l2_norm(
+    _kernels: &CudaKernels,
+    _out: TensorMut<'_>,
+    _input: TensorRef<'_>,
+    _eps: f32,
+    _scale: f32,
+    _lc: &LaunchCtx<'_>,
+) -> Result<LaunchInfo> {
+    Err(hal_api::error::KernelError::Unsupported {
+        op: "l2_norm",
+        backend: crate::BACKEND_NAME,
+    })
+}
+
+#[cfg(not(feature = "velos_kernels"))]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(
+        dead_code,
+        reason = "reached only through CudaKernels, which CudaCtx builds under the `cuda` feature"
+    )
+)]
+fn launch_rms_norm_gated(
+    _kernels: &CudaKernels,
+    _out: TensorMut<'_>,
+    _input: TensorRef<'_>,
+    _gate: TensorRef<'_>,
+    _weight: TensorRef<'_>,
+    _eps: f32,
+    _lc: &LaunchCtx<'_>,
+) -> Result<LaunchInfo> {
+    Err(hal_api::error::KernelError::Unsupported {
+        op: "rms_norm_gated",
+        backend: crate::BACKEND_NAME,
+    })
 }
 
 /// Shared launch site for both norm variants — they differ only in the `gemma`

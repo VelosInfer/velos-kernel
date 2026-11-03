@@ -37,6 +37,15 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    fn velos_silu_and_mul(
+        x: *const c_void,
+        out: *mut c_void,
+        rows: usize,
+        d: usize,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     fn velos_materialize(
         src: *const c_void,
         out: *mut c_void,
@@ -146,6 +155,26 @@ pub(crate) fn sigmoid_and_mul(
             code,
             stream as *mut c_void,
         )
+    };
+    check_ffi(op, dtype, status)
+}
+
+/// Enqueues the SwiGLU activation `out[r, j] = silu(x[r, j]) * x[r, d + j]`
+/// over a `[rows, 2d]` merged gate/up `x` into `[rows, d]` `out`.
+pub(crate) fn silu_and_mul(
+    op: &'static str,
+    out: DevicePtr,
+    x: DevicePtr,
+    rows: usize,
+    d: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_ffi(op, dtype, -3);
+    };
+    let status = unsafe {
+        velos_silu_and_mul(addr(x) as *const c_void, addr(out) as *mut c_void, rows, d, code, stream as *mut c_void)
     };
     check_ffi(op, dtype, status)
 }

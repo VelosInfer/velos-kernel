@@ -111,4 +111,45 @@ impl ElementwiseOps for CudaKernels {
             })
         }
     }
+
+    fn silu_and_mul(&self, out: TensorMut<'_>, x: TensorRef<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+        const OP: &str = "silu_and_mul";
+        #[cfg(feature = "velos_kernels")]
+        {
+            check_operands(
+                OP,
+                self.device,
+                &[
+                    Operand { desc: &out.desc, device: out.device },
+                    Operand { desc: &x.desc, device: x.device },
+                ],
+            )?;
+            let xd = &x.desc.shape.dims[..x.desc.shape.rank as usize];
+            let od = &out.desc.shape.dims[..out.desc.shape.rank as usize];
+            let ok = !xd.is_empty()
+                && xd.len() == od.len()
+                && xd[..xd.len() - 1] == od[..od.len() - 1]
+                && xd[xd.len() - 1] == 2 * od[od.len() - 1];
+            if !ok {
+                return Err(KernelError::ShapeMismatch {
+                    op: OP,
+                    expected: format!("out = x[.., 2d] -> [.., d], x {xd:?}"),
+                    actual: format!("{od:?}"),
+                });
+            }
+            let d = od[od.len() - 1];
+            let rows: usize = od[..od.len() - 1].iter().product();
+            let stream = raw_stream(OP, lc)?;
+            crate::ffi::velos_kernels::silu_and_mul(OP, out.ptr, x.ptr, rows, d, out.desc.dtype, stream)?;
+            Ok(LaunchInfo::with_variant("velos_silu_and_mul_vec16"))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (out, x, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
 }

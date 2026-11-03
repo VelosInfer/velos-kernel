@@ -98,8 +98,8 @@ pub(crate) fn check_operands(
 /// success. Both `rms_norm` and `gemma_rms_norm` have the identical operand
 /// contract (`input`/`out` same shape, `weight` == `[hidden]`, one dtype,
 /// contiguous, same device), matching the CPU reference oracle so the two
-/// backends reject the same inputs identically.
-#[cfg(feature = "flashinfer")]
+/// backends reject the same inputs identically. `rms_norm_gated` reuses it.
+#[cfg(any(feature = "flashinfer", feature = "velos_kernels"))]
 pub(crate) fn validate_norm(
     op: &'static str,
     device: DeviceId,
@@ -139,6 +139,45 @@ pub(crate) fn validate_norm(
             actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
         });
     }
+    let rows: usize = input.desc.shape.dims[..rank - 1]
+        .iter()
+        .product::<usize>()
+        .max(1);
+    Ok((rows, hidden))
+}
+
+/// Operand validation for `l2_norm`: [`validate_norm`] without the weight.
+#[cfg(feature = "velos_kernels")]
+pub(crate) fn validate_l2(
+    op: &'static str,
+    device: DeviceId,
+    out: &hal_api::tensor::TensorMut<'_>,
+    input: &hal_api::tensor::TensorRef<'_>,
+) -> hal_api::error::Result<(usize, usize)> {
+    use hal_api::error::KernelError;
+    check_operands(
+        op,
+        device,
+        &[
+            Operand { desc: &input.desc, device: input.device },
+            Operand { desc: &out.desc, device: out.device },
+        ],
+    )?;
+    let rank = input.desc.shape.rank as usize;
+    if rank == 0 {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: "input must have rank >= 1".into(),
+        });
+    }
+    if out.desc.shape != input.desc.shape {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("{:?}", &input.desc.shape.dims[..rank]),
+            actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
+        });
+    }
+    let hidden = input.desc.shape.dims[rank - 1];
     let rows: usize = input.desc.shape.dims[..rank - 1]
         .iter()
         .product::<usize>()

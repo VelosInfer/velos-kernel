@@ -44,4 +44,18 @@ impl Executor {
             self.kernels().sigmoid_and_mul(out, gate, x, &self.launch_ctx())
         })
     }
+
+    /// Forwards to
+    /// [`ElementwiseOps::silu_and_mul`](crate::ops::elementwise::ElementwiseOps::silu_and_mul)
+    /// on the bound stream and workspace. Computes
+    /// `out = silu(x[.., :d]) * x[.., d:]`.
+    pub fn silu_and_mul(&self, out: TensorMut<'_>, x: TensorRef<'_>) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "x", desc: x.desc },
+        ];
+        self.intercept("silu_and_mul", &operands, || {
+            self.kernels().silu_and_mul(out, x, &self.launch_ctx())
+        })
+    }
 }

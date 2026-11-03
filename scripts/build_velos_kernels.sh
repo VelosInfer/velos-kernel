@@ -34,6 +34,7 @@ STAMP="$OUT_DIR/stamp.velos_kernels.txt"
 SOURCES=(
   "$CSRC_DIR/velos_kernels.cu"
   "$CSRC_DIR/gated_delta.cu"
+  "$CSRC_DIR/gdn_aux.cu"
 )
 for src in "${SOURCES[@]}"; do
   if [ ! -f "$src" ]; then
