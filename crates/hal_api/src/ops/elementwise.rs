@@ -1,10 +1,11 @@
 //! `Elementwise` group: element-wise arithmetic and the small fusions worth
 //! having.
 //!
-//! Two fusions have landed: the residual `add` the transformer block needs
-//! between sublayers (`hidden = hidden + sublayer(hidden)`), and the
-//! sigmoid-gated product `sigmoid_and_mul` a gated-attention block applies to
-//! its attention output (`attn_out ⊙ σ(gate)`). Like [`norm`](crate::ops::norm),
+//! Three fusions have landed: the residual `add` the transformer block needs
+//! between sublayers (`hidden = hidden + sublayer(hidden)`), the sigmoid-gated
+//! product `sigmoid_and_mul` a gated-attention block applies to its attention
+//! output (`attn_out ⊙ σ(gate)`), and the SwiGLU activation `silu_and_mul` a
+//! gated MLP applies to its merged gate/up projection. Like [`norm`](crate::ops::norm),
 //! variants are selected inside the backend by a cheap type/shape-keyed lookup
 //! at launch time (never heuristics), so a new dtype or a wider vector path is
 //! one table entry.
@@ -81,6 +82,35 @@ pub trait ElementwiseOps {
         &self,
         out: TensorMut<'_>,
         gate: TensorRef<'_>,
+        x: TensorRef<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// SwiGLU activation over a merged gate/up projection:
+    /// `out[r, j] = silu(x[r, j]) * x[r, d + j]` with `silu(g) = g * sigmoid(g)`
+    /// — the activation a gated MLP applies between its `gate_up_proj` and
+    /// `down_proj` (vLLM's `silu_and_mul`).
+    ///
+    /// # Operands
+    ///
+    /// - `x`: contiguous `[.., 2d]`, floating dtype. The first `d` columns of
+    ///   each row are the gate, the last `d` the up projection;
+    /// - `out`: contiguous `[.., d]`, same leading dims and dtype as `x`. Must
+    ///   not overlap `x`.
+    ///
+    /// `silu` and the product are formed in f32 and rounded to the storage
+    /// dtype only at the store (`kernel-api.md` §4.2); a backend that cannot
+    /// honour that returns
+    /// [`UnsupportedConfig`](crate::KernelError::UnsupportedConfig).
+    ///
+    /// # Semantics
+    ///
+    /// Enqueues on `lc.stream` and returns; completion is observed through
+    /// stream synchronisation. Shape/dtype/device validation errors are
+    /// reported eagerly. Needs no workspace.
+    fn silu_and_mul(
+        &self,
+        out: TensorMut<'_>,
         x: TensorRef<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;

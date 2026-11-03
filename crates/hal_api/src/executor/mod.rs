@@ -359,6 +359,46 @@ impl Executor {
         .map(|_| ())
     }
 
+    /// Copies `bytes` from the device region `src` into the host-pinned buffer
+    /// `dst` — the read-back twin of [`copy_h2d`](Executor::copy_h2d):
+    /// dry-run-aware (vetoed in sizing mode, where `src` is a placeholder) and
+    /// enqueue-only. The host may read `dst` only after
+    /// [`synchronize`](Executor::synchronize).
+    pub fn copy_d2h(&self, dst: Workspace<'_>, src: DevicePtr, bytes: usize) -> Result<()> {
+        if bytes > dst.size {
+            return Err(crate::error::KernelError::InvalidArgument {
+                op: "copy_d2h",
+                detail: format!("copying {bytes} bytes into a {}-byte host buffer", dst.size),
+            });
+        }
+        self.intercept("copy_d2h", &[], || {
+            self.stream.copy_d2h(dst.ptr, src, bytes)?;
+            Ok(LaunchInfo::default())
+        })
+        .map(|_| ())
+    }
+
+    /// Copies `bytes` from device region `src` to device region `dst` on this
+    /// executor's stream — dry-run-aware like [`copy_h2d`](Executor::copy_h2d).
+    /// Used for row gathers/scatters a kernel would otherwise fuse (e.g. MoE
+    /// token permutation). The two ranges must not overlap.
+    pub fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, bytes: usize) -> Result<()> {
+        self.intercept("copy_d2d", &[], || {
+            self.stream.copy_d2d(dst, src, bytes)?;
+            Ok(LaunchInfo::default())
+        })
+        .map(|_| ())
+    }
+
+    /// Blocks until every op enqueued on this executor's stream has finished.
+    /// A no-op in sizing mode, where nothing was enqueued.
+    pub fn synchronize(&self) -> Result<()> {
+        if self.is_sizing() {
+            return Ok(());
+        }
+        self.stream.synchronize()
+    }
+
     /// Allocates a page-locked **host** scratch buffer of `bytes` (at least one),
     /// for prepare-time staging slots that must be host-addressable.
     ///
