@@ -70,7 +70,7 @@ fn link_flashinfer() {
 /// `velos_kernels` feature.
 ///
 /// The archive contains all custom CUDA translation units in this repository:
-/// `csrc/velos_kernels.cu` and `csrc/gated_delta.cu`. It needs none of
+/// `csrc/velos_kernels.cu`, `csrc/gated_delta.cu` and `csrc/gdn_aux.cu`. It needs none of
 /// FlashInfer's include tree, so its build is a plain nvcc compile and remains
 /// independent of the `flashinfer` feature.
 fn link_velos_kernels() {

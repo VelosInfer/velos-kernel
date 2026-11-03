@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace {
 
@@ -120,6 +121,59 @@ cudaError_t launch_sigmoid_mul(const T* gate, const T* x, T* out, size_t n, cuda
   }
   if (n - nvec * N > 0) {  // scalar tail for the ragged end
     SigmoidMulScalarKernel<T><<<1, kBlock, 0, stream>>>(gate, x, out, nvec * N, n);
+  }
+  return cudaGetLastError();
+}
+
+// SwiGLU over a merged gate/up row: out[r, j] = silu(x[r, j]) * x[r, d + j].
+// One thread per output element (grid-stride); widened to f32, rounded at the
+// store. When `d` is a whole number of 128-bit groups each thread handles one
+// group of N outputs, so both halves are read coalesced.
+template <typename T, int N>
+__global__ void SiluMulVecKernel(const T* __restrict__ x, T* __restrict__ out, size_t rows,
+                                 size_t d) {
+  const size_t dvec = d / N, nvec = rows * dvec;
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nvec;
+       i += size_t(gridDim.x) * blockDim.x) {
+    const size_t r = i / dvec, j = (i % dvec) * N;
+    Vec<T, N> vg = *reinterpret_cast<const Vec<T, N>*>(x + r * 2 * d + j);
+    Vec<T, N> vu = *reinterpret_cast<const Vec<T, N>*>(x + r * 2 * d + d + j);
+    Vec<T, N> vo;
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+      float g = to_f32(vg.data[k]);
+      from_f32(g / (1.0f + __expf(-g)) * to_f32(vu.data[k]), &vo.data[k]);
+    }
+    *reinterpret_cast<Vec<T, N>*>(out + r * d + j) = vo;
+  }
+}
+
+template <typename T>
+__global__ void SiluMulScalarKernel(const T* __restrict__ x, T* __restrict__ out, size_t rows,
+                                    size_t d) {
+  const size_t n = rows * d;
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += size_t(gridDim.x) * blockDim.x) {
+    const size_t r = i / d, j = i % d;
+    float g = to_f32(x[r * 2 * d + j]);
+    from_f32(g / (1.0f + __expf(-g)) * to_f32(x[r * 2 * d + d + j]), &out[i]);
+  }
+}
+
+template <typename T>
+cudaError_t launch_silu_mul(const T* x, T* out, size_t rows, size_t d, cudaStream_t stream) {
+  constexpr int N = 16 / sizeof(T);
+  constexpr int kBlock = 256;
+  const bool aligned = d % N == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
+                       reinterpret_cast<uintptr_t>(out) % 16 == 0;
+  const size_t work = aligned ? rows * (d / N) : rows * d;
+  if (work == 0) return cudaSuccess;
+  size_t grid = (work + kBlock - 1) / kBlock;
+  if (grid > 65535) grid = 65535;  // grid-stride loop covers the overflow
+  if (aligned) {
+    SiluMulVecKernel<T, N><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(x, out, rows, d);
+  } else {
+    SiluMulScalarKernel<T><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(x, out, rows, d);
   }
   return cudaGetLastError();
 }
@@ -280,6 +334,27 @@ int velos_sigmoid_and_mul(const void* gate, const void* x, void* out, size_t n, 
       return static_cast<int>(launch_sigmoid_mul<nv_bfloat16>(
           static_cast<const nv_bfloat16*>(gate), static_cast<const nv_bfloat16*>(x),
           static_cast<nv_bfloat16*>(out), n, s));
+    default:
+      return -3;
+  }
+}
+
+// out[r, j] = silu(x[r, j]) * x[r, d + j] over `rows` rows of a `[rows, 2d]`
+// `x` into `[rows, d]` `out`, `dtype` 0=f32,1=f16,2=bf16, f32 math. `out` must
+// not overlap `x`. Returns a cudaError_t as int; -3 for an unsupported dtype.
+int velos_silu_and_mul(const void* x, void* out, size_t rows, size_t d, int dtype,
+                       void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  switch (dtype) {
+    case 0:
+      return static_cast<int>(launch_silu_mul<float>(static_cast<const float*>(x),
+                                                      static_cast<float*>(out), rows, d, s));
+    case 1:
+      return static_cast<int>(launch_silu_mul<__half>(static_cast<const __half*>(x),
+                                                       static_cast<__half*>(out), rows, d, s));
+    case 2:
+      return static_cast<int>(launch_silu_mul<nv_bfloat16>(
+          static_cast<const nv_bfloat16*>(x), static_cast<nv_bfloat16*>(out), rows, d, s));
     default:
       return -3;
   }

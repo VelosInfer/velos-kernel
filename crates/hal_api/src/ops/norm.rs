@@ -68,4 +68,60 @@ pub trait NormOps {
         eps: f32,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+
+    /// Row-wise L2 normalisation over the innermost dimension, with a uniform
+    /// post-scale:
+    /// `out[r, :] = input[r, :] / sqrt(sum(input[r, :]²) + eps) * scale`.
+    ///
+    /// The gated-delta layer's query/key normalisation (`l2norm(x, eps=1e-6)`
+    /// in FLA / Qwen3-Next); `scale` folds in the query's `1/√K` so the layer
+    /// needs no separate scaling launch (pass `1.0` for the key). Note the
+    /// **sum** of squares, not the mean as in [`rms_norm`](NormOps::rms_norm).
+    ///
+    /// # Operands
+    ///
+    /// - `input`: `[..., hidden]`, floating dtype;
+    /// - `out`: same shape and dtype as `input`. May alias `input` exactly;
+    ///   partial overlap is undefined behaviour.
+    ///
+    /// The sum of squares accumulates in f32, under the same contract as
+    /// [`rms_norm`](NormOps::rms_norm). Needs no workspace.
+    fn l2_norm(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        eps: f32,
+        scale: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Gated row-wise RMS normalisation — [`rms_norm`](NormOps::rms_norm)
+    /// followed by a SiLU gate:
+    /// `out[r, :] = input[r, :] / rms(input[r, :]) * weight * silu(gate[r, :])`.
+    ///
+    /// The gated-delta layer's output norm (`Qwen3NextRMSNormGated`, applied
+    /// per head with `gate` the `z` projection). Unlike
+    /// [`gemma_rms_norm`](NormOps::gemma_rms_norm) the weight is used as is
+    /// (one-initialised, not zero-centred).
+    ///
+    /// # Operands
+    ///
+    /// - `input`: `[..., hidden]`, floating dtype;
+    /// - `gate`: same shape and dtype as `input`;
+    /// - `weight`: `[hidden]`, same dtype as `input`;
+    /// - `out`: same shape and dtype as `input`. May alias `input` exactly;
+    ///   partial overlap (with `input` or `gate`) is undefined behaviour.
+    ///
+    /// Everything is computed in f32 and rounded once at the store; the
+    /// mean-square accumulation follows the [`rms_norm`](NormOps::rms_norm)
+    /// contract. Needs no workspace.
+    fn rms_norm_gated(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        gate: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
 }

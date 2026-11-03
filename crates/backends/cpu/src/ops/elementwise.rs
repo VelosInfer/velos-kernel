@@ -1,4 +1,5 @@
-//! `Elementwise` group: dtype-generic reference `add`.
+//! `Elementwise` group: dtype-generic reference `add`, `sigmoid_and_mul` and
+//! `silu_and_mul`.
 //!
 //! Same two mechanisms as [`norm`](super::norm): [`add_scalar`] is written
 //! once, generic over [`Element`], accumulating in f32 per the op contract;
@@ -80,6 +81,52 @@ const fn sigmoid_mul_variant<E: Element>(name: &'static str) -> Variant<AddKey, 
     }
 }
 
+/// Type-erased signature shared by every `silu_and_mul` variant: `x` is
+/// `[rows, 2d]`, `out` is `[rows, d]`.
+type SiluMulFn = unsafe fn(out: *mut u8, x: *const u8, rows: usize, d: usize);
+
+/// Registration point for `silu_and_mul`: one monomorphisation per dtype.
+static SILU_AND_MUL: VariantSet<AddKey, SiluMulFn> = VariantSet {
+    op: "silu_and_mul",
+    candidates: &[
+        silu_mul_variant::<f32>("scalar_f32"),
+        silu_mul_variant::<hal_api::element::f16>("scalar_f16"),
+        silu_mul_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+/// One generic-scalar `silu_and_mul` registration for element type `E`.
+const fn silu_mul_variant<E: Element>(name: &'static str) -> Variant<AddKey, SiluMulFn> {
+    fn usable<E: Element>(k: &AddKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant {
+        name,
+        usable: usable::<E>,
+        kernel: silu_mul_scalar::<E>,
+    }
+}
+
+/// Validates the `silu_and_mul` shapes and returns `(rows, d)`: `x` is
+/// `[.., 2d]`, `out` the same leading dims with a last extent of `d`.
+pub(crate) fn silu_mul_dims(op: &'static str, out: &TensorMut<'_>, x: &TensorRef<'_>) -> Result<(usize, usize)> {
+    let xd = &x.desc.shape.dims[..x.desc.shape.rank as usize];
+    let od = &out.desc.shape.dims[..out.desc.shape.rank as usize];
+    let ok = !xd.is_empty()
+        && xd.len() == od.len()
+        && xd[..xd.len() - 1] == od[..od.len() - 1]
+        && xd[xd.len() - 1] == 2 * od[od.len() - 1];
+    if !ok {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("out = x[.., 2d] -> [.., d], x {xd:?}"),
+            actual: format!("{od:?}"),
+        });
+    }
+    let d = od[od.len() - 1];
+    Ok((od[..od.len() - 1].iter().product(), d))
+}
+
 impl ElementwiseOps for CpuKernels {
     fn add(
         &self,
@@ -154,6 +201,29 @@ impl ElementwiseOps for CpuKernels {
         }
         Ok(LaunchInfo::with_variant(variant.name))
     }
+
+    fn silu_and_mul(
+        &self,
+        out: TensorMut<'_>,
+        x: TensorRef<'_>,
+        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial, no workspace needed
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "silu_and_mul";
+
+        check_operands(
+            OP,
+            self.device,
+            &[
+                Operand { desc: &out.desc, device: out.device },
+                Operand { desc: &x.desc, device: x.device },
+            ],
+        )?;
+        let (rows, d) = silu_mul_dims(OP, &out, &x)?;
+        let key = AddKey { dtype: out.desc.dtype };
+        let variant = SILU_AND_MUL.select(&key)?;
+        unsafe { (variant.kernel)(host_ptr(out.ptr), host_ptr(x.ptr), rows, d) }
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
 }
 
 // ── variants ────────────────────────────────────────────────────────────────
@@ -192,6 +262,24 @@ unsafe fn sigmoid_mul_scalar<E: Element>(out: *mut u8, gate: *const u8, x: *cons
             let sig = 1.0 / (1.0 + (-g).exp()); // f32 sigmoid per the op contract
             let v = sig * (*x.add(i)).to_f32();
             *out.add(i) = E::from_f32(v);
+        }
+    }
+}
+
+/// Reference variant, written once for every [`Element`]: widen the gate and
+/// up halves of each row to f32, form `silu(gate) * up`, round to storage
+/// dtype at the store. The semantics oracle.
+unsafe fn silu_mul_scalar<E: Element>(out: *mut u8, x: *const u8, rows: usize, d: usize) {
+    unsafe {
+        let x = x as *const E;
+        let out = out as *mut E;
+        for r in 0..rows {
+            for j in 0..d {
+                let g = (*x.add(r * 2 * d + j)).to_f32();
+                let u = (*x.add(r * 2 * d + d + j)).to_f32();
+                let silu = g / (1.0 + (-g).exp()); // f32 silu per the op contract
+                *out.add(r * d + j) = E::from_f32(silu * u);
+            }
         }
     }
 }
@@ -350,5 +438,46 @@ mod tests {
             );
         }
         assert_eq!(x, expected);
+    }
+
+    // ── silu_and_mul ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn silu_mul_dispatch_is_keyed_by_dtype() {
+        let name = |dtype| SILU_AND_MUL.select(&AddKey { dtype }).map(|v| v.name);
+        assert_eq!(name(DType::F32).unwrap(), "scalar_f32");
+        assert_eq!(name(DType::F16).unwrap(), "scalar_f16");
+        assert_eq!(name(DType::Bf16).unwrap(), "scalar_bf16");
+        assert!(matches!(name(DType::F64), Err(KernelError::UnsupportedConfig { .. })));
+    }
+
+    /// Every registered `silu_and_mul` variant matches a plain-Rust reference
+    /// that reads the gate from the first half of each row and up from the
+    /// second.
+    fn check_silu_mul_dtype<E: Element + PartialEq + std::fmt::Debug>() {
+        for (rows, d) in [(1usize, 1usize), (3, 4), (2, 7), (5, 64)] {
+            let x: Vec<E> = (0..rows * 2 * d).map(|i| E::from_f32((i as f32 * 0.37).sin() * 4.0)).collect();
+            let expected: Vec<E> = (0..rows * d)
+                .map(|i| {
+                    let (r, j) = (i / d, i % d);
+                    let g = x[r * 2 * d + j].to_f32();
+                    let u = x[r * 2 * d + d + j].to_f32();
+                    E::from_f32(g / (1.0 + (-g).exp()) * u)
+                })
+                .collect();
+            let key = AddKey { dtype: E::DTYPE };
+            for v in SILU_AND_MUL.candidates.iter().filter(|v| (v.usable)(&key)) {
+                let mut got = vec![E::from_f32(0.0); rows * d];
+                unsafe { (v.kernel)(got.as_mut_ptr() as *mut u8, x.as_ptr() as *const u8, rows, d) }
+                assert_eq!(got, expected, "variant `{}` deviates at rows={rows} d={d}", v.name);
+            }
+        }
+    }
+
+    #[test]
+    fn silu_mul_variants_agree_with_oracle_per_dtype() {
+        check_silu_mul_dtype::<f32>();
+        check_silu_mul_dtype::<f16>();
+        check_silu_mul_dtype::<bf16>();
     }
 }

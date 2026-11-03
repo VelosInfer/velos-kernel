@@ -68,6 +68,17 @@
 //! a request for its lifetime and hand prefill and decode the same storage with
 //! no repack — prefill's `final_state` and decode's working state are the same
 //! `[HV, V, K]` slab.
+//!
+//! # Companion ops
+//!
+//! A gated-delta layer needs two more per-token steps around the recurrence,
+//! which live in this group too because only linear-attention layers use them:
+//!
+//! - [`GatedDeltaOps::causal_conv1d`]: the short depthwise causal convolution
+//!   over the packed `q|k|v` projection, with its own rolling state pool
+//!   ([`CausalConv1dState`]) so chunked prefill and decode continue it;
+//! - [`GatedDeltaOps::gdn_gating`]: forms prefill's `g` / `beta` from the raw
+//!   projections — the same formulas decode applies in-kernel.
 
 use crate::error::Result;
 use crate::stream::{LaunchCtx, LaunchInfo};
@@ -183,8 +194,11 @@ pub struct GatedDeltaPrefillOpts {
 /// Device operands for one [`GatedDeltaOps::gated_delta_decode`] call, one token
 /// per batch row.
 ///
-/// `q`/`k`/`v`/`out` share one floating dtype; the raw gate projections are
-/// `f32`. The gates are formed in-kernel (see the [module docs](self)):
+/// `q`/`k`/`v`/`out` share one floating dtype. The raw gate projections `a`/`b`
+/// share a dtype that is either `f32` or that same activation dtype — the
+/// latter is what a model's gate projections emit, so they need no cast before
+/// the launch (as with [`GdnGatingData`]). `A_log`/`dt_bias` are `f32`. The
+/// gates are formed in-kernel, in f32 (see the [module docs](self)):
 /// `α = exp(−exp(A_log) · softplus(a + dt_bias))`, `β = sigmoid(b)`.
 pub struct GatedDeltaDecodeData<'a> {
     /// Query `[batch, num_q_heads, K]`.
@@ -195,14 +209,78 @@ pub struct GatedDeltaDecodeData<'a> {
     pub v: TensorRef<'a>,
     /// Output `[batch, HV, V]`, same dtype as `q`.
     pub out: TensorMut<'a>,
-    /// Raw decay projection `a`, `[batch, HV]`, `f32`.
+    /// Raw decay projection `a`, `[batch, HV]`, `f32` or `q`'s dtype.
     pub a: TensorRef<'a>,
-    /// Raw write-strength projection `b`, `[batch, HV]`, `f32`.
+    /// Raw write-strength projection `b`, `[batch, HV]`, same dtype as `a`.
     pub b: TensorRef<'a>,
     /// Per-head log-decay parameter `A_log`, `[HV]`, `f32`.
     pub a_log: TensorRef<'a>,
     /// Per-head decay-timestep bias, `[HV]`, `f32`.
     pub dt_bias: TensorRef<'a>,
+}
+
+/// Device operands for one [`GatedDeltaOps::causal_conv1d`] call.
+///
+/// Token rows are packed across sequences exactly as for prefill
+/// (`T = total_tokens`, sliced by [`GatedDeltaRagged::cu_seqlens`]); decode is
+/// the special case of one token per sequence. `x`, `weight`, `out` and the
+/// state pool share one floating dtype.
+pub struct CausalConv1dData<'a> {
+    /// Input `[T, C]` — the packed `q|k|v` projection.
+    pub x: TensorRef<'a>,
+    /// Depthwise filter `[C, W]` (the checkpoint's `[C, 1, W]` with the unit
+    /// axis dropped); tap `W − 1` multiplies the current token.
+    pub weight: TensorRef<'a>,
+    /// Output `[T, C]`. Must not overlap `x`: the window reads earlier rows of
+    /// `x` after their output rows would have been written.
+    pub out: TensorMut<'a>,
+}
+
+/// The rolling convolution-state pool and the per-sequence slot indices into
+/// it.
+///
+/// The pool is `[pool_size, C, W − 1]` in the operands' dtype: slot
+/// `state_indices[i]` holds, per channel, the last `W − 1` inputs of sequence
+/// `i`, oldest first. The op reads it as the left context of the sequence's
+/// first token and leaves the sequence's last `W − 1` inputs (reaching back
+/// into the old state when the chunk is shorter than that) in its place.
+pub struct CausalConv1dState<'a> {
+    /// State pool `[pool_size, C, W − 1]`, read and written in place.
+    pub pool: TensorMut<'a>,
+    /// `[num_sequences]` slot indices, device buffer of `i32`.
+    pub state_indices: DevicePtr,
+    /// Host copy of the same slot indices.
+    pub state_indices_host: &'a [i32],
+    /// Number of `[C, W − 1]` slabs in the pool, for bounds validation.
+    pub pool_size: u32,
+}
+
+/// Optional knobs for [`GatedDeltaOps::causal_conv1d`]; see
+/// [`GatedDeltaPrefillOpts`] for the construction convention.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct CausalConv1dOpts {
+    /// Take each sequence's left context from its pool slot (continuation)
+    /// instead of zeros. When `false` the prior slot contents are ignored.
+    pub use_initial_state: bool,
+    /// Apply SiLU to the convolution output, as the gated-delta layer does.
+    pub silu: bool,
+}
+
+/// Device operands for one [`GatedDeltaOps::gdn_gating`] call.
+pub struct GdnGatingData<'a> {
+    /// Raw decay projection `a`, `[T, HV]`, floating dtype.
+    pub a: TensorRef<'a>,
+    /// Raw write-strength projection `b`, `[T, HV]`, same dtype as `a`.
+    pub b: TensorRef<'a>,
+    /// Per-head log-decay parameter `A_log`, `[HV]`, `f32`.
+    pub a_log: TensorRef<'a>,
+    /// Per-head decay-timestep bias, `[HV]`, `f32`.
+    pub dt_bias: TensorRef<'a>,
+    /// Decay gate `α` out, `[T, HV]`, `f32` — prefill's `g`.
+    pub g: TensorMut<'a>,
+    /// Write strength `β` out, `[T, HV]`, `f32` — prefill's `beta`.
+    pub beta: TensorMut<'a>,
 }
 
 /// Gated delta-rule (linear-attention) operations.
@@ -248,4 +326,35 @@ pub trait GatedDeltaOps {
         state: GatedDeltaState<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+
+    /// Depthwise causal 1-D convolution over ragged sequences, continuing each
+    /// sequence from its rolling state:
+    /// `out[t, c] = act(∑_{j<W} weight[c, j] · x'[t − (W−1) + j, c])`, where
+    /// `x'` is the sequence's inputs preceded by its `W − 1` state columns
+    /// (zeros without [`CausalConv1dOpts::use_initial_state`]) and `act` is
+    /// SiLU with [`CausalConv1dOpts::silu`], identity otherwise.
+    ///
+    /// Sequence `i` covers token rows `ragged.cu_seqlens_host[i]..[i+1]` and
+    /// uses slot `state.state_indices_host[i]`, which on return holds its last
+    /// `W − 1` inputs. A zero-length sequence leaves its slot as it was (or
+    /// zeroed, without `use_initial_state`). Accumulates in f32 and rounds
+    /// once at the store. Enqueues on `lc.stream`; argument-validation errors
+    /// are reported eagerly. Needs no workspace.
+    fn causal_conv1d(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &CausalConv1dData<'_>,
+        state: CausalConv1dState<'_>,
+        opts: &CausalConv1dOpts,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Forms prefill's gates from the raw projections, element-wise per token
+    /// and head: `g = exp(−exp(A_log) · softplus(a + dt_bias))`,
+    /// `beta = sigmoid(b)` — exactly what
+    /// [`gated_delta_decode`](GatedDeltaOps::gated_delta_decode) computes
+    /// in-kernel, so prefill and decode see the same gates. Computed in f32.
+    /// Enqueues on `lc.stream`; argument-validation errors are reported
+    /// eagerly. Needs no workspace.
+    fn gdn_gating(&self, data: &GdnGatingData<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
 }

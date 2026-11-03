@@ -140,10 +140,13 @@ __device__ __forceinline__ void load_lane_strided(const E* __restrict__ src, int
 /// Grid is flattened: `blockIdx.x == j * hv + h`, so the batch and head axes do
 /// not have to fit `gridDim.y`/`.z` (a long generation batch can exceed their
 /// 65535 limit, and decode batches are the one axis here that grows with load).
-template <typename E, int PER_LANE>
+///
+/// `G` is the raw gate projections' storage type: `float`, or `E` itself when
+/// the model's gate projections are left in the activation dtype.
+template <typename E, typename G, int PER_LANE>
 __global__ void gated_delta_decode_kernel(const E* __restrict__ q, const E* __restrict__ k,
                                           const E* __restrict__ v, E* __restrict__ out,
-                                          const float* __restrict__ a, const float* __restrict__ b,
+                                          const G* __restrict__ a, const G* __restrict__ b,
                                           const float* __restrict__ a_log,
                                           const float* __restrict__ dt_bias,
                                           float* __restrict__ pool,
@@ -172,7 +175,8 @@ __global__ void gated_delta_decode_kernel(const E* __restrict__ q, const E* __re
   const int vh = h / (hv / nv);
 
   float alpha, beta;
-  decode_gates(a[j * hv + h], b[j * hv + h], a_log[h], dt_bias[h], &alpha, &beta);
+  decode_gates(Conv<G>::to(a[j * hv + h]), Conv<G>::to(b[j * hv + h]), a_log[h], dt_bias[h],
+               &alpha, &beta);
 
   // Hoisted out of the row loop: this warp reads the same k and q row for every
   // v row it owns.
@@ -385,32 +389,40 @@ int with_per_lane(int kd, F&& launch) {
 /// mirrors this function's argument order; it reaches here only once every
 /// operand has been checked against the pool and the head grouping.
 extern "C" int velos_gated_delta_decode(const void* q, const void* k, const void* v, void* out,
-                                        const float* a, const float* b, const float* a_log,
+                                        const void* a, const void* b, const float* a_log,
                                         const float* dt_bias, float* pool,
                                         const int* state_indices, int batch, int hv, int nq, int nk,
-                                        int nv, int kd, int vd, int dtype, int vblocks,
-                                        void* stream) {
+                                        int nv, int kd, int vd, int dtype, int gates_f32,
+                                        int vblocks, void* stream) {
   cudaStream_t const s = (cudaStream_t)stream;
   const dim3 grid((unsigned)((int64_t)batch * hv * vblocks));
 
-  return with_per_lane(kd, [&](auto per_lane) {
+  // One launch per (storage dtype, gate dtype): the gates are f32 or the
+  // storage dtype itself, validated host-side.
+  auto launch = [&](auto e_tag, auto per_lane) {
+    using E = decltype(e_tag);
     constexpr int P = decltype(per_lane)::value;
+    if (gates_f32) {
+      gated_delta_decode_kernel<E, float, P><<<grid, kThreads, 0, s>>>(
+          (const E*)q, (const E*)k, (const E*)v, (E*)out, (const float*)a, (const float*)b,
+          a_log, dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
+    } else {
+      gated_delta_decode_kernel<E, E, P><<<grid, kThreads, 0, s>>>(
+          (const E*)q, (const E*)k, (const E*)v, (E*)out, (const E*)a, (const E*)b, a_log,
+          dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
+    }
+  };
+
+  return with_per_lane(kd, [&](auto per_lane) {
     switch (dtype) {
       case kDtypeF32:
-        gated_delta_decode_kernel<float, P><<<grid, kThreads, 0, s>>>(
-            (const float*)q, (const float*)k, (const float*)v, (float*)out, a, b, a_log, dt_bias,
-            pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
+        launch(float{}, per_lane);
         break;
       case kDtypeF16:
-        gated_delta_decode_kernel<__half, P><<<grid, kThreads, 0, s>>>(
-            (const __half*)q, (const __half*)k, (const __half*)v, (__half*)out, a, b, a_log,
-            dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
+        launch(__half{}, per_lane);
         break;
       case kDtypeBf16:
-        gated_delta_decode_kernel<__nv_bfloat16, P><<<grid, kThreads, 0, s>>>(
-            (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v,
-            (__nv_bfloat16*)out, a, b, a_log, dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd,
-            vblocks);
+        launch(__nv_bfloat16{}, per_lane);
         break;
       default:
         return kErrUnknownDtype;

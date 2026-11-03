@@ -27,8 +27,8 @@ unsafe extern "C" {
         k: *const c_void,
         v: *const c_void,
         out: *mut c_void,
-        a: *const f32,
-        b: *const f32,
+        a: *const c_void,
+        b: *const c_void,
         a_log: *const f32,
         dt_bias: *const f32,
         pool: *mut f32,
@@ -41,6 +41,7 @@ unsafe extern "C" {
         k_dim: i32,
         v_dim: i32,
         dtype: i32,
+        gates_f32: i32,
         vblocks: i32,
         stream: *mut c_void,
     ) -> i32;
@@ -68,6 +69,57 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    fn velos_l2_norm(
+        x: *const c_void,
+        out: *mut c_void,
+        rows: i64,
+        hidden: i32,
+        eps: f32,
+        scale: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_rms_norm_gated(
+        x: *const c_void,
+        gate: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        rows: i64,
+        hidden: i32,
+        eps: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_gdn_gating(
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        g: *mut f32,
+        beta: *mut f32,
+        rows: i64,
+        hv: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_causal_conv1d(
+        x: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        pool: *mut c_void,
+        cu_seqlens: *const i32,
+        state_indices: *const i32,
+        num_sequences: i32,
+        channels: i32,
+        width: i32,
+        use_initial_state: i32,
+        silu: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Which entry point a launch belongs to, for naming the instantiation it ran.
@@ -168,6 +220,8 @@ pub(crate) struct DecodeArgs {
     /// [`ops::gated_delta::v_blocks_for`](crate::ops::gated_delta).
     pub(crate) vblocks: u32,
     pub(crate) dtype: DType,
+    /// Whether `a`/`b` are `f32`; otherwise they are stored as `dtype`.
+    pub(crate) gates_f32: bool,
 }
 
 /// Enqueues the recurrent-update decode kernel on `stream`, returning the name
@@ -189,8 +243,8 @@ pub(crate) fn gated_delta_decode(
             addr(args.k) as *const c_void,
             addr(args.v) as *const c_void,
             addr(args.out) as *mut c_void,
-            addr(args.a) as *const f32,
-            addr(args.b) as *const f32,
+            addr(args.a) as *const c_void,
+            addr(args.b) as *const c_void,
             addr(args.a_log) as *const f32,
             addr(args.dt_bias) as *const f32,
             addr(args.pool) as *mut f32,
@@ -203,6 +257,7 @@ pub(crate) fn gated_delta_decode(
             args.k_dim as i32,
             args.v_dim as i32,
             dtype,
+            args.gates_f32 as i32,
             args.vblocks as i32,
             stream as *mut c_void,
         )
@@ -281,5 +336,207 @@ pub(crate) fn gated_delta_prefill(
         )
     };
     check_ffi(op, status)?;
+    Ok(variant)
+}
+
+/// Widest causal-conv kernel `csrc/gdn_aux.cu` holds in registers
+/// (`kMaxConvWidth`).
+pub(crate) const MAX_CONV_WIDTH: usize = 8;
+
+/// Selects the C ABI dtype code and variant name for the auxiliary kernels in
+/// `csrc/gdn_aux.cu`, which instantiate the same three storage dtypes.
+fn aux_dtype(
+    op: &'static str,
+    dtype: DType,
+    names: [&'static str; 3],
+) -> Result<(i32, &'static str)> {
+    match dtype {
+        DType::F32 => Ok((0, names[0])),
+        DType::F16 => Ok((1, names[1])),
+        DType::Bf16 => Ok((2, names[2])),
+        other => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{other:?} is not a storage dtype these kernels instantiate"),
+        }),
+    }
+}
+
+/// [`check_ffi`] for the auxiliary kernels, whose `-2` sentinel is the conv
+/// width rather than the scan's head width.
+fn check_aux(op: &'static str, status: i32) -> Result<()> {
+    match status {
+        -2 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("conv width must be in 1..={MAX_CONV_WIDTH} for this kernel"),
+        }),
+        other => check_ffi(op, other),
+    }
+}
+
+/// Validated operands of [`l2_norm`].
+pub(crate) struct L2NormArgs {
+    pub(crate) x: DevicePtr,
+    pub(crate) out: DevicePtr,
+    pub(crate) rows: usize,
+    pub(crate) hidden: usize,
+    pub(crate) eps: f32,
+    pub(crate) scale: f32,
+    pub(crate) dtype: DType,
+}
+
+/// Enqueues the per-row L2 norm on `stream`; `out` may alias `x` exactly.
+pub(crate) fn l2_norm(
+    op: &'static str,
+    a: &L2NormArgs,
+    stream: sys::CUstream,
+) -> Result<&'static str> {
+    let (dtype, variant) =
+        aux_dtype(op, a.dtype, ["warp_row_f32", "warp_row_f16", "warp_row_bf16"])?;
+    // SAFETY: the pointers are absolute device addresses of caller-owned
+    // tensors whose shapes the entry point checked against `rows`/`hidden`.
+    let status = unsafe {
+        velos_l2_norm(
+            addr(a.x) as *const c_void,
+            addr(a.out) as *mut c_void,
+            a.rows as i64,
+            a.hidden as i32,
+            a.eps,
+            a.scale,
+            dtype,
+            stream as *mut c_void,
+        )
+    };
+    check_aux(op, status)?;
+    Ok(variant)
+}
+
+/// Validated operands of [`rms_norm_gated`].
+pub(crate) struct GatedNormArgs {
+    pub(crate) x: DevicePtr,
+    pub(crate) gate: DevicePtr,
+    pub(crate) weight: DevicePtr,
+    pub(crate) out: DevicePtr,
+    pub(crate) rows: usize,
+    pub(crate) hidden: usize,
+    pub(crate) eps: f32,
+    pub(crate) dtype: DType,
+}
+
+/// Enqueues `rms_norm(x) * w * silu(gate)` on `stream`; `out` may alias `x`.
+pub(crate) fn rms_norm_gated(
+    op: &'static str,
+    a: &GatedNormArgs,
+    stream: sys::CUstream,
+) -> Result<&'static str> {
+    let (dtype, variant) =
+        aux_dtype(op, a.dtype, ["warp_row_f32", "warp_row_f16", "warp_row_bf16"])?;
+    // SAFETY: as for `l2_norm`; `weight` is `[hidden]`, `gate` shaped like `x`.
+    let status = unsafe {
+        velos_rms_norm_gated(
+            addr(a.x) as *const c_void,
+            addr(a.gate) as *const c_void,
+            addr(a.weight) as *const c_void,
+            addr(a.out) as *mut c_void,
+            a.rows as i64,
+            a.hidden as i32,
+            a.eps,
+            dtype,
+            stream as *mut c_void,
+        )
+    };
+    check_aux(op, status)?;
+    Ok(variant)
+}
+
+/// Validated operands of [`gdn_gating`].
+pub(crate) struct GatingArgs {
+    pub(crate) a: DevicePtr,
+    pub(crate) b: DevicePtr,
+    pub(crate) a_log: DevicePtr,
+    pub(crate) dt_bias: DevicePtr,
+    pub(crate) g: DevicePtr,
+    pub(crate) beta: DevicePtr,
+    pub(crate) rows: usize,
+    pub(crate) hv: usize,
+    pub(crate) dtype: DType,
+}
+
+/// Enqueues the gate computation (`g`, `beta` in f32) on `stream`.
+pub(crate) fn gdn_gating(
+    op: &'static str,
+    a: &GatingArgs,
+    stream: sys::CUstream,
+) -> Result<&'static str> {
+    let (dtype, variant) = aux_dtype(
+        op,
+        a.dtype,
+        ["elementwise_f32", "elementwise_f16", "elementwise_bf16"],
+    )?;
+    // SAFETY: `a`/`b` are `[rows, hv]` in `dtype`; `a_log`/`dt_bias` are `[hv]`
+    // f32; `g`/`beta` are `[rows, hv]` f32 — all checked by the entry point.
+    let status = unsafe {
+        velos_gdn_gating(
+            addr(a.a) as *const c_void,
+            addr(a.b) as *const c_void,
+            addr(a.a_log) as *const f32,
+            addr(a.dt_bias) as *const f32,
+            addr(a.g) as *mut f32,
+            addr(a.beta) as *mut f32,
+            a.rows as i64,
+            a.hv as i32,
+            dtype,
+            stream as *mut c_void,
+        )
+    };
+    check_aux(op, status)?;
+    Ok(variant)
+}
+
+/// Validated operands of [`causal_conv1d`].
+pub(crate) struct ConvArgs {
+    pub(crate) x: DevicePtr,
+    pub(crate) weight: DevicePtr,
+    pub(crate) out: DevicePtr,
+    pub(crate) pool: DevicePtr,
+    pub(crate) cu_seqlens: DevicePtr,
+    pub(crate) state_indices: DevicePtr,
+    pub(crate) num_sequences: usize,
+    pub(crate) channels: usize,
+    pub(crate) width: usize,
+    pub(crate) use_initial_state: bool,
+    pub(crate) silu: bool,
+    pub(crate) dtype: DType,
+}
+
+/// Enqueues the depthwise causal conv on `stream`, updating the pool slots
+/// `state_indices` names. `out` must not alias `x`.
+pub(crate) fn causal_conv1d(
+    op: &'static str,
+    a: &ConvArgs,
+    stream: sys::CUstream,
+) -> Result<&'static str> {
+    let (dtype, variant) =
+        aux_dtype(op, a.dtype, ["window_f32", "window_f16", "window_bf16"])?;
+    // SAFETY: the entry point validated `cu_seqlens` and the distinct, in-range
+    // `state_indices` on their host copies, so each (sequence, channel) thread
+    // owns its state column and its token rows exclusively.
+    let status = unsafe {
+        velos_causal_conv1d(
+            addr(a.x) as *const c_void,
+            addr(a.weight) as *const c_void,
+            addr(a.out) as *mut c_void,
+            addr(a.pool) as *mut c_void,
+            addr(a.cu_seqlens) as *const i32,
+            addr(a.state_indices) as *const i32,
+            a.num_sequences as i32,
+            a.channels as i32,
+            a.width as i32,
+            i32::from(a.use_initial_state),
+            i32::from(a.silu),
+            dtype,
+            stream as *mut c_void,
+        )
+    };
+    check_aux(op, status)?;
     Ok(variant)
 }
