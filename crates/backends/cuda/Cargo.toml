@@ -40,6 +40,13 @@ cudarc = { version = "0.19", default-features = false, optional = true, features
 
 [features]
 # Turn on the real CUDA backend. Off by default on purpose (see above).
+#
+# The default `cuda` build is driver-only by design — cudarc dlopens `libcuda`
+# and `libcublas`, so it needs no toolkit and no prebuilt archives. Everything
+# else is an offline-AOT static archive (nvcc, via the scripts below) or a
+# shared library, linked by `build.rs` when its feature is on. The archives are
+# separate from `cuda` (and from each other) so CI and toolkit-less hosts stay
+# buildable; the `ops` source gates on the archive features, not on `cuda`.
 cuda = ["dep:cudarc"]
 
 # Link the FlashInfer attention kernels via our FFI wrapper. Opt-in and separate
@@ -69,6 +76,13 @@ deepgemm = ["cuda"]
 # links `libnccl.so.2` (build.rs finds the pip-installed lib). Off by default:
 # it pulls in the NCCL shared library and only matters for multi-GPU (TP) runs.
 nccl = ["cuda"]
+
+# The full GPU backend: every op group this crate can offer, archives included.
+# A caller that just wants "CUDA, everything working" enables this one feature —
+# see the engine's `backend-cuda`, which forwards here so the engine exposes a
+# single CUDA switch. Requires the prebuilt archives (scripts/build_*.sh) and,
+# for nccl, an NCCL install; see build.rs for where each is found.
+full = ["cuda", "flashinfer", "velos_kernels", "deepgemm", "nccl"]
 
 # Plumbing smoke test — runs on a real GPU host, compiles anywhere with the
 # feature. Harmless (prints "no device") when no CUDA device is present.
