@@ -684,3 +684,46 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
         assert_ne!(eager, h.read::<i32>(output_ptr, n));
     }
 }
+
+/// Greedy via `sample(Logits, TopKTopP{k=1, p=1})` against a host argmax. Top-k
+/// retains every tie at the kth value, so a row with tied maxima draws among
+/// them; only a unique maximum is a deterministic argmax.
+#[test]
+fn top_k_one_matches_host_argmax_except_among_ties() {
+    const VOCAB: usize = 5000;
+    let mut x: Vec<f32> = (0..3 * VOCAB).map(|i| ((i * 7919) % 1013) as f32 * 0.01).collect();
+    x[VOCAB / 2] = 50.0; // row 0: unique maximum
+    for &j in &[17, 900, 4000] {
+        x[VOCAB + j] = 60.0; // row 1: three-way tie
+    }
+    for &j in &[0, VOCAB - 1] {
+        x[2 * VOCAB + j] = 70.0; // row 2: tie at both ends
+    }
+    let ties: [&[i32]; 3] = [&[2500], &[17, 900, 4000], &[0, VOCAB as i32 - 1]];
+    backends(|h| {
+        let mut seen = vec![std::collections::BTreeSet::new(); 3];
+        for seed in 0..64u64 {
+            let got = h
+                .sample(
+                    SamplingInput::Logits,
+                    SamplingFilter::TopKTopP {
+                        top_k: SamplingParam::Scalar(1),
+                        top_p: SamplingParam::Scalar(1.0),
+                        order: FilterApplyOrder::TopKFirst,
+                    },
+                    &x,
+                    3,
+                    3,
+                    None,
+                    SamplingRng { seed: SamplingParam::Scalar(seed), offset: SamplingParam::Scalar(0) },
+                )
+                .unwrap();
+            for (r, &id) in got.iter().enumerate() {
+                assert!(ties[r].contains(&id), "row {r}: {id} is not a maximum");
+                seen[r].insert(id);
+            }
+        }
+        eprintln!("ids drawn per row over 64 seeds: {seen:?}");
+        assert_eq!(seen[0].len(), 1, "a unique maximum is deterministic");
+    });
+}

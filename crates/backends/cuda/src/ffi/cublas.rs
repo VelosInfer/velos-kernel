@@ -29,12 +29,13 @@
 //! by the `tests/gemm.rs` bf16-vs-f32 numeric check.
 
 use core::ffi::{c_int, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cudarc::cublas::{result as cublas, sys as cublas_sys};
 use cudarc::driver::{sys, CudaContext};
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
+use hal_api::memory::Workspace;
 use hal_api::shape::{Layout, Shape};
 use hal_api::tensor::{DevicePtr, TensorMut, TensorRef};
 
@@ -91,123 +92,194 @@ fn check_cublas(op: &'static str, r: std::result::Result<(), cublas::CublasError
     })
 }
 
-/// Float dense GEMM `out[m,n] = a[m,k] · b[n,k]ᵀ`, bf16/f16 operands, f32
-/// accumulation, same-dtype output. Enqueues on `stream` and returns; validation
-/// errors are reported eagerly before any cuBLAS call.
-///
-/// A cuBLAS handle is created and destroyed per call (simple and correct);
-/// caching one per `CudaKernels` is a deferred follow-up if the create cost ever
-/// shows up in a profile.
-pub(crate) fn gemm(
-    ctx: &Arc<CudaContext>,
-    out: TensorMut<'_>,
-    a: TensorRef<'_>,
-    b: TensorRef<'_>,
-    stream: sys::CUstream,
-) -> Result<()> {
-    const OP: &str = "gemm";
+/// Scratch handed to cuBLAS through [`Cublas::gemm`]'s workspace: the size NVIDIA
+/// recommends for Hopper, which is also cuBLAS's own default there. Split-K
+/// style algorithms are only offered to GEMMs when it fits.
+pub(crate) const WORKSPACE_BYTES: usize = 32 << 20;
 
-    let [m, n] = dims::<2>(OP, "out", &out.desc.shape)?;
-    let [a_m, a_k] = dims::<2>(OP, "a", &a.desc.shape)?;
-    let [n_b, k] = dims::<2>(OP, "b", &b.desc.shape)?;
+/// `cublasSetWorkspace` requires this alignment.
+const WORKSPACE_ALIGN: u64 = 256;
 
-    check_device(OP, out.device, &[out.device, a.device, b.device])?;
+/// The backend's cuBLAS handle: created on the first GEMM, rebound to the
+/// calling stream and caller-owned workspace only when those change, and
+/// destroyed with the backend. `cublasCreate`/`cublasDestroy` allocate and free
+/// device memory (with device-wide syncs), so neither belongs on the per-GEMM
+/// path.
+pub(crate) struct Cublas {
+    ctx: Arc<CudaContext>,
+    state: Mutex<Option<State>>,
+}
 
-    // One float dtype across all three operands; only bf16/f16 are wired.
-    let dtype = out.desc.dtype;
-    require(
-        OP,
-        a.desc.dtype == dtype && b.desc.dtype == dtype,
-        format!(
-            "a/b/out must share one dtype, got a={:?} b={:?} out={:?}",
-            a.desc.dtype, b.desc.dtype, dtype
-        ),
-    )?;
-    let cuda_dtype = match dtype {
-        DType::Bf16 => cublas_sys::cudaDataType_t::CUDA_R_16BF,
-        DType::F16 => cublas_sys::cudaDataType_t::CUDA_R_16F,
-        other => {
-            return Err(KernelError::UnsupportedConfig {
-                op: OP,
-                detail: format!("gemm supports bf16/f16 operands, got {other:?}"),
-            });
+struct State {
+    handle: cublas_sys::cublasHandle_t,
+    /// Stream the handle is bound to; `None` until the first GEMM.
+    stream: Option<sys::CUstream>,
+    /// `(address, bytes)` of the caller workspace the handle was given, or
+    /// `(0, 0)` while it holds none of the caller's.
+    workspace: (u64, usize),
+}
+
+// SAFETY: the handle is only touched under the `Mutex`, and cuBLAS handles may
+// be used from any thread as long as calls do not overlap.
+unsafe impl Send for State {}
+
+impl Cublas {
+    pub(crate) fn new(ctx: Arc<CudaContext>) -> Self {
+        Self { ctx, state: Mutex::new(None) }
+    }
+}
+
+impl Drop for Cublas {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(st) = state.take() {
+            // Best effort: nothing useful can be done with a failure here.
+            if self.ctx.bind_to_thread().is_ok() {
+                // SAFETY: `st.handle` came from `create_handle` and is not used again.
+                let _ = unsafe { cublas::destroy_handle(st.handle) };
+            }
         }
-    };
+    }
+}
 
-    require(
-        OP,
-        out.desc.layout == Layout::Contiguous
-            && a.desc.layout == Layout::Contiguous
-            && b.desc.layout == Layout::Contiguous,
-        "gemm requires row-major contiguous operands",
-    )?;
-    require(OP, a_m == m, format!("a rows {a_m} must equal out rows {m}"))?;
-    require(OP, a_k == k, format!("a K {a_k} must equal b K {k}"))?;
-    require(OP, n == n_b, format!("out N {n} must equal b N {n_b}"))?;
+impl Cublas {
+    /// Float dense GEMM `out[m,n] = a[m,k] · b[n,k]ᵀ`, bf16/f16 operands, f32
+    /// accumulation, same-dtype output. Enqueues on `stream` and returns;
+    /// validation errors are reported eagerly before any cuBLAS call.
+    ///
+    /// A non-empty `workspace` becomes the handle's scratch and must stay
+    /// allocated until a GEMM with a different (or empty) one has been enqueued.
+    /// An empty workspace takes the handle off any earlier one, so a freed
+    /// region is never left behind; cuBLAS then runs scratch-free algorithms.
+    pub(crate) fn gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
+        stream: sys::CUstream,
+        workspace: Workspace<'_>,
+    ) -> Result<()> {
+        const OP: &str = "gemm";
 
-    // cuBLAS binds to the calling thread's current context, so pin ours first
-    // (matches alloc.rs / vmem.rs).
-    ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
+        let [m, n] = dims::<2>(OP, "out", &out.desc.shape)?;
+        let [a_m, a_k] = dims::<2>(OP, "a", &a.desc.shape)?;
+        let [n_b, k] = dims::<2>(OP, "b", &b.desc.shape)?;
 
-    // Row-major `out = a·bᵀ` computed as its column-major transpose
-    // `outᵀ = b·aᵀ`; see the module header for the ld/op-flag derivation.
-    let alpha: f32 = 1.0;
-    let beta: f32 = 0.0;
-    let m_i = c_int::try_from(m).map_err(|_| KernelError::InvalidArgument {
-        op: OP,
-        detail: format!("dimension out of range for cuBLAS: m={m}"),
-    })?;
-    let n_i = c_int::try_from(n).map_err(|_| KernelError::InvalidArgument {
-        op: OP,
-        detail: format!("dimension out of range for cuBLAS: n={n}"),
-    })?;
-    let k_i = c_int::try_from(k).map_err(|_| KernelError::InvalidArgument {
-        op: OP,
-        detail: format!("dimension out of range for cuBLAS: k={k}"),
-    })?;
+        check_device(OP, out.device, &[out.device, a.device, b.device])?;
 
-    let handle = cublas::create_handle().map_err(|e| KernelError::Driver {
-        op: OP,
-        code: e.0 as i64,
-        message: format!("cublasCreate_v2 returned {:?}", e.0),
-    })?;
+        // One float dtype across all three operands; only bf16/f16 are wired.
+        let dtype = out.desc.dtype;
+        require(
+            OP,
+            a.desc.dtype == dtype && b.desc.dtype == dtype,
+            format!(
+                "a/b/out must share one dtype, got a={:?} b={:?} out={:?}",
+                a.desc.dtype, b.desc.dtype, dtype
+            ),
+        )?;
+        let cuda_dtype = match dtype {
+            DType::Bf16 => cublas_sys::cudaDataType_t::CUDA_R_16BF,
+            DType::F16 => cublas_sys::cudaDataType_t::CUDA_R_16F,
+            other => {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: format!("gemm supports bf16/f16 operands, got {other:?}"),
+                });
+            }
+        };
 
-    // SAFETY: `handle` is a freshly created cuBLAS handle; `stream` is this
-    // backend's live `CUstream` (a raw pointer cuBLAS accepts as
-    // `cudaStream_t`); the device pointers are valid device addresses of the
-    // validated operands, whose extents match the m/n/k passed. The result is
-    // checked and the handle destroyed on every path.
-    let launch = unsafe {
-        cublas::set_stream(handle, stream as cublas_sys::cudaStream_t)
-            .and_then(|()| {
-                cublas::gemm_ex(
-                    handle,
-                    cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-                    cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-                    n_i, // M = n  (rows of outᵀ)
-                    m_i, // N = m  (cols of outᵀ)
-                    k_i, // K = k
-                    (&alpha as *const f32).cast::<c_void>(),
-                    addr(b.ptr) as *const c_void,
-                    cuda_dtype,
-                    k_i, // lda: b is [n,k] row-major → leading dim k
-                    addr(a.ptr) as *const c_void,
-                    cuda_dtype,
-                    k_i, // ldb: a is [m,k] row-major → leading dim k
-                    (&beta as *const f32).cast::<c_void>(),
-                    addr(out.ptr) as *mut c_void,
-                    cuda_dtype,
-                    n_i, // ldc: outᵀ is [n,m] column-major → leading dim n
-                    cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                    cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-                )
+        require(
+            OP,
+            out.desc.layout == Layout::Contiguous
+                && a.desc.layout == Layout::Contiguous
+                && b.desc.layout == Layout::Contiguous,
+            "gemm requires row-major contiguous operands",
+        )?;
+        require(OP, a_m == m, format!("a rows {a_m} must equal out rows {m}"))?;
+        require(OP, a_k == k, format!("a K {a_k} must equal b K {k}"))?;
+        require(OP, n == n_b, format!("out N {n} must equal b N {n_b}"))?;
+
+        let ws = if workspace.size == 0 { (0, 0) } else { (addr(workspace.ptr), workspace.size) };
+        if ws.1 != 0 {
+            require(
+                OP,
+                ws.0 % WORKSPACE_ALIGN == 0,
+                format!("gemm workspace must be {WORKSPACE_ALIGN}-byte aligned, got {:#x}", ws.0),
+            )?;
+        }
+
+        let to_i = |name: &str, v: usize| {
+            c_int::try_from(v).map_err(|_| KernelError::InvalidArgument {
+                op: OP,
+                detail: format!("dimension out of range for cuBLAS: {name}={v}"),
             })
-    };
+        };
+        let (m_i, n_i, k_i) = (to_i("m", m)?, to_i("n", n)?, to_i("k", k)?);
 
-    let result = check_cublas(OP, launch);
+        // cuBLAS binds to the calling thread's current context, so pin ours first
+        // (matches alloc.rs / vmem.rs).
+        self.ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
 
-    // SAFETY: `handle` was created above and is not used after this point.
-    let destroyed = check_cublas(OP, unsafe { cublas::destroy_handle(handle) });
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            let handle = cublas::create_handle().map_err(|e| cublas_error(OP, e))?;
+            *guard = Some(State { handle, stream: None, workspace: (0, 0) });
+        }
+        let st = guard.as_mut().expect("created above");
 
-    result.and(destroyed)
+        // SAFETY: `st.handle` is this backend's live handle; `stream` is the
+        // backend's live `CUstream` (a raw pointer cuBLAS accepts as
+        // `cudaStream_t`); a non-empty workspace is a live, aligned device
+        // region the caller keeps allocated while GEMMs run.
+        unsafe {
+            if st.stream != Some(stream) {
+                check_cublas(OP, cublas::set_stream(st.handle, stream as cublas_sys::cudaStream_t))?;
+                st.stream = Some(stream);
+                // `cublasSetStream` drops a user workspace back to the default pool.
+                st.workspace = (0, 0);
+            }
+            if ws != st.workspace {
+                let status = cublas_sys::cublasSetWorkspace_v2(st.handle, ws.0 as *mut c_void, ws.1);
+                check_cublas(OP, status.result())?;
+                st.workspace = ws;
+            }
+        }
+
+        // Row-major `out = a·bᵀ` computed as its column-major transpose
+        // `outᵀ = b·aᵀ`; see the module header for the ld/op-flag derivation.
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+
+        // SAFETY: the device pointers are valid device addresses of the
+        // validated operands, whose extents match the m/n/k passed.
+        let launch = unsafe {
+            cublas::gemm_ex(
+                st.handle,
+                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                n_i, // M = n  (rows of outᵀ)
+                m_i, // N = m  (cols of outᵀ)
+                k_i, // K = k
+                (&alpha as *const f32).cast::<c_void>(),
+                addr(b.ptr) as *const c_void,
+                cuda_dtype,
+                k_i, // lda: b is [n,k] row-major → leading dim k
+                addr(a.ptr) as *const c_void,
+                cuda_dtype,
+                k_i, // ldb: a is [m,k] row-major → leading dim k
+                (&beta as *const f32).cast::<c_void>(),
+                addr(out.ptr) as *mut c_void,
+                cuda_dtype,
+                n_i, // ldc: outᵀ is [n,m] column-major → leading dim n
+                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+
+        check_cublas(OP, launch)
+    }
+}
+
+fn cublas_error(op: &'static str, e: cublas::CublasError) -> KernelError {
+    KernelError::Driver { op, code: e.0 as i64, message: format!("cuBLAS returned {:?}", e.0) }
 }

@@ -95,6 +95,17 @@ impl MatmulOps for CudaKernels {
         }
     }
 
+    fn gemm_workspace_size(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            crate::ffi::cublas::WORKSPACE_BYTES
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            0
+        }
+    }
+
     fn gemm(
         &self,
         out: TensorMut<'_>,
@@ -108,7 +119,7 @@ impl MatmulOps for CudaKernels {
         {
             const OP: &str = "gemm";
             let stream = raw_stream(OP, lc)?;
-            crate::ffi::cublas::gemm(&self.ctx, out, a, b, stream)?;
+            self.cublas.gemm(out, a, b, stream, lc.workspace)?;
             Ok(LaunchInfo::with_variant("cublas"))
         }
         #[cfg(not(feature = "cuda"))]

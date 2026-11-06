@@ -23,4 +23,15 @@ impl Executor {
             self.kernels().materialize(out, src, &self.launch_ctx())
         })
     }
+
+    /// Forwards to
+    /// [`TransformOps::cast`](crate::ops::transform::TransformOps::cast) on the
+    /// bound stream — an elementwise dtype conversion of `src` into `out`.
+    pub fn cast(&self, out: TensorMut<'_>, src: TensorRef<'_>) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "src", desc: src.desc },
+        ];
+        self.intercept("cast", &operands, || self.kernels().cast(out, src, &self.launch_ctx()))
+    }
 }

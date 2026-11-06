@@ -168,7 +168,9 @@ pub trait MatmulOps {
     ///
     /// Enqueues on `lc.stream` and returns; completion is observed through stream
     /// synchronisation. Shape/dtype/device/layout validation errors are reported
-    /// eagerly. Needs no caller workspace.
+    /// eagerly. Scratch comes from `lc.workspace`, sized by
+    /// [`gemm_workspace_size`](MatmulOps::gemm_workspace_size); a zero-sized
+    /// workspace is valid and leaves the backend on its own scratch.
     fn gemm(
         &self,
         out: TensorMut<'_>,
@@ -176,4 +178,11 @@ pub trait MatmulOps {
         b: TensorRef<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+
+    /// Bytes of `lc.workspace` that let [`gemm`](MatmulOps::gemm) run its
+    /// scratch-hungry algorithms (split-K and the like) out of caller-owned
+    /// memory. Shape-independent; `0` when the backend wants none.
+    fn gemm_workspace_size(&self) -> usize {
+        0
+    }
 }

@@ -28,7 +28,7 @@ use hal_api::Executor;
 use hal_api::backend::{DeviceContext, KernelBackend};
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::{Allocation, DeviceAllocator, MemoryKind};
+use hal_api::memory::{Allocation, DeviceAllocator, MemoryKind, Workspace};
 use hal_api::shape::{Layout, MAX_RANK, Shape};
 use hal_api::stream::Stream;
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
@@ -125,11 +125,22 @@ fn read_bf16(ptr: DevicePtr, n: usize) -> Vec<f32> {
     }
 }
 
-/// Runs `gemm` for `a [m,k]`, `b [n,k]` on `ctx` and returns `out [m,n]` as f32.
-/// Backend-agnostic: the CPU reference uses heap "device" memory and memcpy
-/// copies, the CUDA backend real device memory and cuBLAS.
+/// Runs `gemm` for `a [m,k]`, `b [n,k]` on `ctx` and returns `out [m,n]` as f32,
+/// once per launch. Backend-agnostic: the CPU reference uses heap "device" memory
+/// and memcpy copies, the CUDA backend real device memory and cuBLAS.
+///
+/// With `scratch` the launch gets a `gemm_workspace_size()` region: it runs twice
+/// on it and then once with an empty workspace, so all three outputs must agree.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn execute(ctx: &Arc<dyn DeviceContext>, m: usize, n: usize, k: usize, a: &[f32], b: &[f32]) -> Result<Vec<f32>> {
+fn execute(
+    ctx: &Arc<dyn DeviceContext>,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b: &[f32],
+    scratch: bool,
+) -> Result<Vec<Vec<f32>>> {
     let device = ctx.device();
 
     let stream = Arc::clone(ctx.default_stream());
@@ -139,17 +150,28 @@ fn execute(ctx: &Arc<dyn DeviceContext>, m: usize, n: usize, k: usize, a: &[f32]
     let a_ptr = arena.upload_bf16(&*stream, a)?;
     let b_ptr = arena.upload_bf16(&*stream, b)?;
     let out_ptr = arena.device_bf16(m * n)?;
-
-    exec.gemm(
-        TensorMut { ptr: out_ptr, desc: desc(DType::Bf16, &[m, n]), device, lifetime: PhantomData },
-        TensorRef { ptr: a_ptr, desc: desc(DType::Bf16, &[m, k]), device, lifetime: PhantomData },
-        TensorRef { ptr: b_ptr, desc: desc(DType::Bf16, &[n, k]), device, lifetime: PhantomData },
-    )?;
-
     let out_host = arena.pinned_bf16(m * n)?;
-    stream.copy_d2h(out_host, out_ptr, m * n * size_of::<bf16>())?;
-    stream.synchronize()?;
-    Ok(read_bf16(out_host, m * n))
+
+    let launch = |ws: Workspace<'_>| -> Result<Vec<f32>> {
+        exec.gemm(
+            TensorMut { ptr: out_ptr, desc: desc(DType::Bf16, &[m, n]), device, lifetime: PhantomData },
+            TensorRef { ptr: a_ptr, desc: desc(DType::Bf16, &[m, k]), device, lifetime: PhantomData },
+            TensorRef { ptr: b_ptr, desc: desc(DType::Bf16, &[n, k]), device, lifetime: PhantomData },
+            ws,
+        )?;
+        stream.copy_d2h(out_host, out_ptr, m * n * size_of::<bf16>())?;
+        stream.synchronize()?;
+        Ok(read_bf16(out_host, m * n))
+    };
+
+    let none = Workspace { ptr: DevicePtr { base: 0, byte_offset: 0 }, size: 0, lifetime: PhantomData };
+    if !scratch {
+        return Ok(vec![launch(none)?]);
+    }
+    let bytes = exec.gemm_workspace_size();
+    let ptr = arena.alloc(bytes, MemoryKind::Device)?;
+    let ws = Workspace { ptr, size: bytes, lifetime: PhantomData };
+    Ok(vec![launch(ws)?, launch(ws)?, launch(none)?])
 }
 
 /// Asserts `got` matches `want` within `tol` (absolute + relative), returning
@@ -201,10 +223,14 @@ fn run_case(name: &str, m: usize, n: usize, k: usize) -> Result<()> {
         let backend = CudaBackend;
         if let Some(&device) = backend.devices()?.first() {
             let cuda_ctx = backend.open(device)?;
-            let cuda_out = execute(&cuda_ctx, m, n, k, &a, &b)?;
             let want = reference(m, n, k, &a, &b);
-            let err = assert_close(&format!("cuda:{name}"), &cuda_out, &want, TOL);
-            eprintln!("[cuda:{name}] ok — matches f32 reference within {err:.2e}");
+            for scratch in [false, true] {
+                for (i, out) in execute(&cuda_ctx, m, n, k, &a, &b, scratch)?.iter().enumerate() {
+                    let label = format!("cuda:{name}:scratch={scratch}:{i}");
+                    let err = assert_close(&label, out, &want, TOL);
+                    eprintln!("[{label}] ok — matches f32 reference within {err:.2e}");
+                }
+            }
         } else {
             eprintln!("[cuda:{name}] no CUDA device visible — skipping");
         }
@@ -251,6 +277,7 @@ fn gemm_rejects_dtype_mismatch() -> Result<()> {
         TensorMut { ptr: out_ptr, desc: desc(DType::Bf16, &[M, N]), device, lifetime: PhantomData },
         TensorRef { ptr: a_ptr, desc: desc(DType::F32, &[M, K]), device, lifetime: PhantomData },
         TensorRef { ptr: b_ptr, desc: desc(DType::Bf16, &[N, K]), device, lifetime: PhantomData },
+        Workspace { ptr: a_ptr, size: 0, lifetime: PhantomData },
     );
     assert!(result.is_err(), "an `a` dtype differing from `b`/`out` must be rejected");
 
