@@ -2,9 +2,10 @@
 
 use super::Executor;
 use crate::error::Result;
+use crate::memory::Workspace;
 use crate::ops::matmul::GroupedForm;
 use crate::quant::QuantizedTensorRef;
-use crate::stream::LaunchInfo;
+use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{TensorMut, TensorRef};
 use crate::trace::Operand;
 
@@ -62,14 +63,23 @@ impl Executor {
         })
     }
 
+    /// Queries the scratch [`gemm`](Executor::gemm) can use; no launch or
+    /// allocation.
+    pub fn gemm_workspace_size(&self) -> usize {
+        self.kernels().gemm_workspace_size()
+    }
+
     /// Forwards to [`MatmulOps::gemm`](crate::ops::matmul::MatmulOps::gemm) on the
     /// bound stream: plain floating-point dense `out = a @ bᵀ` over `TensorRef`
-    /// operands (bf16/f16), backed by cuBLAS on CUDA.
+    /// operands (bf16/f16), backed by cuBLAS on CUDA. `workspace` is the caller's
+    /// scratch, sized by [`gemm_workspace_size`](Executor::gemm_workspace_size);
+    /// it may be shared by consecutive GEMMs on this stream.
     pub fn gemm(
         &self,
         out: TensorMut<'_>,
         a: TensorRef<'_>,
         b: TensorRef<'_>,
+        workspace: Workspace<'_>,
     ) -> Result<LaunchInfo> {
         let operands = [
             Operand { name: "out", desc: out.desc },
@@ -77,7 +87,15 @@ impl Executor {
             Operand { name: "b", desc: b.desc },
         ];
         self.intercept("gemm", &operands, || {
-            self.kernels().gemm(out, a, b, &self.launch_ctx())
+            self.kernels().gemm(
+                out,
+                a,
+                b,
+                &LaunchCtx {
+                    stream: &*self.stream,
+                    workspace,
+                },
+            )
         })
     }
 }

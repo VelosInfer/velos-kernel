@@ -1,5 +1,6 @@
 //! `Transform` group: the CPU reference `materialize` — a rank-generic
-//! strided→contiguous repack, and the numerical oracle for the CUDA kernel.
+//! strided→contiguous repack — and `cast`, an elementwise f32/f16/bf16
+//! conversion. Both are numerical oracles for the CUDA kernels.
 //!
 //! This is the one op in the backend that **accepts a strided operand**, so it
 //! deliberately does *not* route through [`check_operands`](super::check_operands)
@@ -131,6 +132,67 @@ impl TransformOps for CpuKernels {
             (variant.kernel)(host_ptr(out.ptr), host_ptr(src.ptr), dims, strides);
         }
         Ok(LaunchInfo::with_variant(variant.name))
+    }
+
+    fn cast(
+        &self,
+        out: TensorMut<'_>,
+        src: TensorRef<'_>,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "cast";
+        if out.device != self.device {
+            return Err(KernelError::DeviceMismatch { op: OP, expected: self.device, actual: out.device });
+        }
+        if src.device != self.device {
+            return Err(KernelError::DeviceMismatch { op: OP, expected: self.device, actual: src.device });
+        }
+        if out.desc.layout != Layout::Contiguous || src.desc.layout != Layout::Contiguous {
+            return Err(KernelError::UnsupportedConfig {
+                op: OP,
+                detail: "cast requires contiguous operands".into(),
+            });
+        }
+        if out.desc.shape != src.desc.shape {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: format!("{:?}", &src.desc.shape.dims[..src.desc.shape.rank as usize]),
+                actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
+            });
+        }
+        let n: usize = src.desc.shape.dims[..src.desc.shape.rank as usize].iter().product();
+        let (o, s) = (host_ptr(out.ptr), host_ptr(src.ptr));
+        // SAFETY: both operands are contiguous `n`-element buffers of the matched
+        // dtypes, disjoint by contract.
+        unsafe {
+            use hal_api::element::{bf16, f16};
+            match (src.desc.dtype, out.desc.dtype) {
+                (DType::F32, DType::F32) => cast_run::<f32, f32>(o, s, n),
+                (DType::F32, DType::F16) => cast_run::<f32, f16>(o, s, n),
+                (DType::F32, DType::Bf16) => cast_run::<f32, bf16>(o, s, n),
+                (DType::F16, DType::F32) => cast_run::<f16, f32>(o, s, n),
+                (DType::F16, DType::F16) => cast_run::<f16, f16>(o, s, n),
+                (DType::F16, DType::Bf16) => cast_run::<f16, bf16>(o, s, n),
+                (DType::Bf16, DType::F32) => cast_run::<bf16, f32>(o, s, n),
+                (DType::Bf16, DType::F16) => cast_run::<bf16, f16>(o, s, n),
+                (DType::Bf16, DType::Bf16) => cast_run::<bf16, bf16>(o, s, n),
+                (a, b) => {
+                    return Err(KernelError::UnsupportedConfig {
+                        op: OP,
+                        detail: format!("cast {a:?} -> {b:?}: only f32/f16/bf16 are supported"),
+                    })
+                }
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar_cast"))
+    }
+}
+
+/// `out[i] = D::from_f32(S::to_f32(src[i]))` over `n` elements.
+unsafe fn cast_run<S: Element, D: Element>(out: *mut u8, src: *const u8, n: usize) {
+    let (out, src) = (out as *mut D, src as *const S);
+    for i in 0..n {
+        unsafe { *out.add(i) = D::from_f32((*src.add(i)).to_f32()) };
     }
 }
 
@@ -418,5 +480,50 @@ mod tests {
             Err(KernelError::UnsupportedConfig { .. })
         ));
     }
-}
 
+    /// `cast` converts through f32: widening is exact, narrowing rounds to nearest
+    /// even, and a dtype outside f32/f16/bf16 is rejected.
+    #[test]
+    fn cast_converts_between_float_dtypes() {
+        use hal_api::element::bf16;
+        let vals = [0.0f32, 1.0, -2.5, 3.14159, 65504.0, 1e-3];
+        let src_buf: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+        let out_buf = vec![0f32; vals.len()];
+        let src = TensorRef {
+            ptr: dptr(&src_buf),
+            desc: desc(DType::Bf16, &[vals.len()], Layout::Contiguous),
+            device: dev(),
+            lifetime: PhantomData,
+        };
+        let out = TensorMut {
+            ptr: dptr(&out_buf),
+            desc: desc(DType::F32, &[vals.len()], Layout::Contiguous),
+            device: dev(),
+            lifetime: PhantomData,
+        };
+        let k = CpuKernels::new(dev());
+        let stream = crate::stream::CpuStream::new(dev(), StreamPriority::Normal);
+        let ws = Workspace { ptr: DevicePtr { base: 0, byte_offset: 0 }, size: 0, lifetime: PhantomData };
+        let lc = LaunchCtx { stream: &stream, workspace: ws };
+        k.cast(out, src, &lc).expect("bf16 -> f32 cast");
+        for (g, b) in out_buf.iter().zip(&src_buf) {
+            assert_eq!(*g, b.to_f32());
+        }
+
+        // F32 -> F64 is not a supported pairing.
+        let bad = vec![0f64; vals.len()];
+        let src = TensorRef {
+            ptr: dptr(&out_buf),
+            desc: desc(DType::F32, &[vals.len()], Layout::Contiguous),
+            device: dev(),
+            lifetime: PhantomData,
+        };
+        let out = TensorMut {
+            ptr: dptr(&bad),
+            desc: desc(DType::F64, &[vals.len()], Layout::Contiguous),
+            device: dev(),
+            lifetime: PhantomData,
+        };
+        assert!(matches!(k.cast(out, src, &lc), Err(KernelError::UnsupportedConfig { .. })));
+    }
+}

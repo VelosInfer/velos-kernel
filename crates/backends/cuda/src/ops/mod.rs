@@ -295,11 +295,10 @@ pub(crate) struct CudaKernels {
     /// Carried per-op for error reporting; read once real kernels land.
     #[allow(dead_code, reason = "consumed by kernel error paths, not the stubs")]
     pub(crate) device: DeviceId,
-    /// The primary context, so `gemm` can `bind_to_thread` before creating a
-    /// cuBLAS handle. Only the `cuda` build holds one (cudarc is not compiled
-    /// otherwise).
+    /// The cuBLAS handle behind `gemm`. Only the `cuda` build has one (cudarc
+    /// is not compiled otherwise).
     #[cfg(feature = "cuda")]
-    pub(crate) ctx: std::sync::Arc<cudarc::driver::CudaContext>,
+    pub(crate) cublas: crate::ffi::cublas::Cublas,
     /// SM count captured at context creation for native GDN grid sizing.
     #[allow(dead_code)]
     pub(crate) compute_units: u32,
@@ -312,7 +311,7 @@ impl CudaKernels {
         ctx: std::sync::Arc<cudarc::driver::CudaContext>,
         compute_units: u32,
     ) -> Self {
-        Self { device, ctx, compute_units }
+        Self { device, cublas: crate::ffi::cublas::Cublas::new(ctx), compute_units }
     }
 
     #[cfg(not(feature = "cuda"))]

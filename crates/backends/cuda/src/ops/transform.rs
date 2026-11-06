@@ -1,4 +1,4 @@
-//! `Transform` group: CUDA launch site for `materialize`.
+//! `Transform` group: CUDA launch sites for `materialize` and `cast`.
 //!
 //! Wired to our own hand-written `velos_materialize`
 //! (`crate::ffi::velos_kernels::materialize`) under the `velos_kernels` feature
@@ -93,6 +93,52 @@ impl TransformOps for CudaKernels {
                 OP, out.ptr, src.ptr, &dims, &strides, n, src.desc.dtype, stream,
             )?;
             Ok(LaunchInfo::with_variant("velos_materialize"))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (out, src, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
+
+    fn cast(
+        &self,
+        out: TensorMut<'_>,
+        src: TensorRef<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "cast";
+        #[cfg(feature = "velos_kernels")]
+        {
+            // Own validation — `check_operands` demands a single shared dtype.
+            if out.device != self.device {
+                return Err(KernelError::DeviceMismatch { op: OP, expected: self.device, actual: out.device });
+            }
+            if src.device != self.device {
+                return Err(KernelError::DeviceMismatch { op: OP, expected: self.device, actual: src.device });
+            }
+            if out.desc.layout != Layout::Contiguous || src.desc.layout != Layout::Contiguous {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: "cast requires contiguous operands".into(),
+                });
+            }
+            if out.desc.shape != src.desc.shape {
+                return Err(KernelError::ShapeMismatch {
+                    op: OP,
+                    expected: format!("{:?}", &src.desc.shape.dims[..src.desc.shape.rank as usize]),
+                    actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
+                });
+            }
+            let n: usize = src.desc.shape.dims[..src.desc.shape.rank as usize].iter().product();
+            let stream = raw_stream(OP, lc)?;
+            crate::ffi::velos_kernels::cast(
+                OP, out.ptr, out.desc.dtype, src.ptr, src.desc.dtype, n, stream,
+            )?;
+            Ok(LaunchInfo::with_variant("velos_cast"))
         }
         #[cfg(not(feature = "velos_kernels"))]
         {

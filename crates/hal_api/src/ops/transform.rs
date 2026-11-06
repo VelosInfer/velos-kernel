@@ -46,7 +46,7 @@ pub trait TransformOps {
     /// This op **moves bytes only — it never casts**: a dtype mismatch between
     /// `out` and `src` is a
     /// [`DTypeMismatch`](crate::KernelError::DTypeMismatch), not a conversion.
-    /// (dtype casting is a separate `Transform`-group member yet to land.) `out` and
+    /// (Converting dtype is [`cast`](TransformOps::cast).) `out` and
     /// `src` must name disjoint memory; unlike the elementwise ops, in-place
     /// aliasing is not defined for a repack.
     ///
@@ -57,6 +57,22 @@ pub trait TransformOps {
     /// eagerly from this call. Needs no workspace. The returned [`LaunchInfo`]
     /// describes what was submitted.
     fn materialize(
+        &self,
+        out: TensorMut<'_>,
+        src: TensorRef<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Converts `src` elementwise into `out`'s dtype: `out[i] = cast(src[i])`.
+    ///
+    /// Both operands are **contiguous**, on this backend's device, and share a
+    /// shape. Supported dtypes are `F32`, `F16` and `Bf16`, in any pairing
+    /// (equal dtypes degenerate to a copy). Widening is exact; narrowing rounds
+    /// to nearest even. The conversion goes through `f32`.
+    ///
+    /// `out` and `src` must name disjoint memory. Enqueues on `lc.stream`,
+    /// needs no workspace, and reports validation errors eagerly.
+    fn cast(
         &self,
         out: TensorMut<'_>,
         src: TensorRef<'_>,

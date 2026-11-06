@@ -217,6 +217,27 @@ cudaError_t launch_materialize(const T* src, T* out, const MaterializeParams& p,
   return cudaGetLastError();
 }
 
+// Elementwise dtype conversion `out[i] = cast(src[i])` through f32: widening is
+// exact, narrowing rounds to nearest even (the `from_f32` conversions).
+template <typename S, typename D>
+__global__ void CastKernel(const S* __restrict__ src, D* __restrict__ out, size_t n) {
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+       i += size_t(gridDim.x) * blockDim.x) {
+    from_f32(to_f32(src[i]), &out[i]);
+  }
+}
+
+template <typename S, typename D>
+cudaError_t launch_cast(const void* src, void* out, size_t n, cudaStream_t stream) {
+  if (n == 0) return cudaSuccess;
+  constexpr int kBlock = 256;
+  size_t grid = (n + kBlock - 1) / kBlock;
+  if (grid > 65535) grid = 65535;  // grid-stride loop covers the overflow
+  CastKernel<S, D><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(
+      static_cast<const S*>(src), static_cast<D*>(out), n);
+  return cudaGetLastError();
+}
+
 // Dynamic activation quantizer: FP8 e4m3 block-scale pack (the numerical twin of
 // the CPU reference `quantize`). One thread per `rows × cols` block-tile of the
 // `[m, k]` row-major `src`: reduce the tile's max-abs, write `scale = amax / 448`
@@ -387,6 +408,28 @@ int velos_materialize(const void* src, void* out, const int64_t* dims, const int
     default:
       return -3;
   }
+}
+
+// Elementwise dtype conversion of `n` contiguous elements, `src_dtype` -> `dst_dtype`
+// (0=f32,1=f16,2=bf16, any pairing). Returns a cudaError_t as int; -3 for an
+// unsupported dtype.
+int velos_cast(const void* src, void* out, size_t n, int src_dtype, int dst_dtype, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+#define VELOS_CAST_CASE(SC, ST, DC, DT)                                   \
+  if (src_dtype == SC && dst_dtype == DC) {                               \
+    return static_cast<int>(launch_cast<ST, DT>(src, out, n, s));         \
+  }
+  VELOS_CAST_CASE(0, float, 0, float)
+  VELOS_CAST_CASE(0, float, 1, __half)
+  VELOS_CAST_CASE(0, float, 2, nv_bfloat16)
+  VELOS_CAST_CASE(1, __half, 0, float)
+  VELOS_CAST_CASE(1, __half, 1, __half)
+  VELOS_CAST_CASE(1, __half, 2, nv_bfloat16)
+  VELOS_CAST_CASE(2, nv_bfloat16, 0, float)
+  VELOS_CAST_CASE(2, nv_bfloat16, 1, __half)
+  VELOS_CAST_CASE(2, nv_bfloat16, 2, nv_bfloat16)
+#undef VELOS_CAST_CASE
+  return -3;
 }
 
 // Dynamic activation quantizer: pack `src[m,k]` (`dtype` 0=f32,1=f16,2=bf16) into

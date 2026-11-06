@@ -57,6 +57,15 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    fn velos_cast(
+        src: *const c_void,
+        out: *mut c_void,
+        n: usize,
+        src_dtype: i32,
+        dst_dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     fn velos_quantize_fp8(
         src: *const c_void,
         packed_out: *mut c_void,
@@ -210,6 +219,34 @@ pub(crate) fn materialize(
         )
     };
     check_ffi(op, dtype, status)
+}
+
+/// Enqueues the elementwise dtype conversion `out[i] = cast(src[i])` over `n`
+/// contiguous elements (f32/f16/bf16 in any pairing; narrowing rounds to
+/// nearest even).
+pub(crate) fn cast(
+    op: &'static str,
+    out: DevicePtr,
+    out_dtype: DType,
+    src: DevicePtr,
+    src_dtype: DType,
+    n: usize,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let (Some(src_code), Some(dst_code)) = (dtype_code(src_dtype), dtype_code(out_dtype)) else {
+        return check_ffi(op, src_dtype, -3);
+    };
+    let status = unsafe {
+        velos_cast(
+            addr(src) as *const c_void,
+            addr(out) as *mut c_void,
+            n,
+            src_code,
+            dst_code,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, src_dtype, status)
 }
 
 /// Maps a [`ScaleLayout`] to the C ABI's `scale_layout` selector (0 = row-major,

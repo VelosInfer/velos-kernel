@@ -115,8 +115,7 @@ pub struct Executor {
     /// Stream every method enqueues on. Must belong to `ctx`'s device.
     stream: Arc<dyn Stream>,
     /// Per-launch scratch lent to each launch. Zero-sized until an operation's
-    /// `*_workspace_size` query asks for more; every group that has landed so
-    /// far needs none.
+    /// `*_workspace_size` query asks for more.
     launch_scratch: Workspace<'static>,
     /// 前向拦截 (pre) hooks, consulted before each op. Any *enabled* one that
     /// returns `false` skips the op, handing back its dry-run stand-in — this is
@@ -359,6 +358,37 @@ impl Executor {
         .map(|_| ())
     }
 
+    /// Fills the host-pinned buffer `pin` through `fill`, then copies all of it
+    /// into `dst` — [`copy_h2d`](Executor::copy_h2d) preceded by the host write
+    /// that feeds it, as one **dry-run-aware** step.
+    ///
+    /// In sizing mode `pin` is counted but has no host memory behind it, so
+    /// neither `fill` nor the copy runs; callers need no sizing branch of their
+    /// own. A real run hands `fill` the `pin.size` pinned bytes to write, then
+    /// enqueues the copy (no synchronize; keep `pin` alive until the stream
+    /// drains, as for `copy_h2d`).
+    ///
+    /// `pin` must be host-addressable pinned memory (see
+    /// [`pinned_scratch`](Executor::pinned_scratch)) and `dst` a device region of
+    /// at least `pin.size` bytes.
+    pub fn stage_h2d(
+        &self,
+        dst: TensorMut<'_>,
+        pin: Workspace<'_>,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let operands = [Operand { name: "dst", desc: dst.desc }];
+        self.intercept("stage_h2d", &operands, || {
+            // SAFETY: the contract above makes `pin` a live, host-addressable
+            // region of `pin.size` bytes that nothing else is using.
+            let host = unsafe { std::slice::from_raw_parts_mut(pin.ptr.base as *mut u8, pin.size) };
+            fill(host)?;
+            self.stream.copy_h2d(dst.ptr, pin.ptr, pin.size)?;
+            Ok(LaunchInfo::default())
+        })
+        .map(|_| ())
+    }
+
     /// Copies `bytes` from the device region `src` into the host-pinned buffer
     /// `dst` — the read-back twin of [`copy_h2d`](Executor::copy_h2d):
     /// dry-run-aware (vetoed in sizing mode, where `src` is a placeholder) and
@@ -388,6 +418,20 @@ impl Executor {
             Ok(LaunchInfo::default())
         })
         .map(|_| ())
+    }
+
+    /// Runs `read` over the host-pinned bytes `pin`, which a
+    /// [`copy_d2h`](Executor::copy_d2h) has filled and a
+    /// [`synchronize`](Executor::synchronize) has completed. In sizing mode
+    /// `pin` is counted but holds nothing, so `read` is skipped and the result
+    /// is `None`; callers need no sizing branch of their own.
+    pub fn read_pinned<R>(&self, pin: Workspace<'_>, read: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+        if self.is_sizing() {
+            return Ok(None);
+        }
+        // SAFETY: the contract above makes `pin` a live, host-addressable region of
+        // `pin.size` bytes that no copy is still writing.
+        read(unsafe { std::slice::from_raw_parts(pin.ptr.base as *const u8, pin.size) }).map(Some)
     }
 
     /// Blocks until every op enqueued on this executor's stream has finished.

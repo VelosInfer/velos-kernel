@@ -44,7 +44,9 @@ DEFAULT_PROBLEMS = "gate_up:1024:2048:256,down:2048:512:256"
 # config.json (hidden=2048, heads=16x256, kv=2x256, experts=256, vocab=248320);
 # refine the fused qkv / lm_head shapes before an H20 rebuild.
 DEFAULT_DENSE_PROBLEMS = (
-    "qkv:5120:2048:1,o_proj:2048:4096:1,router:256:2048:1,lm_head:248320:2048:1"
+    "qkv:5120:2048:1,o_proj:2048:4096:1,router:256:2048:1,lm_head:248320:2048:1,"
+    # Gated DeltaNet fused [q|k|v|z] and out projections, tp1 then tp2 shards.
+    "gdn_in_proj:12288:2048:1,gdn_in_proj_tp2:6144:2048:1,gdn_out_proj_tp2:2048:2048:1"
 )
 DEFAULT_M_BUCKETS = "128,256,384,512,768,1024,1536,2048,3072,4096,8192"
 FORMS = ("contiguous", "masked", "dense")
