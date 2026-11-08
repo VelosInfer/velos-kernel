@@ -76,6 +76,7 @@ mod collective_wrapper;
 mod elementwise_wrapper;
 mod gated_delta_wrapper;
 mod matmul_wrapper;
+mod moe_wrapper;
 mod norm_wrapper;
 mod sampling_wrapper;
 mod position_wrapper;
@@ -176,6 +177,31 @@ impl Executor {
     /// Whether sizing (dry-run) mode is currently on.
     pub fn is_sizing(&self) -> bool {
         self.sizing.is_enabled()
+    }
+
+    /// An executor bound to `stream` (same device) that shares this one's hooks:
+    /// its pre hooks, the sizing switch among them, and its post hooks, gates
+    /// included. Work forked onto a second stream is therefore vetoed in a sizing
+    /// pass, and traced, exactly like this executor's own. Pair it with
+    /// [`wait_for`](Executor::wait_for) to order the two streams.
+    pub fn fork(&self, stream: Arc<dyn Stream>) -> Self {
+        Self {
+            ctx: Arc::clone(&self.ctx),
+            stream,
+            launch_scratch: self.launch_scratch,
+            pre: self.pre.clone(),
+            post: self.post.clone(),
+            sizing: self.sizing.clone(),
+        }
+    }
+
+    /// Orders this executor's stream after everything `other`'s stream has
+    /// enqueued so far: an event recorded on `other`'s stream, waited on by this
+    /// one. Nothing waits on the host, and a CUDA-graph capture follows the
+    /// dependency into the other stream.
+    pub fn wait_for(&self, other: &Executor) -> Result<()> {
+        let event = other.stream.record_event()?;
+        self.stream.wait_event(&*event)
     }
 
     fn bound(ctx: Arc<dyn DeviceContext>, stream: Arc<dyn Stream>, dry_run: bool) -> Self {
@@ -540,6 +566,12 @@ impl HookGate {
 struct Gated<H: ?Sized> {
     gate: HookGate,
     hook: Arc<H>,
+}
+
+impl<H: ?Sized> Clone for Gated<H> {
+    fn clone(&self) -> Self {
+        Self { gate: self.gate.clone(), hook: Arc::clone(&self.hook) }
+    }
 }
 
 /// A 前向拦截 (pre) hook: consulted before an op runs, and able to skip it.

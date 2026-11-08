@@ -11,6 +11,7 @@ use std::path::PathBuf;
 fn main() {
     link_flashinfer();
     link_velos_kernels();
+    link_cutlass_moe();
     link_deepgemm();
     link_nccl();
 }
@@ -70,9 +71,10 @@ fn link_flashinfer() {
 /// `velos_kernels` feature.
 ///
 /// The archive contains all custom CUDA translation units in this repository:
-/// `csrc/velos_kernels.cu`, `csrc/gated_delta.cu` and `csrc/gdn_aux.cu`. It needs none of
-/// FlashInfer's include tree, so its build is a plain nvcc compile and remains
-/// independent of the `flashinfer` feature.
+/// `csrc/velos_kernels.cu`, `csrc/gated_delta.cu`, `csrc/gdn_aux.cu`,
+/// `csrc/moe.cu` and the vLLM top-k port `csrc/vllm_topk_softmax.cu`. It needs
+/// none of FlashInfer's include tree, so its build is a plain nvcc compile and
+/// remains independent of the `flashinfer` feature.
 fn link_velos_kernels() {
     if std::env::var_os("CARGO_FEATURE_VELOS_KERNELS").is_none() {
         return;
@@ -110,6 +112,49 @@ fn link_velos_kernels() {
     println!("cargo:rustc-link-search=native={}", prebuilt_dir.display());
     println!("cargo:rustc-link-lib=static=velos_kernels");
     // CUDA C++: needs the C++ runtime and the CUDA runtime, same as flashinfer.
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    link_cuda_runtime_dir();
+}
+
+/// Links the offline-compiled CUTLASS MoE grouped-GEMM archive (the bf16/f16
+/// port of vLLM's `cutlass_moe_mm`, `csrc/cutlass_moe.cu`) under the
+/// `cutlass_moe` feature.
+fn link_cutlass_moe() {
+    if std::env::var_os("CARGO_FEATURE_CUTLASS_MOE").is_none() {
+        return;
+    }
+
+    let arch = std::env::var("CUTLASS_MOE_ARCH").unwrap_or_else(|_| "sm90".to_string());
+
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let prebuilt_dir = std::env::var_os("CUTLASS_MOE_PREBUILT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("prebuilt").join(&arch));
+
+    let lib = prebuilt_dir.join("libcutlass_moe.a");
+    // Per-feature stamp (see link_flashinfer).
+    let stamp = prebuilt_dir.join("stamp.cutlass_moe.txt");
+
+    println!("cargo:rerun-if-changed={}", stamp.display());
+    println!("cargo:rerun-if-env-changed=CUTLASS_MOE_PREBUILT_DIR");
+    println!("cargo:rerun-if-env-changed=CUTLASS_MOE_ARCH");
+
+    if !lib.exists() {
+        panic!(
+            "\n\
+             cutlass_moe feature is on but the prebuilt library is missing:\n  \
+             {}\n\n\
+             Build it once (needs the CUDA toolkit + the third_party/cutlass submodule):\n  \
+             ./scripts/build_cutlass_moe.sh {arch}\n\n\
+             It caches the result under prebuilt/{arch}/ and is skipped on later\n\
+             builds. `cargo clean` does not remove it.\n",
+            lib.display()
+        );
+    }
+
+    println!("cargo:rustc-link-search=native={}", prebuilt_dir.display());
+    println!("cargo:rustc-link-lib=static=cutlass_moe");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=cudart");
     link_cuda_runtime_dir();

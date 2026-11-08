@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds all Velos hand-written CUDA kernels into one cached static library.
 #
-# These are OUR kernels (`csrc/velos_kernels.cu` and
-# `csrc/gated_delta.cu`), not a vendored library, so unlike
+# These are OUR kernels (`csrc/velos_kernels.cu`, `csrc/gated_delta.cu`,
+# `csrc/gdn_aux.cu`, `csrc/moe.cu`) plus the vLLM router top-k port
+# (`csrc/vllm_topk_softmax.cu`), not a vendored library, so unlike
 # build_flashinfer.sh / build_deepgemm.sh this needs NO submodules and NO
 # third-party include tree: just the CUDA toolkit. It is therefore a
 # seconds-long compile, kept in its own archive so it stays independent of the
@@ -35,6 +36,8 @@ SOURCES=(
   "$CSRC_DIR/velos_kernels.cu"
   "$CSRC_DIR/gated_delta.cu"
   "$CSRC_DIR/gdn_aux.cu"
+  "$CSRC_DIR/moe.cu"
+  "$CSRC_DIR/vllm_topk_softmax.cu"
 )
 for src in "${SOURCES[@]}"; do
   if [ ! -f "$src" ]; then

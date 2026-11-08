@@ -17,6 +17,7 @@ mod elementwise;
 mod gated_delta;
 mod fp8;
 mod matmul;
+mod moe;
 mod norm;
 mod sampling;
 mod position;

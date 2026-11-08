@@ -39,7 +39,14 @@ import sys
 # K-major FP8 e4m3, per-token 1x128 activation scale + 128x128 weight block
 # scale, bf16 out. num_groups = expert count. Only M varies at run time, which
 # is why runtime routing collapses to a step-function lookup over M buckets.
-DEFAULT_PROBLEMS = "gate_up:1024:2048:256,down:2048:512:256"
+# tp1 shards first, then tp2 (moe_intermediate 512 split over two ranks), then
+# the small shapes the engine's FP8 MoE unit test runs (hidden 256, 8 experts,
+# intermediate 128).
+DEFAULT_PROBLEMS = (
+    "gate_up:1024:2048:256,down:2048:512:256,"
+    "gate_up_tp2:512:2048:256,down_tp2:2048:256:256,"
+    "test_gate_up:256:256:8,test_down:256:128:8"
+)
 # Dense (num_groups == 1) GEMMs: the model's plain projections. Seeded from
 # config.json (hidden=2048, heads=16x256, kv=2x256, experts=256, vocab=248320);
 # refine the fused qkv / lm_head shapes before an H20 rebuild.
