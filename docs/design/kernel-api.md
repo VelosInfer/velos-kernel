@@ -562,13 +562,13 @@ pub struct FeatureSet {
 | `Transform` | 必需 | contiguous 物化、dtype cast、concat / split、gather / scatter、index_select、repeat_interleave | 访存模式与硬件强相关 |
 | `Elementwise` | 必需 | 一元 / 二元 / 比较、`axpby`、`glu`、clamp、fill、select | 带宽瓶颈算子，向量化方式各硬件不同 |
 | `Reduce` | 必需 | reduce、argmax/argmin、softmax、log_softmax、sort、top_k | 归约的并行策略是硬件特有的 |
-| `Matmul` | 必需 | GEMM / batched / grouped，带 epilogue 融合 | 这是厂商库价值最大的地方 |
+| `Matmul` | 必需 | GEMM / batched / grouped（`gemm` / `quant_gemm`，`grouped_gemm` / `quant_grouped_gemm`，分组方式由 `GroupedForm` 描述），带 epilogue 融合 | 这是厂商库价值最大的地方 |
 | `Norm` | 推荐 | RMSNorm、LayerNorm 及其 fused residual add 形式 | 融合形式能省一遍最宽张量的读写 |
 | `Position` | 推荐 | RoPE（含 NeoX / GPT-J 两种排布、各种 scaling）、cos/sin 表构建 | 排布差异细碎，放 engine 会导致每后端都要适配 |
 | `Attention` | 推荐 | 融合 attention（prefill varlen + paged decode）、KV cache 写入、block 拷贝/换出 | 性能核心；cache 写入与 attention 共享 layout，必须同组 |
 | `Sampling` | 推荐 | 惩罚项、温度、top-k / top-p / min-p、argmax、多项式采样、logprobs | 放 CPU 会引入一次 D2H 同步，吃掉整个 decode 步的收益 |
 | `Quant` | 可选 | quantize / dequantize、量化 GEMM（w4a16 / w8a8 / fp8） | 打包格式与硬件指令强绑定 |
-| `Moe` | 可选（下一波） | 路由 topk、permute / unpermute、专家分发 | 需要与 `grouped_matmul` 协同设计 |
+| `Moe` | 可选（下一波） | 路由 topk（`moe_topk_softmax`）、`moe_permute` / `moe_unpermute`；专家 GEMM 不在本组，由 `Matmul` 组的 `grouped_gemm`（`GroupedForm::Offsets`）承担 | 需要与 `grouped_gemm` 协同设计 |
 | `Collective` | 可选（下一波） | all-reduce / all-gather / reduce-scatter / broadcast / barrier | 只提供原语，并行策略在 engine |
 
 分组原则：

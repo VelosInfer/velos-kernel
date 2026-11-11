@@ -12,6 +12,9 @@
 //! Plain dense FP8 GEMM ([`MatmulOps::quant_gemm`]) has since landed alongside
 //! them, reusing DeepGEMM's dense (`GemmType::Normal`) series — the same
 //! `sm90_fp8_gemm_1d2d` kernel with a single group and no grouping metadata.
+//! The **floating-point** grouped GEMM ([`MatmulOps::grouped_gemm`]) is the
+//! 16-bit sibling of those two, grouped by an offsets array
+//! ([`GroupedForm::Offsets`]) and used for bf16/f16 mixture-of-experts layers.
 //! For the **non-quantized** path, [`MatmulOps::gemm`] is a plain floating-point
 //! dense GEMM over `TensorRef` operands (bf16/f16), backed by cuBLAS on CUDA and
 //! independent of the DeepGEMM archive. Batched dense GEMM lands later; it is the
@@ -22,16 +25,19 @@ use crate::quant::QuantizedTensorRef;
 use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{TensorMut, TensorRef};
 
-/// Which m-grouped form a grouped FP8 GEMM runs, carrying the per-form grouping
-/// metadata that is the only thing distinguishing the two.
+/// How the rows of a grouped GEMM map to groups, carrying the per-form grouping
+/// metadata that is the only thing distinguishing the forms.
 ///
 /// The `out`/`a`/`b` operands are otherwise identical across forms, so they stay
-/// positional arguments of [`MatmulOps::grouped_gemm`]; only the grouping
-/// differs, and modelling it as a sum type keeps the illegal combinations
-/// (a masked `expected_m` on a contiguous launch, a missing `masked_m`)
-/// unrepresentable rather than validated. The one contract the enum cannot carry
-/// in the type system is operand **rank**: `Contiguous` takes 2-D `out`/`a`,
-/// `Masked` takes 3-D `out`/`a` (see the variant docs), checked eagerly.
+/// positional arguments of [`MatmulOps::grouped_gemm`] and
+/// [`MatmulOps::quant_grouped_gemm`]; only the grouping differs, and modelling it
+/// as a sum type keeps the mixed-up metadata (a masked `expected_m` on a
+/// contiguous launch, a missing `masked_m`) unrepresentable. Two contracts the
+/// enum cannot carry in the type system are checked eagerly instead: operand
+/// **rank** (`Contiguous` and `Offsets` take 2-D `out`/`a`, `Masked` takes 3-D)
+/// and which entry point accepts which form. `quant_grouped_gemm` takes
+/// `Contiguous` and `Masked`; `grouped_gemm` takes `Offsets`. The other forms
+/// are rejected with [`KernelError::UnsupportedConfig`](crate::KernelError::UnsupportedConfig).
 pub enum GroupedForm<'a> {
     /// Contiguous activation matrix: expert tokens permuted into one packed
     /// `[m, k]` matrix and split by a per-row group id.
@@ -63,6 +69,20 @@ pub enum GroupedForm<'a> {
         /// Average valid `M`, the routing/scheduling hint; see the variant docs.
         expected_m: usize,
     },
+    /// Row ranges given by an offsets array, the tight expert layout of a
+    /// mixture-of-experts layer (see [`MoeLayout::TIGHT`](crate::ops::moe::MoeLayout::TIGHT)).
+    ///
+    /// - `expert_offsets`: `[num_groups + 1]` `i32`; group `g` owns rows
+    ///   `expert_offsets[g]..expert_offsets[g + 1]` of `a`/`out`. Groups sit back
+    ///   to back with no padding, and rows at or past `expert_offsets[num_groups]`
+    ///   are not written. The offsets are read on the device, so one launch covers
+    ///   every group whatever the routing.
+    ///
+    /// With this form `out` is `[rows, n]` and `a` is `[rows, k]`.
+    Offsets {
+        /// Group row boundaries; see the variant docs.
+        expert_offsets: TensorRef<'a>,
+    },
 }
 
 /// Matrix-multiplication operations.
@@ -73,7 +93,10 @@ pub enum GroupedForm<'a> {
 /// [`Capabilities::op_groups`](crate::device::Capabilities::op_groups) for
 /// [`OpGroup::Matmul`](crate::device::OpGroup::Matmul).
 pub trait MatmulOps {
-    /// M-grouped GEMM, in the contiguous or masked form selected by `form`.
+    /// Quantized (FP8) M-grouped GEMM, in the contiguous or masked form selected
+    /// by `form`. [`GroupedForm::Offsets`] is rejected with
+    /// [`KernelError::UnsupportedConfig`](crate::KernelError::UnsupportedConfig);
+    /// it belongs to the floating-point [`grouped_gemm`](MatmulOps::grouped_gemm).
     ///
     /// Computes, per group `g`, `out[g] = a[g] @ b[g]ᵀ` — how rows map to groups
     /// (a per-row `m_indices` vs a per-group `masked_m` + `expected_m`) and the
@@ -100,7 +123,7 @@ pub trait MatmulOps {
     /// Enqueues on `lc.stream` and returns; completion is observed through
     /// stream synchronisation. Shape/dtype/device/layout validation errors are
     /// reported eagerly. Needs no caller workspace.
-    fn grouped_gemm(
+    fn quant_grouped_gemm(
         &self,
         out: TensorMut<'_>,
         a: QuantizedTensorRef<'_>,
@@ -109,9 +132,55 @@ pub trait MatmulOps {
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
 
+    /// Floating-point M-grouped GEMM over [`GroupedForm::Offsets`], vLLM's
+    /// `cutlass_moe_mm` with 16-bit operands: for every group `g` and every row
+    /// `p` in `expert_offsets[g]..expert_offsets[g + 1]`,
+    /// `out[p, :] = a[p, :] · b[g]ᵀ`, accumulated in f32 and rounded once at the
+    /// store. The other forms are rejected with
+    /// [`KernelError::UnsupportedConfig`](crate::KernelError::UnsupportedConfig);
+    /// the FP8 counterpart is
+    /// [`quant_grouped_gemm`](MatmulOps::quant_grouped_gemm).
+    ///
+    /// The row count of `a` picks the tile configuration (vLLM's dispatch on
+    /// `m`). Scratch comes from `lc.workspace`, at least
+    /// [`grouped_gemm_workspace_size`](MatmulOps::grouped_gemm_workspace_size)
+    /// bytes.
+    ///
+    /// # Operands
+    ///
+    /// - `a`: activations `[R, k]`, grouped by `form`;
+    /// - `b`: stacked weights `[G, n, k]` (each group `[n, k]`,
+    ///   `out = a · bᵀ`);
+    /// - `out`: `[R, n]`, the dtype of `a` and `b`;
+    /// - `form`: `Offsets` with `expert_offsets` `[G + 1]`, `i32`, as a
+    ///   [`moe_permute`](crate::ops::moe::MoeOps::moe_permute) with
+    ///   [`MoeLayout::TIGHT`](crate::ops::moe::MoeLayout::TIGHT) writes it,
+    ///   `expert_offsets[G] <= R`.
+    ///
+    /// # Semantics
+    ///
+    /// Enqueues on `lc.stream` and returns; completion is observed through
+    /// stream synchronisation. Shape/dtype/device/layout validation errors are
+    /// reported eagerly.
+    fn grouped_gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
+        form: GroupedForm<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Bytes of `lc.workspace` that [`grouped_gemm`](MatmulOps::grouped_gemm)
+    /// needs for `groups` groups, whatever the routing.
+    fn grouped_gemm_workspace_size(&self, groups: usize) -> usize {
+        let _ = groups;
+        0
+    }
+
     /// Quantized (FP8) dense GEMM: `out = a @ bᵀ`.
     ///
-    /// The dense sibling of [`grouped_gemm`](MatmulOps::grouped_gemm) — the same
+    /// The dense sibling of [`quant_grouped_gemm`](MatmulOps::quant_grouped_gemm) — the same
     /// FP8 e4m3 block-scale arithmetic (selected, as there, by the operands'
     /// [`QuantScheme`](crate::quant::QuantScheme)) over a single group, with no
     /// grouping metadata. Reuses DeepGEMM's dense (`GemmType::Normal`) series on

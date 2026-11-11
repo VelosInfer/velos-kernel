@@ -1,4 +1,5 @@
-//! `Matmul` group: scalar reference m-grouped FP8 GEMM.
+//! `Matmul` group: scalar reference m-grouped FP8 GEMM (`quant_grouped_gemm`),
+//! plus the 16-bit offsets-grouped GEMM (`grouped_gemm`, `run_offsets`).
 //!
 //! The "correct first" oracle for the m-grouped FP8 e4m3 block-scale GEMM: it
 //! decodes each FP8 byte to f32, multiplies by its block scale, and accumulates
@@ -30,6 +31,7 @@ use hal_api::dtype::DType;
 use hal_api::element::{bf16, f16, Element};
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::matmul::{GroupedForm, MatmulOps};
+use hal_api::ops::moe::validation::{self as check, GemmDims};
 use hal_api::quant::{QuantGranularity, QuantScheme, QuantizedTensorRef, ScaleLayout};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
@@ -37,7 +39,7 @@ use hal_api::tensor::{TensorMut, TensorRef};
 use super::fp8::fp8_e4m3_to_f32;
 use super::{host_ptr, CpuKernels};
 
-const OP: &str = "grouped_gemm";
+const OP: &str = "quant_grouped_gemm";
 
 /// Block-scale `(rows, cols)` for an FP8 e4m3 scheme, or `None` for anything
 /// this reference does not accept.
@@ -71,7 +73,7 @@ fn require_scale_layout(
 }
 
 impl MatmulOps for CpuKernels {
-    fn grouped_gemm(
+    fn quant_grouped_gemm(
         &self,
         out: TensorMut<'_>,
         a: QuantizedTensorRef<'_>,
@@ -79,6 +81,12 @@ impl MatmulOps for CpuKernels {
         form: GroupedForm<'_>,
         _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
     ) -> Result<LaunchInfo> {
+        if matches!(form, GroupedForm::Offsets { .. }) {
+            return Err(KernelError::UnsupportedConfig {
+                op: OP,
+                detail: "takes the contiguous or masked form only".into(),
+            });
+        }
         // Operand contract: FP8 e4m3 packed inputs, right device, block scales.
         for dt in [a.packed.desc.dtype, b.packed.desc.dtype] {
             if dt != DType::F8E4M3 {
@@ -101,7 +109,7 @@ impl MatmulOps for CpuKernels {
         let (Some(a_blk), Some(b_blk)) = (fp8_block_dims(a.scheme), fp8_block_dims(b.scheme)) else {
             return Err(KernelError::UnsupportedConfig {
                 op: OP,
-                detail: "grouped_gemm reference accepts only FP8 e4m3 block-scale operands".into(),
+                detail: "quant_grouped_gemm reference accepts only FP8 e4m3 block-scale operands".into(),
             });
         };
         require_scale_layout(OP, "a", a.scale_layout, ScaleLayout::MnMajorTmaAligned)?;
@@ -117,8 +125,50 @@ impl MatmulOps for CpuKernels {
             other => {
                 return Err(KernelError::UnsupportedConfig {
                     op: OP,
-                    detail: format!("grouped_gemm reference supports F32/F16/Bf16 output, got {other:?}"),
+                    detail: format!("quant_grouped_gemm reference supports F32/F16/Bf16 output, got {other:?}"),
                 })
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar"))
+    }
+
+    fn grouped_gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
+        form: GroupedForm<'_>,
+        _lc: &LaunchCtx<'_>, // inline execution: stream ordering is trivial
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "grouped_gemm";
+        let GroupedForm::Offsets { expert_offsets } = form else {
+            return Err(KernelError::UnsupportedConfig {
+                op: OP,
+                detail: "takes the offsets form only".into(),
+            });
+        };
+        let d = check::grouped_gemm(
+            self.device,
+            (&out.desc, out.device),
+            (&a.desc, a.device),
+            (&b.desc, b.device),
+            (&expert_offsets.desc, expert_offsets.device),
+        )?;
+        let o = host_ptr(out.ptr);
+        let (ap, bp) = (host_ptr(a.ptr) as *const u8, host_ptr(b.ptr) as *const u8);
+        let offs = host_ptr(expert_offsets.ptr) as *const i32;
+        // SAFETY: validated operands of one dtype with the extents in `d`.
+        unsafe {
+            match out.desc.dtype {
+                DType::F32 => run_offsets::<f32>(o, ap, bp, offs, d),
+                DType::F16 => run_offsets::<f16>(o, ap, bp, offs, d),
+                DType::Bf16 => run_offsets::<bf16>(o, ap, bp, offs, d),
+                other => {
+                    return Err(KernelError::UnsupportedConfig {
+                        op: OP,
+                        detail: format!("grouped_gemm reference supports F32/F16/Bf16, got {other:?}"),
+                    })
+                }
             }
         }
         Ok(LaunchInfo::with_variant("scalar"))
@@ -133,7 +183,7 @@ impl MatmulOps for CpuKernels {
     ) -> Result<LaunchInfo> {
         const OP: &str = "quant_gemm";
         // Operand contract: FP8 e4m3 packed inputs, right device, block scales —
-        // identical to grouped_gemm, only without grouping metadata.
+        // identical to quant_grouped_gemm, only without grouping metadata.
         for dt in [a.packed.desc.dtype, b.packed.desc.dtype] {
             if dt != DType::F8E4M3 {
                 return Err(KernelError::DTypeMismatch {
@@ -307,6 +357,35 @@ unsafe fn run<O: Element>(
                                 O::from_f32(dot(row_g, g, ni, r / a_rows, g * group_stride, a_nblocks));
                         }
                     }
+                }
+            }
+            GroupedForm::Offsets { .. } => unreachable!("quant_grouped_gemm rejects Offsets before dispatch"),
+        }
+    }
+}
+
+/// `out[p] = a[p] · b[e]ᵀ` over each expert's rows, f32 accumulation. Offsets
+/// are read from device memory, so they are clamped into `0..=rows`.
+///
+/// # Safety
+///
+/// All pointers must be valid host addresses for the elements the extents in `d`
+/// address, `E` the storage type of `out`, `a` and `b`.
+unsafe fn run_offsets<E: Element>(out: *mut u8, a: *const u8, b: *const u8, offsets: *const i32, d: GemmDims) {
+    unsafe {
+        let (out, a, b) = (out as *mut E, a as *const E, b as *const E);
+        let clamp = |v: i32, hi: usize| (v.max(0) as usize).min(hi);
+        for e in 0..d.experts {
+            let hi = clamp(*offsets.add(e + 1), d.rows);
+            let lo = clamp(*offsets.add(e), hi);
+            let w = b.add(e * d.n * d.k);
+            for p in lo..hi {
+                for c in 0..d.n {
+                    let mut acc = 0.0f32;
+                    for i in 0..d.k {
+                        acc += (*a.add(p * d.k + i)).to_f32() * (*w.add(c * d.k + i)).to_f32();
+                    }
+                    *out.add(p * d.n + c) = E::from_f32(acc);
                 }
             }
         }
@@ -499,7 +578,7 @@ mod tests {
 
     /// Contiguous form: every row assigned a real group, whole `[m, n]` compared.
     #[test]
-    fn grouped_gemm_contiguous_matches_reference() {
+    fn quant_grouped_gemm_contiguous_matches_reference() {
         const M: usize = 6;
         const G: usize = 2;
         let (akb, bkb, bnb) = (K / BLK, K / BLK, N / BLK);
@@ -537,7 +616,7 @@ mod tests {
     /// Masked form: only the first `masked_m[g]` rows of each group are written
     /// (output pre-zeroed) and compared.
     #[test]
-    fn grouped_gemm_masked_matches_reference() {
+    fn quant_grouped_gemm_masked_matches_reference() {
         const M: usize = 4;
         const G: usize = 2;
         let (akb, bkb, bnb) = (K / BLK, K / BLK, N / BLK);

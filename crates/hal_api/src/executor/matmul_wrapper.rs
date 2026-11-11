@@ -9,11 +9,20 @@ use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{TensorMut, TensorRef};
 use crate::trace::Operand;
 
+/// The operand that carries a form's grouping metadata, for the trace.
+fn grouping_operand(form: &GroupedForm<'_>) -> Operand {
+    match form {
+        GroupedForm::Contiguous { m_indices } => Operand { name: "m_indices", desc: m_indices.desc },
+        GroupedForm::Masked { masked_m, .. } => Operand { name: "masked_m", desc: masked_m.desc },
+        GroupedForm::Offsets { expert_offsets } => Operand { name: "expert_offsets", desc: expert_offsets.desc },
+    }
+}
+
 impl Executor {
     /// Forwards to
-    /// [`MatmulOps::grouped_gemm`](crate::ops::matmul::MatmulOps::grouped_gemm)
+    /// [`MatmulOps::quant_grouped_gemm`](crate::ops::matmul::MatmulOps::quant_grouped_gemm)
     /// on the bound stream, in the contiguous or masked form selected by `form`.
-    pub fn grouped_gemm(
+    pub fn quant_grouped_gemm(
         &self,
         out: TensorMut<'_>,
         a: QuantizedTensorRef<'_>,
@@ -23,26 +32,53 @@ impl Executor {
         // The op name and grouping operand are the only thing the form changes in
         // the trace; the rest of the payload is shared. Descriptors are `Copy`, so
         // the operands borrow nothing the launch closure needs.
-        let (op, grouping) = match &form {
-            GroupedForm::Contiguous { m_indices } => (
-                "grouped_gemm_contiguous",
-                Operand { name: "m_indices", desc: m_indices.desc },
-            ),
-            GroupedForm::Masked { masked_m, .. } => (
-                "grouped_gemm_masked",
-                Operand { name: "masked_m", desc: masked_m.desc },
-            ),
+        let op = match &form {
+            GroupedForm::Contiguous { .. } => "quant_grouped_gemm_contiguous",
+            GroupedForm::Masked { .. } => "quant_grouped_gemm_masked",
+            GroupedForm::Offsets { .. } => "quant_grouped_gemm",
         };
         let operands = [
             Operand { name: "out", desc: out.desc },
             Operand { name: "a", desc: a.packed.desc },
             Operand { name: "b", desc: b.packed.desc },
-            grouping,
+            grouping_operand(&form),
         ];
         self.intercept(op, &operands, || {
             self.kernels()
-                .grouped_gemm(out, a, b, form, &self.launch_ctx())
+                .quant_grouped_gemm(out, a, b, form, &self.launch_ctx())
         })
+    }
+
+    /// Forwards to
+    /// [`MatmulOps::grouped_gemm`](crate::ops::matmul::MatmulOps::grouped_gemm) on
+    /// the bound stream: the floating-point grouped GEMM over
+    /// [`GroupedForm::Offsets`], one launch for every group. `workspace` is the
+    /// op's scratch, sized by
+    /// [`grouped_gemm_workspace_size`](Executor::grouped_gemm_workspace_size).
+    pub fn grouped_gemm(
+        &self,
+        out: TensorMut<'_>,
+        a: TensorRef<'_>,
+        b: TensorRef<'_>,
+        form: GroupedForm<'_>,
+        workspace: Workspace<'_>,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "a", desc: a.desc },
+            Operand { name: "b", desc: b.desc },
+            grouping_operand(&form),
+        ];
+        self.intercept("grouped_gemm", &operands, || {
+            let lc = LaunchCtx { stream: &*self.stream, workspace };
+            self.kernels().grouped_gemm(out, a, b, form, &lc)
+        })
+    }
+
+    /// Scratch bytes [`grouped_gemm`](Executor::grouped_gemm) needs for `groups`
+    /// groups on the bound backend.
+    pub fn grouped_gemm_workspace_size(&self, groups: usize) -> usize {
+        self.kernels().grouped_gemm_workspace_size(groups)
     }
 
     /// Forwards to [`MatmulOps::quant_gemm`](crate::ops::matmul::MatmulOps::quant_gemm)

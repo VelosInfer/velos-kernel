@@ -126,11 +126,20 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool, ipc_memory: bo
         op_groups.push(OpGroup::LinearAttention);
         layout_requirements.push((OpGroup::LinearAttention, LayoutRequirement::Contiguous));
     }
+    if cfg!(all(feature = "velos_kernels", feature = "cutlass_moe")) {
+        // The MoE top-k, permutation and unpermute (`csrc/vllm_topk_softmax.cu`,
+        // `csrc/moe.cu`, the archive above) plus the CUTLASS grouped expert GEMM
+        // (`libcutlass_moe.a`) read and write contiguous rows.
+        op_groups.push(OpGroup::Moe);
+        layout_requirements.push((OpGroup::Moe, LayoutRequirement::Contiguous));
+    }
     if cfg!(feature = "cuda") {
         // The float `gemm` (cuBLAS) is available on any `cuda` build; the FP8
-        // `quant_gemm`/`grouped_gemm` need `deepgemm`, but that only adds *schemes*
-        // (below), not a second op group. K-major/contiguous operands either
-        // way — the engine copies to contiguous where a caller's layout differs.
+        // `quant_gemm`/`quant_grouped_gemm` need `deepgemm` and the 16-bit
+        // `grouped_gemm` needs `cutlass_moe`, but those only add *schemes*
+        // (below) or per-op `Unsupported` stubs, not a second op group.
+        // K-major/contiguous operands either way — the engine copies to
+        // contiguous where a caller's layout differs.
         op_groups.push(OpGroup::Matmul);
         layout_requirements.push((OpGroup::Matmul, LayoutRequirement::Contiguous));
     }

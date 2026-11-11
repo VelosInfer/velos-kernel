@@ -48,6 +48,7 @@ hal_api_cpu = { path = "crates/backends/cpu" }
 cuda = ["dep:hal_api_cuda", "hal_api_cuda/cuda"]
 flashinfer = ["dep:hal_api_cuda", "hal_api_cuda/flashinfer"]
 velos_kernels = ["dep:hal_api_cuda", "hal_api_cuda/velos_kernels"]
+cutlass_moe = ["dep:hal_api_cuda", "hal_api_cuda/cutlass_moe"]
 deepgemm = ["dep:hal_api_cuda", "hal_api_cuda/deepgemm"]
 nccl = ["dep:hal_api_cuda", "hal_api_cuda/nccl"]
 
