@@ -20,6 +20,7 @@ pub mod collective;
 pub mod elementwise;
 pub mod gated_delta;
 pub mod matmul;
+pub mod moe;
 pub mod norm;
 pub mod sampling;
 pub mod position;

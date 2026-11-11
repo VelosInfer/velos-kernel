@@ -209,7 +209,7 @@ fn validation_and_routing_reject_bad_launches() {
         ..a(&[M, K])
     };
     assert!(
-        exec.grouped_gemm(
+        exec.quant_grouped_gemm(
             out_view(),
             a_bad_dtype,
             b,
@@ -225,7 +225,7 @@ fn validation_and_routing_reject_bad_launches() {
     let mi200 = dev(&ctx, 200 * size_of::<i32>());
     let a200 = fp8(&a_pack, &a_scale, &[200, K], &[200, K], ACT_SCALE, device);
     assert!(
-        exec.grouped_gemm(
+        exec.quant_grouped_gemm(
             view_mut(&out200, desc(DType::Bf16, &[200, N]), device),
             a200,
             b,
@@ -241,7 +241,7 @@ fn validation_and_routing_reject_bad_launches() {
     //    returns None, surfaced as UnsupportedConfig, again before any FFI call.
     let b_unknown = fp8(&b_pack, &b_scale, &[G, 999, K], &[G, 999, K], WT_SCALE, device);
     assert!(
-        exec.grouped_gemm(
+        exec.quant_grouped_gemm(
             view_mut(&out, desc(DType::Bf16, &[M, 999]), device),
             a(&[M, K]),
             b_unknown,

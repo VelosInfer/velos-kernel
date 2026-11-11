@@ -64,6 +64,12 @@ flashinfer = ["cuda"]
 # offline-AOT / zero-toolkit-default rules as flashinfer.
 velos_kernels = ["cuda"]
 
+# Link the bf16/f16 MoE expert grouped GEMM: our port of vLLM's CUTLASS
+# `cutlass_moe_mm` (scripts/build_cutlass_moe.sh -> libcutlass_moe.a, compiled
+# against the third_party/cutlass submodule). Same offline-AOT model as
+# `flashinfer`; the `Moe` op group needs it together with `velos_kernels`.
+cutlass_moe = ["cuda"]
+
 # Link the DeepGEMM SM90 grouped FP8 GEMM kernels via our FFI wrapper. Same
 # offline-AOT model as `flashinfer`: scripts/build_deepgemm.sh drives DeepGEMM's
 # own JIT at build time to enumerate + compile the per-config kernel variants
@@ -82,7 +88,7 @@ nccl = ["cuda"]
 # see the engine's `backend-cuda`, which forwards here so the engine exposes a
 # single CUDA switch. Requires the prebuilt archives (scripts/build_*.sh) and,
 # for nccl, an NCCL install; see build.rs for where each is found.
-full = ["cuda", "flashinfer", "velos_kernels", "deepgemm", "nccl"]
+full = ["cuda", "flashinfer", "velos_kernels", "cutlass_moe", "deepgemm", "nccl"]
 
 # Plumbing smoke test — runs on a real GPU host, compiles anywhere with the
 # feature. Harmless (prints "no device") when no CUDA device is present.

@@ -22,11 +22,16 @@
 //!   `libvelos_kernels.a`).
 //! - [`deepgemm`] — SM90 grouped FP8 GEMM (`deepgemm` feature, offline-nvcc
 //!   `libdeepgemm_ffi.a` + generated routing table).
+//! - [`cutlass_moe`] — the bf16/f16 MoE expert grouped GEMM, a port of vLLM's
+//!   CUTLASS `cutlass_moe_mm` (`cutlass_moe` feature, offline-nvcc
+//!   `libcutlass_moe.a`).
 //! - [`nccl`] — NCCL collectives backing `all_reduce` (`nccl` feature, links
 //!   `libnccl.so.2`; plain C ABI, no offline nvcc step).
 
 #[cfg(feature = "cuda")]
 pub(crate) mod cublas;
+#[cfg(feature = "cutlass_moe")]
+pub(crate) mod cutlass_moe;
 #[cfg(feature = "deepgemm")]
 pub(crate) mod deepgemm;
 #[cfg(feature = "flashinfer")]

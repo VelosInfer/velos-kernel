@@ -78,6 +78,63 @@ unsafe extern "C" {
         dtype: i32,
         stream: *mut c_void,
     ) -> i32;
+
+    fn velos_vllm_topk_softmax_workspace_size(tokens: i32, experts: i32) -> usize;
+
+    fn velos_vllm_topk_softmax(
+        weights: *mut f32,
+        ids: *mut i32,
+        logits: *const c_void,
+        dtype: i32,
+        tokens: i32,
+        experts: i32,
+        k: i32,
+        renormalize: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_moe_permute(
+        ids: *const i32,
+        offsets: *mut i32,
+        row_tokens: *mut i32,
+        row_experts: *mut i32,
+        slot_rows: *mut i32,
+        tokens: i32,
+        k: i32,
+        experts: i32,
+        align: i32,
+        rows: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_moe_gather(
+        x: *const c_void,
+        row_tokens: *const i32,
+        out: *mut c_void,
+        rows: i32,
+        tokens: i32,
+        row_bytes: usize,
+        vec: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_moe_unpermute(
+        expert_out: *const c_void,
+        weights: *const f32,
+        slot_rows: *const i32,
+        shared: *const c_void,
+        gate: *const c_void,
+        out: *mut c_void,
+        tokens: i32,
+        k: i32,
+        hidden: i32,
+        rows: i32,
+        vec: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Absolute device address behind a [`DevicePtr`]. Valid because this backend
@@ -304,4 +361,178 @@ pub(crate) fn quantize_fp8(
         )
     };
     check_ffi(op, src_dtype, status)
+}
+
+// ── mixture of experts (`csrc/moe.cu`) ──────────────────────────────────────
+//
+// These shims return `-1` for a dtype they have no instantiation for and `-2`
+// for an expert count, top-k or tile outside their compiled limits; the
+// operands themselves are validated by the caller (`ops/moe.rs`).
+
+/// Maps a MoE shim status onto a [`KernelError`].
+fn check_moe(op: &'static str, dtype: DType, status: i32) -> Result<()> {
+    match status {
+        0 => Ok(()),
+        -1 => Err(KernelError::UnsupportedConfig { op, detail: format!("{dtype:?} has no {op} instantiation") }),
+        -2 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: "expert count, top-k or tile outside the compiled limits".into(),
+        }),
+        code => Err(KernelError::Driver { op, code: code as i64, message: "cuda kernel returned a non-zero cudaError_t".into() }),
+    }
+}
+
+/// Dtype selector for the MoE shims (`-1`, the unknown-dtype sentinel, for a
+/// dtype with no code).
+fn moe_dtype(dtype: DType) -> i32 {
+    dtype_code(dtype).unwrap_or(-1)
+}
+
+/// Scratch bytes vLLM's top-k needs for `tokens × experts` logits (0 when its
+/// fused warp kernel covers `experts`).
+pub(crate) fn moe_topk_softmax_workspace_size(tokens: usize, experts: usize) -> usize {
+    // SAFETY: a pure size query, no device access.
+    unsafe { velos_vllm_topk_softmax_workspace_size(tokens as i32, experts as i32) }
+}
+
+/// Enqueues vLLM's router top-k over `[tokens, experts]` logits of `dtype` into
+/// `[tokens, k]` f32 weights and i32 ids; `workspace` as sized above.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel input")]
+pub(crate) fn moe_topk_softmax(
+    op: &'static str,
+    weights: DevicePtr,
+    ids: DevicePtr,
+    logits: DevicePtr,
+    dtype: DType,
+    (tokens, experts, k): (usize, usize, usize),
+    renormalize: bool,
+    workspace: (DevicePtr, usize),
+    stream: sys::CUstream,
+) -> Result<()> {
+    let status = unsafe {
+        velos_vllm_topk_softmax(
+            addr(weights) as *mut f32,
+            addr(ids) as *mut i32,
+            addr(logits) as *const c_void,
+            moe_dtype(dtype),
+            tokens as i32,
+            experts as i32,
+            k as i32,
+            renormalize as i32,
+            addr(workspace.0) as *mut c_void,
+            workspace.1,
+            stream as *mut c_void,
+        )
+    };
+    check_moe(op, dtype, status)
+}
+
+/// Device pointers of one slot permutation.
+pub(crate) struct MoePermutePtrs {
+    pub(crate) ids: DevicePtr,
+    pub(crate) offsets: DevicePtr,
+    pub(crate) row_tokens: DevicePtr,
+    pub(crate) row_experts: Option<DevicePtr>,
+    pub(crate) slot_rows: DevicePtr,
+}
+
+/// Enqueues the slot permutation of `[tokens, k]` expert ids over `experts`
+/// into `rows` rows with `align`-aligned segments.
+pub(crate) fn moe_permute(
+    op: &'static str,
+    p: &MoePermutePtrs,
+    (tokens, k, experts, rows): (usize, usize, usize, usize),
+    align: usize,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let status = unsafe {
+        velos_moe_permute(
+            addr(p.ids) as *const i32,
+            addr(p.offsets) as *mut i32,
+            addr(p.row_tokens) as *mut i32,
+            p.row_experts.map_or(core::ptr::null_mut(), |r| addr(r) as *mut i32),
+            addr(p.slot_rows) as *mut i32,
+            tokens as i32,
+            k as i32,
+            experts as i32,
+            align as i32,
+            rows as i32,
+            stream as *mut c_void,
+        )
+    };
+    check_moe(op, DType::I32, status)
+}
+
+/// Enqueues the gather of `row_bytes`-wide rows from `[tokens]` rows of `x` into
+/// `rows` permuted rows of `out`; `vec` selects the 16-byte path.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel input")]
+pub(crate) fn moe_gather(
+    op: &'static str,
+    out: DevicePtr,
+    x: DevicePtr,
+    row_tokens: DevicePtr,
+    (rows, tokens): (usize, usize),
+    row_bytes: usize,
+    vec: bool,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let status = unsafe {
+        velos_moe_gather(
+            addr(x) as *const c_void,
+            addr(row_tokens) as *const i32,
+            addr(out) as *mut c_void,
+            rows as i32,
+            tokens as i32,
+            row_bytes,
+            vec as i32,
+            stream as *mut c_void,
+        )
+    };
+    check_moe(op, DType::U8, status)
+}
+
+/// Device pointers of one unpermute.
+pub(crate) struct MoeUnpermutePtrs {
+    pub(crate) out: DevicePtr,
+    pub(crate) expert_out: DevicePtr,
+    pub(crate) weights: DevicePtr,
+    pub(crate) slot_rows: DevicePtr,
+    pub(crate) shared: Option<DevicePtr>,
+    pub(crate) gate: Option<DevicePtr>,
+}
+
+/// Enqueues the unpermute of `[tokens, k]` slots over `[rows, hidden]` expert
+/// outputs; `vec` selects the 16-byte path.
+pub(crate) fn moe_unpermute(
+    op: &'static str,
+    p: &MoeUnpermutePtrs,
+    (tokens, k, hidden, rows): (usize, usize, usize, usize),
+    vec: bool,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let opt = |q: Option<DevicePtr>| q.map_or(core::ptr::null(), |q| addr(q) as *const c_void);
+    let status = unsafe {
+        velos_moe_unpermute(
+            addr(p.expert_out) as *const c_void,
+            addr(p.weights) as *const f32,
+            addr(p.slot_rows) as *const i32,
+            opt(p.shared),
+            opt(p.gate),
+            addr(p.out) as *mut c_void,
+            tokens as i32,
+            k as i32,
+            hidden as i32,
+            rows as i32,
+            vec as i32,
+            moe_dtype(dtype),
+            stream as *mut c_void,
+        )
+    };
+    check_moe(op, dtype, status)
+}
+
+/// Whether `p` meets the 16-byte alignment the vectorised MoE paths load at.
+pub(crate) fn aligned16(p: DevicePtr) -> bool {
+    addr(p) % 16 == 0
 }

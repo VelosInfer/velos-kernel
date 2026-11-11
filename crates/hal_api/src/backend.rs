@@ -154,6 +154,7 @@ pub trait Kernels:
     + crate::ops::quant::QuantOps
     + crate::ops::gated_delta::GatedDeltaOps
     + crate::ops::sampling::SamplingOps
+    + crate::ops::moe::MoeOps
     + Send
     + Sync
 {

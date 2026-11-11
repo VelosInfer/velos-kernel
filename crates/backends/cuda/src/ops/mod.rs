@@ -10,6 +10,7 @@ mod collective;
 mod elementwise;
 mod gated_delta;
 mod matmul;
+mod moe;
 mod norm;
 mod sampling;
 mod position;

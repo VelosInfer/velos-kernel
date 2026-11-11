@@ -87,6 +87,7 @@ fn capabilities() -> Capabilities {
             OpGroup::Transform,
             OpGroup::Quant,
             OpGroup::LinearAttention,
+            OpGroup::Moe,
         ],
         // Inline execution: no concurrency features. `virtual_memory` and
         // `ipc_memory` are the ones this backend does offer, both with nothing
@@ -113,6 +114,7 @@ fn capabilities() -> Capabilities {
             // `materialize`d first (same division of labour as every non-Transform group).
             (OpGroup::Quant, LayoutRequirement::Contiguous),
             (OpGroup::LinearAttention, LayoutRequirement::Contiguous),
+            (OpGroup::Moe, LayoutRequirement::Contiguous),
         ],
     }
 }
