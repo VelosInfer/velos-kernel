@@ -627,9 +627,10 @@ fn transform_replay_matches_eager() {
 // ── CUDA leg ────────────────────────────────────────────────────────────────
 //
 // The same primitive on real stream capture. Built with the `cuda` feature and
-// skipped when no device is visible. Driven by stream copies only, which need
-// no kernel archive; per-op consistency on CUDA belongs to each op's own test
-// once that op is known to be capturable.
+// skipped when no device is visible. The primitive itself is driven by stream
+// copies only, which need no kernel archive; the per-group consistency and
+// piecewise checks below additionally need `velos_kernels` (elementwise,
+// transform) and `flashinfer` (norm).
 
 #[cfg(feature = "cuda")]
 mod cuda {
@@ -840,5 +841,130 @@ mod cuda {
         let r = cap.end_capture(&*main);
         assert!(matches!(r, Err(KernelError::CaptureInvalidated { .. })), "{:?}", r.err());
         assert_eq!(main.capture_status().unwrap(), CaptureStatus::Idle);
+    }
+
+    /// [`check_replay_matches_eager`] after one eager warm-up, so lazy module
+    /// loading and kernel attribute setup happen outside the capture (§6).
+    #[cfg(all(feature = "velos_kernels", feature = "flashinfer"))]
+    fn warm_then_check(
+        label: &str,
+        arena: &mut Arena,
+        exec: &Executor,
+        stream: &dyn Stream,
+        inputs: &[(DevicePtr, usize)],
+        out: (DevicePtr, usize),
+        launch: &dyn Fn(&Executor) -> Result<()>,
+    ) {
+        launch(exec).unwrap();
+        stream.synchronize().unwrap();
+        check_replay_matches_eager(label, arena, exec, stream, inputs, out, launch);
+    }
+
+    /// Every CUDA op group the capability table marks capturable (other than
+    /// Matmul, above) replays bit-identically to an eager run.
+    #[test]
+    #[cfg(all(feature = "velos_kernels", feature = "flashinfer"))]
+    fn cuda_op_groups_replay_matches_eager() {
+        let ctx = ctx_or_skip!();
+        let stream = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
+        let mut arena = Arena::new(&ctx);
+
+        // Elementwise. An odd length exercises both the vector body and the
+        // scalar tail, which are separate launches.
+        let n = 4096 + 3;
+        let d = f32_desc(&[n]);
+        let (a, b, out) = (arena.device(n), arena.device(n), arena.device(n));
+        warm_then_check("add", &mut arena, &exec, &*stream, &[(a, n), (b, n)], (out, n), &|ex| {
+            ex.add(view_mut(out, d, &ctx), view(a, d, &ctx), view(b, d, &ctx)).map(drop)
+        });
+        warm_then_check("sigmoid_and_mul", &mut arena, &exec, &*stream, &[(a, n), (b, n)], (out, n), &|ex| {
+            ex.sigmoid_and_mul(view_mut(out, d, &ctx), view(a, d, &ctx), view(b, d, &ctx)).map(drop)
+        });
+        let (rows, hidden) = (8, 256);
+        let (gate_up, act) = (arena.device(rows * 2 * hidden), arena.device(rows * hidden));
+        let inputs = [(gate_up, rows * 2 * hidden)];
+        warm_then_check("silu_and_mul", &mut arena, &exec, &*stream, &inputs, (act, rows * hidden), &|ex| {
+            ex.silu_and_mul(view_mut(act, f32_desc(&[rows, hidden]), &ctx), view(gate_up, f32_desc(&[rows, 2 * hidden]), &ctx))
+                .map(drop)
+        });
+
+        // Norm.
+        let (xd, wd) = (f32_desc(&[rows, hidden]), f32_desc(&[hidden]));
+        let (x, w, normed) = (arena.device(rows * hidden), arena.device(hidden), arena.device(rows * hidden));
+        let inputs = [(x, rows * hidden), (w, hidden)];
+        warm_then_check("rms_norm", &mut arena, &exec, &*stream, &inputs, (normed, rows * hidden), &|ex| {
+            ex.rms_norm(view_mut(normed, xd, &ctx), view(x, xd, &ctx), view(w, wd, &ctx), 1e-6).map(drop)
+        });
+        warm_then_check("gemma_rms_norm", &mut arena, &exec, &*stream, &inputs, (normed, rows * hidden), &|ex| {
+            ex.gemma_rms_norm(view_mut(normed, xd, &ctx), view(x, xd, &ctx), view(w, wd, &ctx), 1e-6).map(drop)
+        });
+
+        // Transform: a transposed (strided) view repacked to contiguous.
+        let (r, c) = (37, 64);
+        let (src, packed) = (arena.device(r * c), arena.device(r * c));
+        let mut strides = Strides { rank: 2, strides: [0; MAX_RANK] };
+        strides.strides[..2].copy_from_slice(&[1, r as isize]);
+        let src_desc = TensorDesc { dtype: DType::F32, shape: shape(&[c, r]), layout: Layout::Strided(strides) };
+        warm_then_check("materialize", &mut arena, &exec, &*stream, &[(src, r * c)], (packed, r * c), &|ex| {
+            ex.materialize(view_mut(packed, f32_desc(&[c, r]), &ctx), view(src, src_desc, &ctx)).map(drop)
+        });
+    }
+
+    /// PIECEWISE on real capture: two segment graphs around an eager op match
+    /// running everything eagerly, also when replayed on a stream other than
+    /// the one they were captured on.
+    #[test]
+    #[cfg(all(feature = "velos_kernels", feature = "flashinfer"))]
+    fn cuda_piecewise_segments_match_eager_on_any_stream() {
+        let ctx = ctx_or_skip!();
+        let stream = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let other = ctx.create_stream(StreamPriority::Normal).unwrap();
+        let exec = Executor::new(Arc::clone(&ctx), Arc::clone(&stream));
+        let exec_other = Executor::new(Arc::clone(&ctx), Arc::clone(&other));
+        let mut arena = Arena::new(&ctx);
+        let (rows, hidden) = (16, 512);
+        let n = rows * hidden;
+        let (d, wd) = (f32_desc(&[rows, hidden]), f32_desc(&[hidden]));
+        let x = arena.device_with(&*stream, &values(n, 0));
+        let y = arena.device_with(&*stream, &values(n, 100));
+        let w = arena.device_with(&*stream, &values(hidden, 200));
+        let (t, u, out) = (arena.device(n), arena.device(n), arena.device(n));
+
+        // seg1: t = x + y | eager: u = sigmoid(t) * x | seg2: out = rms_norm(u, w)
+        let seg1 = |ex: &Executor| ex.add(view_mut(t, d, &ctx), view(x, d, &ctx), view(y, d, &ctx)).map(drop);
+        let middle = |ex: &Executor| {
+            ex.sigmoid_and_mul(view_mut(u, d, &ctx), view(t, d, &ctx), view(x, d, &ctx)).map(drop)
+        };
+        let seg2 = |ex: &Executor| {
+            ex.rms_norm(view_mut(out, d, &ctx), view(u, d, &ctx), view(w, wd, &ctx), 1e-6).map(drop)
+        };
+        let eager = |ex: &Executor| {
+            seg1(ex)?;
+            middle(ex)?;
+            seg2(ex)
+        };
+
+        eager(&exec).unwrap(); // warm-up
+        stream.synchronize().unwrap();
+        let g1 = exec.capture(opts(), seg1).unwrap();
+        let g2 = exec.capture(opts(), seg2).unwrap();
+
+        for (step, (ex, s)) in [(&exec, &stream), (&exec_other, &other), (&exec, &stream)].into_iter().enumerate() {
+            arena.write(&*stream, x, &values(n, 1000 * (step + 1)));
+            eager(&exec).unwrap();
+            let want = arena.read(&*stream, out, n);
+
+            arena.write(&*stream, out, &vec![0.0; n]);
+            // SAFETY: all recorded buffers live in `arena`.
+            unsafe {
+                ex.launch_graph(&*g1).unwrap();
+                middle(ex).unwrap();
+                ex.launch_graph(&*g2).unwrap();
+            }
+            s.synchronize().unwrap();
+            let got = arena.read(&*stream, out, n);
+            assert_bits_eq(&format!("step {step}"), &got, &want);
+        }
     }
 }
