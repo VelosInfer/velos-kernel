@@ -323,6 +323,9 @@ fn detach_form(form: GroupedForm<'_>) -> GroupedForm<'static> {
         GroupedForm::Masked { masked_m, expected_m } => {
             GroupedForm::Masked { masked_m: detach(masked_m), expected_m }
         }
+        GroupedForm::Offsets { expert_offsets } => {
+            GroupedForm::Offsets { expert_offsets: detach(expert_offsets) }
+        }
     }
 }
 

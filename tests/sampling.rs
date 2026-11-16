@@ -5,6 +5,7 @@
 use hal_api::memory::{Allocation, MemoryKind};
 use hal_api::ops::sampling::*;
 use hal_api::shape::{Layout, Shape, MAX_RANK};
+use hal_api::stream::CaptureOptions;
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 use hal_api::{DType, DeviceContext, Executor, KernelBackend, KernelError, Result, Workspace};
 use std::{cell::RefCell, marker::PhantomData, sync::Arc};
@@ -664,15 +665,17 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
             continue;
         };
         let stream = &**h.ctx.default_stream();
-        capture.begin_capture(stream).unwrap();
+        capture.begin_capture(stream, CaptureOptions::default()).unwrap();
         if let Err(e) = h.exec.sample(args(), ws) {
             capture.abort_capture(stream).unwrap();
             panic!("sampling capture failed: {e}");
         }
         let graph = capture.end_capture(stream).unwrap();
-        graph.launch(stream).unwrap();
+        // SAFETY: the recorded addresses are this harness's live allocations.
+        unsafe { graph.launch(stream) }.unwrap();
         assert_eq!(eager, h.read::<i32>(output_ptr, n));
-        graph.launch(stream).unwrap();
+        // SAFETY: same addresses, still live.
+        unsafe { graph.launch(stream) }.unwrap();
         assert_eq!(eager, h.read::<i32>(output_ptr, n));
         let stage = h.alloc(8, MemoryKind::HostPinned);
         // SAFETY: live 8-byte pinned allocation, aligned to 256 bytes.
@@ -680,7 +683,8 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
             *(stage.base as *mut u64) = 18;
         }
         stream.copy_h2d(offset.ptr, stage, 8).unwrap();
-        graph.launch(stream).unwrap();
+        // SAFETY: same addresses, still live.
+        unsafe { graph.launch(stream) }.unwrap();
         assert_ne!(eager, h.read::<i32>(output_ptr, n));
     }
 }

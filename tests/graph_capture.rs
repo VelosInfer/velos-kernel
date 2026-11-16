@@ -26,7 +26,7 @@ use hal_api::Executor;
 use hal_api::backend::{DeviceContext, KernelBackend};
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
-use hal_api::memory::{Allocation, MemoryKind};
+use hal_api::memory::{Allocation, MemoryKind, Workspace};
 use hal_api::shape::{Layout, MAX_RANK, Shape, Strides};
 use hal_api::stream::{CaptureOptions, CaptureStatus, ExecutableGraph, GraphCapture, Stream};
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
@@ -143,6 +143,12 @@ fn executor(ctx: &Arc<dyn DeviceContext>) -> Executor {
 
 fn opts() -> CaptureOptions {
     CaptureOptions::default()
+}
+
+/// The zero-sized scratch most ops want; `gemm` in particular keeps its own
+/// per-stream cuBLAS workspace, so it takes nothing from the caller.
+fn no_workspace() -> Workspace<'static> {
+    Workspace { ptr: DevicePtr { base: 0, byte_offset: 0 }, size: 0, lifetime: PhantomData }
 }
 
 /// Replays `graph` on `exec`'s stream and waits for it.
@@ -594,6 +600,7 @@ fn matmul_replay_matches_eager() {
             view_mut(out, f32_desc(&[m, n]), &ctx),
             view(a, f32_desc(&[m, k]), &ctx),
             view(b, f32_desc(&[n, k]), &ctx),
+            no_workspace(),
         )
         .map(drop)
     });
@@ -769,8 +776,13 @@ mod cuda {
         };
         let (a, b, out) = (arena.device(half_len(m * k)), arena.device(half_len(n * k)), arena.device(half_len(m * n)));
         let launch = |ex: &Executor| {
-            ex.gemm(view_mut(out, bf(&[m, n]), &ctx), view(a, bf(&[m, k]), &ctx), view(b, bf(&[n, k]), &ctx))
-                .map(drop)
+            ex.gemm(
+                view_mut(out, bf(&[m, n]), &ctx),
+                view(a, bf(&[m, k]), &ctx),
+                view(b, bf(&[n, k]), &ctx),
+                no_workspace(),
+            )
+            .map(drop)
         };
 
         // No handle on this stream yet: the capture refuses, and survives.
