@@ -2,12 +2,13 @@
 # Builds all Velos hand-written CUDA kernels into one cached static library.
 #
 # These are OUR kernels (`csrc/velos_kernels.cu`, `csrc/gated_delta.cu`,
-# `csrc/gdn_aux.cu`, `csrc/moe.cu`) plus the vLLM router top-k port
-# (`csrc/vllm_topk_softmax.cu`), not a vendored library, so unlike
-# build_flashinfer.sh / build_deepgemm.sh this needs NO submodules and NO
-# third-party include tree: just the CUDA toolkit. It is therefore a
-# seconds-long compile, kept in its own archive so it stays independent of the
-# (multi-minute) flashinfer build.
+# `csrc/gated_delta_chunk.cu`, `csrc/gated_delta_scan_sm90.cu`, `csrc/gdn_aux.cu`,
+# `csrc/moe.cu`) plus the vLLM router top-k port (`csrc/vllm_topk_softmax.cu`), not
+# a vendored library, so unlike build_flashinfer.sh / build_deepgemm.sh this builds
+# no submodule: it needs the CUDA toolkit and, for the WGMMA scan only, the CUTLASS/
+# CuTe headers of `third_party/cutlass` (header-only). It is a short compile, kept
+# in its own archive so it stays independent of the (multi-minute) flashinfer
+# build. Everything is built for sm_90a, which the WGMMA kernel needs.
 #
 # Two paths, like the other build scripts:
 #   * no artifact / stale       -> compile, then cache it
@@ -35,10 +36,16 @@ STAMP="$OUT_DIR/stamp.velos_kernels.txt"
 SOURCES=(
   "$CSRC_DIR/velos_kernels.cu"
   "$CSRC_DIR/gated_delta.cu"
+  "$CSRC_DIR/gated_delta_chunk.cu"
+  "$CSRC_DIR/gated_delta_scan_sm90.cu"
   "$CSRC_DIR/gdn_aux.cu"
   "$CSRC_DIR/moe.cu"
   "$CSRC_DIR/vllm_topk_softmax.cu"
 )
+if [ ! -f "$REPO_ROOT/third_party/cutlass/include/cute/tensor.hpp" ]; then
+  echo "!! third_party/cutlass is missing (git submodule update --init third_party/cutlass)" >&2
+  exit 1
+fi
 for src in "${SOURCES[@]}"; do
   if [ ! -f "$src" ]; then
     echo "!! custom CUDA source not found: $src" >&2
@@ -74,7 +81,8 @@ OBJS=()
 for src in "${SOURCES[@]}"; do
   obj="$OUT_DIR/$(basename "${src%.cu}").o"
   nvcc -std=c++17 -O3 \
-    -gencode "arch=compute_${SM},code=sm_${SM}" \
+    -gencode "arch=compute_${SM}a,code=sm_${SM}a" \
+    -I "$REPO_ROOT/third_party/cutlass/include" \
     --expt-relaxed-constexpr --expt-extended-lambda \
     -lineinfo \
     -Xcompiler -fPIC \

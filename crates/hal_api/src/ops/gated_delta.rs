@@ -80,6 +80,7 @@
 //! - [`GatedDeltaOps::gdn_gating`]: forms prefill's `g` / `beta` from the raw
 //!   projections — the same formulas decode applies in-kernel.
 
+use crate::dtype::DType;
 use crate::error::Result;
 use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{DevicePtr, TensorMut, TensorRef};
@@ -301,6 +302,11 @@ pub trait GatedDeltaOps {
     /// slot's current contents; otherwise it starts from zero. Enqueues on
     /// `lc.stream` and returns once submitted; argument-validation errors are
     /// reported eagerly.
+    ///
+    /// Scratch for the intermediates of the chunk-parallel path comes from
+    /// `lc.workspace`, at least
+    /// [`gated_delta_prefill_workspace_size`](GatedDeltaOps::gated_delta_prefill_workspace_size)
+    /// bytes; a smaller one makes the backend use its serial scan instead.
     fn gated_delta_prefill(
         &self,
         shape: &GatedDeltaShape,
@@ -310,6 +316,20 @@ pub trait GatedDeltaOps {
         opts: &GatedDeltaPrefillOpts,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+
+    /// Bytes of `lc.workspace` that [`gated_delta_prefill`](GatedDeltaOps::gated_delta_prefill)
+    /// can use for a launch of up to `total_tokens` token rows of operands in
+    /// `dtype`. It depends only on those, never on how the rows split into
+    /// sequences, so a sizing pass at the largest batch covers every smaller one.
+    fn gated_delta_prefill_workspace_size(
+        &self,
+        shape: &GatedDeltaShape,
+        dtype: DType,
+        total_tokens: usize,
+    ) -> usize {
+        let _ = (shape, dtype, total_tokens);
+        0
+    }
 
     /// Advances one token per batch row, updating the pooled state in place and
     /// writing one output row each.

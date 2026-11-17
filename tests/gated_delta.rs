@@ -33,7 +33,7 @@ use hal_api::device::{DeviceId, DeviceKind, OpGroup};
 use hal_api::dtype::DType;
 use hal_api::element::{Element, bf16, f16};
 use hal_api::error::{KernelError, Result};
-use hal_api::memory::{Allocation, MemoryKind};
+use hal_api::memory::{Allocation, MemoryKind, Workspace};
 use hal_api::ops::gated_delta::{
     GatedDeltaDecodeData, GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged,
     GatedDeltaShape, GatedDeltaState,
@@ -642,9 +642,12 @@ fn run_prefill_at(
     let mut opts = GatedDeltaPrefillOpts::default();
     opts.use_initial_state = spec.use_initial_state;
 
+    let ws_bytes = env.exec.gated_delta_prefill_workspace_size(&spec.shape, dtype, t);
+    let ws_ptr = arena.alloc(ws_bytes, MemoryKind::Device)?;
+    let workspace = Workspace { ptr: ws_ptr, size: ws_bytes, lifetime: PhantomData };
     let info = env
         .exec
-        .gated_delta_prefill(&spec.shape, &ragged, &data, state, &opts)?;
+        .gated_delta_prefill(&spec.shape, &ragged, &data, state, &opts, workspace)?;
 
     Ok(PrefillOut {
         out: arena.download(stream, out, t * hv * vd, dtype)?,
@@ -964,8 +967,9 @@ fn run_prefill_then_decode(
 
 // ── cases: correctness ──────────────────────────────────────────────────────
 
-/// Two ragged sequences with shuffled slots. Compare CUDA output and the whole
-/// state pool to CpuBackend, including a slot that no sequence references.
+/// Two ragged sequences with shuffled slots, on the CPU oracle: a slot that no
+/// sequence references must stay untouched. (The CUDA prefill covers bf16 with
+/// 128-wide heads; its comparisons are in `cuda_equivalence`.)
 #[test]
 fn prefill_two_ragged_sequences() -> Result<()> {
     let cpu = Env::new()?;
@@ -975,13 +979,10 @@ fn prefill_two_ragged_sequences() -> Result<()> {
     assert_eq!(want.info.variant, Some("scalar_f32"));
     let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
     assert_eq!(&want.pool[2 * slab..], &spec.pool_init[2 * slab..]);
-    #[cfg(feature = "velos_kernels")]
-    cuda_equivalence::compare_prefill_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
     Ok(())
 }
 
 /// A chunked scan and a single scan must produce the same outputs and state.
-/// With CUDA enabled, compare its chunked run to CpuBackend's chunked run too.
 #[test]
 fn prefill_chunked_continuation() -> Result<()> {
     let cpu = Env::new()?;
@@ -1001,14 +1002,6 @@ fn prefill_chunked_continuation() -> Result<()> {
         &single.pool,
         TOL_F32,
     );
-    #[cfg(feature = "velos_kernels")]
-    {
-        let cuda = Env::with(hal_api_cuda::CudaBackend)?;
-        let mut arena = Arena::new(&cuda.ctx);
-        let got = run_chunked_prefill(&cuda, &mut arena, &whole)?;
-        assert_close("cuda vs cpu chunked output", &got.out, &want.out, TOL_F32);
-        assert_close("cuda vs cpu chunked state", &got.pool, &want.pool, TOL_F32);
-    }
     Ok(())
 }
 
@@ -1030,7 +1023,6 @@ fn decode_updates_state_in_place() -> Result<()> {
 }
 
 /// Prefill followed by decode must match a single scan over the same tokens.
-/// CUDA uses its own persistent pool and is compared to the CPU backend chain.
 #[test]
 fn prefill_then_decode_matches_single_pass() -> Result<()> {
     let cpu = Env::new()?;
@@ -1050,24 +1042,6 @@ fn prefill_then_decode_matches_single_pass() -> Result<()> {
         &single.pool,
         TOL_F32,
     );
-    #[cfg(feature = "velos_kernels")]
-    {
-        let cuda = Env::with(hal_api_cuda::CudaBackend)?;
-        let mut arena = Arena::new(&cuda.ctx);
-        let got = run_prefill_then_decode(&cuda, &mut arena, &whole)?;
-        assert_close(
-            "cuda vs cpu prefill/decode output",
-            &got.out,
-            &want.out,
-            TOL_F32,
-        );
-        assert_close(
-            "cuda vs cpu prefill/decode state",
-            &got.pool,
-            &want.pool,
-            TOL_F32,
-        );
-    }
     Ok(())
 }
 
@@ -1085,8 +1059,6 @@ fn dtype_variants_match_backends() -> Result<()> {
             Some(variant_of(dtype)),
             "prefill {dtype:?}"
         );
-        #[cfg(feature = "velos_kernels")]
-        cuda_equivalence::compare_prefill_to_cpu(&spec, &want, tol_of(dtype), tol_of(dtype))?;
 
         let spec = DecodeSpec::new(GVA, vec![0, 1], 2).rounded(dtype);
         let want = run_decode(&cpu, &mut arena, &spec)?;
@@ -1182,27 +1154,6 @@ fn degenerate_batches_do_not_panic() -> Result<()> {
         &nonempty.out,
         TOL_F32,
     );
-    #[cfg(feature = "velos_kernels")]
-    {
-        let cuda = Env::with(hal_api_cuda::CudaBackend)?;
-        let mut arena = Arena::new(&cuda.ctx);
-        let got = run_prefill(&cuda, &mut arena, &spec)?;
-        assert_close(
-            "cuda vs cpu empty-sequence output",
-            &got.out,
-            &want.out,
-            TOL_F32,
-        );
-        // Resetting the empty sequence's slot is outside the contract. Only the
-        // nonempty sequence's state must agree across backends.
-        let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
-        assert_close(
-            "cuda vs cpu nonempty state",
-            &got.pool[..slab],
-            &want.pool[..slab],
-            TOL_F32,
-        );
-    }
     let spec = DecodeSpec::new(GVA, Vec::new(), 1);
     let want = run_decode(&cpu, &mut arena, &spec)?;
     assert!(want.out.is_empty());
@@ -1729,51 +1680,116 @@ mod cuda_equivalence {
         Ok(got)
     }
 
-    fn check_prefill(spec: &PrefillSpec, tol: f32) {
+    /// The CUDA prefill is the chunk-parallel kernel for every length: bf16 with
+    /// 128-wide keys and values. `k` is scaled to roughly unit norm, the regime the
+    /// delta rule is stable in, so the comparison is about the kernel and not about
+    /// error amplification.
+    fn wide_spec(shape: GatedDeltaShape, cu: Vec<i32>, slots: Vec<i32>, pool: u32) -> PrefillSpec {
+        let mut spec = PrefillSpec::new(shape, cu, slots, pool);
+        for x in spec.k.iter_mut() {
+            *x *= 0.3;
+        }
+        spec.rounded(DType::Bf16)
+    }
+
+    const WIDE_GVA: GatedDeltaShape = GatedDeltaShape {
+        num_q_heads: 2,
+        num_k_heads: 2,
+        num_v_heads: 4,
+        head_k_dim: 128,
+        head_v_dim: 128,
+    };
+    const WIDE_GQA: GatedDeltaShape = GatedDeltaShape {
+        num_q_heads: 4,
+        num_k_heads: 2,
+        num_v_heads: 2,
+        head_k_dim: 128,
+        head_v_dim: 128,
+    };
+
+    /// Every sequence length that matters to a 64-token chunk in one launch: single
+    /// tokens, short runs, one short of / exactly / one past a chunk edge, and
+    /// several chunks with a partial last one; pool slots out of order; both head
+    /// groupings; with and without a carried state.
+    #[test]
+    fn prefill_matches_cpu_across_lengths() {
+        let lens = [1, 2, 5, 31, 32, 33, 64, 65, 150];
+        let mut cu = vec![0i32];
+        for l in lens {
+            cu.push(cu.last().unwrap() + l);
+        }
+        let slots = vec![4, 7, 0, 8, 2, 5, 1, 6, 3];
+        for shape in [WIDE_GVA, WIDE_GQA] {
+            for use_initial_state in [false, true] {
+                let mut spec = wide_spec(shape, cu.clone(), slots.clone(), 10);
+                spec.use_initial_state = use_initial_state;
+                let cpu = Env::new().expect("cpu backend");
+                let mut arena = Arena::new(&cpu.ctx);
+                let want = run_prefill(&cpu, &mut arena, &spec).expect("cpu prefill");
+                let scale = want.out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(scale > 0.2, "outputs too small for the tolerance to mean anything: {scale}");
+                let got = compare_prefill_to_cpu(&spec, &want, 2e-2, 2e-2).expect("cuda prefill");
+                assert_eq!(got.info.variant, Some("chunked_bf16"));
+            }
+        }
+    }
+
+    /// A scan seeded from the slot's existing state: a prompt split over two
+    /// launches, the second picking up the state the first left.
+    #[test]
+    fn prefill_chunked_continuation_matches_cpu() {
+        let whole = wide_spec(WIDE_GVA, vec![0, 150], vec![0], 1);
         let cpu = Env::new().expect("cpu backend");
         let mut arena = Arena::new(&cpu.ctx);
-        let want = run_prefill(&cpu, &mut arena, spec).expect("cpu prefill");
-        compare_prefill_to_cpu(spec, &want, tol, tol).expect("cuda prefill");
+        let want = run_chunked_prefill(&cpu, &mut arena, &whole).expect("cpu chunked");
+        let cuda = Env::with(CudaBackend).expect("cuda backend");
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_chunked_prefill(&cuda, &mut arena, &whole).expect("cuda chunked");
+        assert_close("cuda vs cpu chunked output", &got.out, &want.out, 2e-2);
+        assert_close("cuda vs cpu chunked state", &got.pool, &want.pool, 2e-2);
     }
 
-    /// Two ragged sequences scanned from zero — the ordinary prompt path, and the
-    /// one where the per-sequence boundaries the kernel walks are load-bearing.
+    /// Prefill of the first half, then one decode step per remaining token on the
+    /// same pool, against the same chain on the CPU backend.
     #[test]
-    fn prefill_matches_cpu_two_ragged_sequences() {
-        for dtype in DTYPES {
-            let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![1, 0], 2).rounded(dtype);
-            check_prefill(&spec, tol_of(dtype));
-        }
+    fn prefill_then_decode_matches_cpu() {
+        let whole = wide_spec(WIDE_GVA, vec![0, 70], vec![0], 1);
+        let cpu = Env::new().expect("cpu backend");
+        let mut arena = Arena::new(&cpu.ctx);
+        let want = run_prefill_then_decode(&cpu, &mut arena, &whole).expect("cpu chain");
+        let cuda = Env::with(CudaBackend).expect("cuda backend");
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_prefill_then_decode(&cuda, &mut arena, &whole).expect("cuda chain");
+        assert_close("cuda vs cpu prefill/decode output", &got.out, &want.out, 2e-2);
+        assert_close("cuda vs cpu prefill/decode state", &got.pool, &want.pool, 2e-2);
     }
 
-    /// A scan seeded from the slot's existing state: the chunked-continuation
-    /// path, where a prompt too long for one launch is split and each launch
-    /// picks up the state the previous one left. This is the one place the kernel
-    /// branches, so it is the one place a from-zero case cannot reach.
+    /// An empty sequence in the batch must not disturb the others. Resetting its own
+    /// slot is outside the contract, so only the nonempty sequence's state is compared.
     #[test]
-    fn prefill_matches_cpu_seeded_continuation() {
-        for dtype in DTYPES {
-            let mut spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![1, 0], 2).rounded(dtype);
-            spec.use_initial_state = true;
-            check_prefill(&spec, tol_of(dtype));
-        }
+    fn prefill_with_an_empty_sequence_matches_cpu() {
+        let spec = wide_spec(WIDE_GQA, vec![0, 0, 40], vec![1, 0], 2);
+        let cpu = Env::new().expect("cpu backend");
+        let mut arena = Arena::new(&cpu.ctx);
+        let want = run_prefill(&cpu, &mut arena, &spec).expect("cpu prefill");
+        let cuda = Env::with(CudaBackend).expect("cuda backend");
+        let mut arena = Arena::new(&cuda.ctx);
+        let got = run_prefill(&cuda, &mut arena, &spec).expect("cuda prefill");
+        assert_close("cuda vs cpu output", &got.out, &want.out, 2e-2);
+        let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
+        assert_close("cuda vs cpu nonempty state", &got.pool[..slab], &want.pool[..slab], 2e-2);
     }
 
-    /// The target model's head geometry, for the same reason the decode case uses
-    /// it: `K = V = 128` is what makes the per-token shared-memory staging and
-    /// the per-thread `k` loop load-bearing.
+    /// Anything but bf16 with 128-wide heads is rejected up front, not mis-computed.
     #[test]
-    fn prefill_matches_cpu_at_full_head_dim() {
-        let wide = GatedDeltaShape {
-            num_q_heads: 8,
-            num_k_heads: 2,
-            num_v_heads: 2,
-            head_k_dim: 128,
-            head_v_dim: 128,
-        };
-        check_prefill(
-            &PrefillSpec::new(wide, vec![0, 4, 9], vec![0, 1], 2),
-            TOL_F32,
+    fn prefill_rejects_what_the_kernels_do_not_cover() {
+        let env = Env::with(CudaBackend).expect("cuda backend");
+        let mut arena = Arena::new(&env.ctx);
+        let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![1, 0], 2);
+        let err = prefill_err(&env, &mut arena, &spec);
+        assert!(
+            matches!(err, KernelError::UnsupportedConfig { op, .. } if op == "gated_delta_prefill"),
+            "{err:?}"
         );
     }
 

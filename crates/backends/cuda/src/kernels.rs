@@ -46,7 +46,9 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    fn velos_gated_delta_prefill(
+    fn velos_gated_delta_chunk_scratch_bytes(total_tokens: i64, hv: i32) -> usize;
+
+    fn velos_gated_delta_prefill_chunked(
         q: *const c_void,
         k: *const c_void,
         v: *const c_void,
@@ -57,6 +59,8 @@ unsafe extern "C" {
         cu_seqlens: *const i32,
         state_indices: *const i32,
         num_sequences: i32,
+        total_tokens: i32,
+        max_seq_len: i32,
         hv: i32,
         num_q_heads: i32,
         num_k_heads: i32,
@@ -65,7 +69,8 @@ unsafe extern "C" {
         v_dim: i32,
         use_initial_state: i32,
         dtype: i32,
-        vblocks: i32,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
         stream: *mut c_void,
     ) -> i32;
 
@@ -113,6 +118,7 @@ unsafe extern "C" {
         cu_seqlens: *const i32,
         state_indices: *const i32,
         num_sequences: i32,
+        max_seq_len: i32,
         channels: i32,
         width: i32,
         use_initial_state: i32,
@@ -122,34 +128,20 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// Which entry point a launch belongs to, for naming the instantiation it ran.
-///
-/// The entry points share a dtype→code mapping but not a set of names — decode's
-/// template is the recurrent update and prefill's the ragged scan — so the
-/// family is what [`dispatch`] needs to answer both halves in one place.
-#[derive(Clone, Copy)]
-enum Family {
-    Decode,
-    Prefill,
-}
-
-/// Selects the instantiation for `family`/`dtype`: its C ABI code, and the
-/// variant name the launch reports.
+/// Selects the decode instantiation for `dtype`: its C ABI code, and the variant
+/// name the launch reports.
 ///
 /// One place maps a dtype to both, because they are the same fact — which
 /// template the kernel dispatch takes — expressed to two audiences. The match is
 /// explicit rather than a cast: the two sides' orderings are an interface, and
 /// `as i32` would silently renumber the kernel's dispatch if either enum gained a
 /// variant.
-fn dispatch(op: &'static str, family: Family, dtype: DType) -> Result<(i32, &'static str)> {
-    match (family, dtype) {
-        (Family::Decode, DType::F32) => Ok((0, "recurrent_f32")),
-        (Family::Decode, DType::F16) => Ok((1, "recurrent_f16")),
-        (Family::Decode, DType::Bf16) => Ok((2, "recurrent_bf16")),
-        (Family::Prefill, DType::F32) => Ok((0, "scan_f32")),
-        (Family::Prefill, DType::F16) => Ok((1, "scan_f16")),
-        (Family::Prefill, DType::Bf16) => Ok((2, "scan_bf16")),
-        (_, other) => Err(KernelError::UnsupportedConfig {
+fn dispatch(op: &'static str, dtype: DType) -> Result<(i32, &'static str)> {
+    match dtype {
+        DType::F32 => Ok((0, "recurrent_f32")),
+        DType::F16 => Ok((1, "recurrent_f16")),
+        DType::Bf16 => Ok((2, "recurrent_bf16")),
+        other => Err(KernelError::UnsupportedConfig {
             op,
             detail: format!("{other:?} is not a storage dtype these kernels instantiate"),
         }),
@@ -232,7 +224,7 @@ pub(crate) fn gated_delta_decode(
     args: &DecodeArgs,
     stream: sys::CUstream,
 ) -> Result<&'static str> {
-    let (dtype, variant) = dispatch(op, Family::Decode, args.dtype)?;
+    let (dtype, variant) = dispatch(op, args.dtype)?;
     // SAFETY: every pointer is an absolute device address taken from a
     // caller-owned allocation the entry point has already bounds- and
     // shape-checked; the kernel writes only `out` and the pool slab `slot`
@@ -289,30 +281,63 @@ pub(crate) struct PrefillArgs {
     pub(crate) num_v_heads: u32,
     pub(crate) k_dim: u32,
     pub(crate) v_dim: u32,
-    /// How many slices of `v` the grid is split into; see
-    /// [`ops::gated_delta::v_blocks_for`](crate::ops::gated_delta).
-    pub(crate) vblocks: u32,
     /// Seed each sequence's scan from its pool slot instead of from zero.
     pub(crate) use_initial_state: bool,
     pub(crate) dtype: DType,
+    /// Longest sequence in the launch; sizes the grid of the first stage.
+    pub(crate) max_seq_len: u32,
+    pub(crate) total_tokens: u32,
+    /// Device scratch for the intermediates (address, bytes), at least
+    /// [`chunked_workspace_bytes`] for this launch.
+    pub(crate) scratch: (u64, usize),
 }
 
-/// Enqueues the ragged-scan prefill kernel on `stream`, returning the name of the
-/// instantiation it ran. Does not synchronise, for the same reason decode does
-/// not: the caller's stream ordering is what closes the async contract.
+/// Whether the prefill kernels cover this dtype and head width (bf16 with 128-wide
+/// keys and values, which is all the model uses).
+pub(crate) fn chunked_supported(dtype: DType, k_dim: u32, v_dim: u32) -> bool {
+    dtype == DType::Bf16 && k_dim == 128 && v_dim == 128
+}
+
+/// Scratch the prefill kernels need for `total_tokens` rows, or 0 when they do not
+/// cover this dtype and head width. Independent of how the rows split into
+/// sequences, so it is what the sizing pass and the real launch agree on.
+pub(crate) fn chunked_workspace_bytes(
+    dtype: DType,
+    k_dim: u32,
+    v_dim: u32,
+    hv: u32,
+    total_tokens: u32,
+) -> usize {
+    if !chunked_supported(dtype, k_dim, v_dim) {
+        return 0;
+    }
+    // SAFETY: a pure size computation.
+    unsafe { velos_gated_delta_chunk_scratch_bytes(total_tokens as i64, hv as i32) }
+}
+
+/// Status the chunk-parallel kernel returns, before launching anything, for a
+/// configuration it does not cover (`csrc/gated_delta_chunk.cu`).
+const CHUNKED_UNSUPPORTED: i32 = -3;
+
+/// Enqueues the chunk-parallel prefill (two kernels, `csrc/gated_delta_chunk.cu` and
+/// `csrc/gated_delta_scan_sm90.cu`) on `stream`, returning the name of the variant
+/// it ran. It covers bf16 with 128-wide keys and values, which is all the model
+/// uses; any other configuration is reported as `UnsupportedConfig`. Does not
+/// synchronise, for the same reason decode does not: the caller's stream ordering
+/// is what closes the async contract.
 pub(crate) fn gated_delta_prefill(
     op: &'static str,
     args: &PrefillArgs,
     stream: sys::CUstream,
 ) -> Result<&'static str> {
-    let (dtype, variant) = dispatch(op, Family::Prefill, args.dtype)?;
-    // SAFETY: as for decode — every pointer is an absolute device address from a
-    // caller-owned allocation the entry point has already checked, and the
-    // kernel writes only `out` plus the pool slabs `state_indices` names, which
-    // the caller holds mutably for the launch. The `cu_seqlens` bounds the
-    // kernel indexes rows with were validated on the host copy before this.
+    // SAFETY: every pointer is an absolute device address from a caller-owned
+    // allocation the entry point has already checked, and the kernels write only
+    // `out`, the pool slabs `state_indices` names, and `scratch`, which the caller
+    // holds mutably for the launch. The `cu_seqlens` bounds the kernels index rows
+    // with were validated on the host copy before this; the entry point declines
+    // unsupported shapes with `CHUNKED_UNSUPPORTED` before it touches any memory.
     let status = unsafe {
-        velos_gated_delta_prefill(
+        velos_gated_delta_prefill_chunked(
             addr(args.q) as *const c_void,
             addr(args.k) as *const c_void,
             addr(args.v) as *const c_void,
@@ -323,6 +348,8 @@ pub(crate) fn gated_delta_prefill(
             addr(args.cu_seqlens) as *const i32,
             addr(args.state_indices) as *const i32,
             args.num_sequences as i32,
+            args.total_tokens as i32,
+            args.max_seq_len as i32,
             args.hv as i32,
             args.num_q_heads as i32,
             args.num_k_heads as i32,
@@ -330,13 +357,21 @@ pub(crate) fn gated_delta_prefill(
             args.k_dim as i32,
             args.v_dim as i32,
             if args.use_initial_state { 1 } else { 0 },
-            dtype,
-            args.vblocks as i32,
+            if args.dtype == DType::Bf16 { 2 } else { -1 },
+            args.scratch.0 as *mut c_void,
+            args.scratch.1,
             stream as *mut c_void,
         )
     };
+    if status == CHUNKED_UNSUPPORTED {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: "GDN prefill runs bf16 with 128-wide keys and values on 16-byte aligned q/k/v/out"
+                .into(),
+        });
+    }
     check_ffi(op, status)?;
-    Ok(variant)
+    Ok("chunked_bf16")
 }
 
 /// Widest causal-conv kernel `csrc/gdn_aux.cu` holds in registers
@@ -501,6 +536,8 @@ pub(crate) struct ConvArgs {
     pub(crate) cu_seqlens: DevicePtr,
     pub(crate) state_indices: DevicePtr,
     pub(crate) num_sequences: usize,
+    /// Longest sequence in the launch; sizes the grid's token-tile axis.
+    pub(crate) max_seq_len: usize,
     pub(crate) channels: usize,
     pub(crate) width: usize,
     pub(crate) use_initial_state: bool,
@@ -518,8 +555,8 @@ pub(crate) fn causal_conv1d(
     let (dtype, variant) =
         aux_dtype(op, a.dtype, ["window_f32", "window_f16", "window_bf16"])?;
     // SAFETY: the entry point validated `cu_seqlens` and the distinct, in-range
-    // `state_indices` on their host copies, so each (sequence, channel) thread
-    // owns its state column and its token rows exclusively.
+    // `state_indices` on their host copies, so each (sequence, channel) owns its
+    // state column and its token rows exclusively.
     let status = unsafe {
         velos_causal_conv1d(
             addr(a.x) as *const c_void,
@@ -529,6 +566,7 @@ pub(crate) fn causal_conv1d(
             addr(a.cu_seqlens) as *const i32,
             addr(a.state_indices) as *const i32,
             a.num_sequences as i32,
+            a.max_seq_len as i32,
             a.channels as i32,
             a.width as i32,
             i32::from(a.use_initial_state),

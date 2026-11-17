@@ -9,13 +9,15 @@
 //! bound stream.
 
 use super::Executor;
+use crate::dtype::DType;
 use crate::error::Result;
+use crate::memory::Workspace;
 use crate::ops::gated_delta::{
     CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData,
     GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
     GatedDeltaState, GdnGatingData,
 };
-use crate::stream::LaunchInfo;
+use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::trace::Operand;
 
 impl Executor {
@@ -23,6 +25,8 @@ impl Executor {
     /// [`GatedDeltaOps::gated_delta_prefill`](crate::ops::gated_delta::GatedDeltaOps::gated_delta_prefill)
     /// on the bound stream: scans the ragged batch, writing an output row per
     /// token and leaving each sequence's final recurrent state in its pool slot.
+    /// `workspace` is the op's scratch, sized by
+    /// [`gated_delta_prefill_workspace_size`](Executor::gated_delta_prefill_workspace_size).
     pub fn gated_delta_prefill(
         &self,
         shape: &GatedDeltaShape,
@@ -30,6 +34,7 @@ impl Executor {
         data: &GatedDeltaPrefillData<'_>,
         state: GatedDeltaState<'_>,
         opts: &GatedDeltaPrefillOpts,
+        workspace: Workspace<'_>,
     ) -> Result<LaunchInfo> {
         // Descriptors are `Copy`, so pulling them out here borrows nothing from
         // the operands — the closure below is then free to move `state` in.
@@ -43,9 +48,20 @@ impl Executor {
             Operand { name: "state", desc: state.pool.desc },
         ];
         self.intercept("gated_delta_prefill", &operands, || {
-            self.kernels()
-                .gated_delta_prefill(shape, ragged, data, state, opts, &self.launch_ctx())
+            let lc = LaunchCtx { stream: &*self.stream, workspace };
+            self.kernels().gated_delta_prefill(shape, ragged, data, state, opts, &lc)
         })
+    }
+
+    /// Scratch bytes [`gated_delta_prefill`](Executor::gated_delta_prefill) can use
+    /// for up to `total_tokens` token rows on the bound backend.
+    pub fn gated_delta_prefill_workspace_size(
+        &self,
+        shape: &GatedDeltaShape,
+        dtype: DType,
+        total_tokens: usize,
+    ) -> usize {
+        self.kernels().gated_delta_prefill_workspace_size(shape, dtype, total_tokens)
     }
 
     /// Forwards to

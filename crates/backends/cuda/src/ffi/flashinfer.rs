@@ -25,7 +25,45 @@ use hal_api::tensor::DevicePtr;
 
 /// `PrefillPlanInfo` serialises to exactly this many `int64`s
 /// (`scheduler.cuh`: `ToVector`/`FromVector`). The plan handle carries the blob.
+/// The Hopper scheduler's `PrefillPlanSM90Info` is 9 of them and uses the front of
+/// the same array.
 const PLAN_INFO_LEN: usize = 15;
+
+/// Query rows per request at or above which the Hopper (FA3-style) kernel is used.
+///
+/// It processes a 128-row query tile per (request, query head) and does not fuse
+/// the heads of a KV group, so a request with fewer rows pays for a whole tile and
+/// re-reads its KV once per query head: at 32 rows over 8k of KV it is about 9x
+/// slower than the FA2 kernel, at 1024 rows about 1.4x faster, and from several
+/// thousand rows it reaches 130+ TFLOPS against FA2's 85. Requests with fewer rows
+/// (decode, short chunks) stay on FA2.
+const HOPPER_MIN_QO_LEN: i32 = 128;
+
+/// Alignment of the Hopper scheduler's region inside the shared int workspace.
+const REGION_ALIGN: usize = 256;
+
+/// First request of the Hopper group. The batch is cut in two contiguous runs:
+/// requests `0..cut` go to FA2 (launched on the unchanged device `indptr` arrays,
+/// whose prefix is already relative to row 0) and `cut..batch` to Hopper (its
+/// schedule stores absolute row and page offsets, so it needs no rebasing). Only a
+/// batch of short requests followed by long ones splits (the order the scheduler
+/// produces when decodes were admitted first); any other mix stays whole on FA2.
+fn hopper_cut(qo_indptr_host: &[i32], batch: usize, have_kv_tails: bool) -> usize {
+    let long = |w: &[i32]| w[1] - w[0] >= HOPPER_MIN_QO_LEN;
+    let lens = qo_indptr_host.windows(2).take(batch);
+    let Some(first) = lens.clone().position(long) else { return batch };
+    if have_kv_tails && lens.skip(first).all(long) { first } else { batch }
+}
+
+/// One family's share of a batch: the serialised plan of its `count` requests and
+/// where its region starts in the int workspace (the layouts of the two families
+/// differ, so each gets its own).
+#[derive(Clone, Copy)]
+struct SubPlan {
+    plan_info: [i64; PLAN_INFO_LEN],
+    count: usize,
+    int_offset: usize,
+}
 
 unsafe extern "C" {
     fn flashinfer_prefill_workspace_size(
@@ -40,6 +78,59 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_float_ws_bytes: *mut usize,
         out_int_ws_bytes: *mut usize,
+    ) -> i32;
+}
+
+unsafe extern "C" {
+    fn flashinfer_sm90_workspace_size(
+        qo_indptr_h: *const i32,
+        batch_size: u32,
+        total_num_rows: u32,
+        num_qo_heads: u32,
+        head_dim: u32,
+        out_int_ws_bytes: *mut usize,
+    ) -> i32;
+
+    fn flashinfer_sm90_plan(
+        int_ws: *mut c_void,
+        pinned_int_ws: *mut c_void,
+        int_ws_bytes: usize,
+        qo_indptr_h: *const i32,
+        kv_page_indptr_h: *const i32,
+        kv_len_h: *const i32,
+        total_num_rows: u32,
+        batch_size: u32,
+        num_qo_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        page_size: u32,
+        causal: i32,
+        stream: *mut c_void,
+        plan_info_out: *mut i64,
+    ) -> i32;
+
+    fn flashinfer_sm90_run(
+        int_ws: *mut c_void,
+        plan_info_vec: *const i64,
+        q: *const c_void,
+        k_data: *const c_void,
+        v_data: *const c_void,
+        k_strides: *const i64,
+        v_strides: *const i64,
+        kv_page_indices_d: *const i32,
+        o: *mut c_void,
+        lse: *mut f32,
+        num_qo_heads: u32,
+        num_kv_heads: u32,
+        page_size: u32,
+        head_dim: u32,
+        q_stride_n: i64,
+        q_stride_h: i64,
+        layout: i32,
+        sm_scale: f32,
+        causal: i32,
+        total_num_rows: u32,
+        stream: *mut c_void,
     ) -> i32;
 }
 
@@ -93,11 +184,13 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// Backend-private preparation handle: the serialised `PrefillPlanInfo` blob
-/// plus the fingerprint of the batch shape it was built for, so the launch needs
-/// only device pointers and can cheaply reject a mismatched shape.
+/// Backend-private preparation handle: the serialised plans of the FA2 and Hopper
+/// shares of the batch (either may be empty) plus the fingerprint of the batch
+/// shape they were built for, so the launch needs only device pointers and can
+/// cheaply reject a mismatched shape.
 pub(crate) struct CudaPrefillPlan {
-    plan_info: [i64; PLAN_INFO_LEN],
+    fa2: Option<SubPlan>,
+    hopper: Option<SubPlan>,
     fingerprint: ShapeFingerprint,
 }
 
@@ -128,6 +221,10 @@ fn check_ffi(op: &'static str, status: i32) -> Result<()> {
         -2 => Err(KernelError::InvalidArgument {
             op,
             detail: "num_qo_heads must be a positive multiple of num_kv_heads".into(),
+        }),
+        -4 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: "the Hopper prefill kernel needs K and V caches with the same page and row strides".into(),
         }),
         code => Err(KernelError::Driver {
             op,
@@ -162,95 +259,173 @@ fn require_ws(op: &'static str, have: usize, need: usize) -> Result<()> {
     Ok(())
 }
 
+/// Int/float scratch the two shares of a batch need: FA2 for requests `0..cut`,
+/// Hopper for `cut..batch`. Returns `(fa2_int, fa2_float, hopper_int)` in bytes,
+/// a share that is empty needing none. Pure host computation.
+fn share_sizes(
+    op: &'static str,
+    shape: &PagedPrefillShape,
+    qo_indptr_host: &[i32],
+    kv_page_indptr_host: &[i32],
+    cut: usize,
+) -> Result<(usize, usize, usize)> {
+    let batch = shape.batch_size as usize;
+    let (mut fa2_int, mut fa2_float, mut hopper_int) = (0usize, 0usize, 0usize);
+    // An empty batch is sized (and planned) as FA2, as before the split existed.
+    if cut > 0 || batch == 0 {
+        let rows = if cut == batch { shape.total_qo_rows } else { qo_indptr_host[cut] as u32 };
+        let status = unsafe {
+            flashinfer_prefill_workspace_size(
+                qo_indptr_host.as_ptr(),
+                kv_page_indptr_host.as_ptr(),
+                rows,
+                cut as u32,
+                shape.num_qo_heads,
+                shape.num_kv_heads,
+                shape.head_dim,
+                shape.page_size,
+                ptr::null_mut(),
+                &mut fa2_float,
+                &mut fa2_int,
+            )
+        };
+        check_ffi(op, status)?;
+    }
+    if cut < batch {
+        let status = unsafe {
+            flashinfer_sm90_workspace_size(
+                qo_indptr_host[cut..].as_ptr(),
+                (batch - cut) as u32,
+                (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32,
+                shape.num_qo_heads,
+                shape.head_dim,
+                &mut hopper_int,
+            )
+        };
+        check_ffi(op, status)?;
+    }
+    Ok((fa2_int, fa2_float, hopper_int))
+}
+
 /// Sizes the plan/run scratch. Pure host computation — passes a null stream, as
-/// the sizing path never enqueues.
+/// the sizing path never enqueues. The int buffer holds the FA2 share's region
+/// first and the Hopper share's after it, at an aligned offset.
 pub(crate) fn workspace_size(
     op: &'static str,
     shape: &PagedPrefillShape,
     qo_indptr_host: &[i32],
     kv_page_indptr_host: &[i32],
+    have_kv_tails: bool,
 ) -> Result<PagedAttnWorkspaceSizes> {
     check_indptr(op, "qo_indptr_host", qo_indptr_host, shape.batch_size)?;
     check_indptr(op, "kv_page_indptr_host", kv_page_indptr_host, shape.batch_size)?;
-
-    let mut float_ws: usize = 0;
-    let mut int_ws: usize = 0;
-    let status = unsafe {
-        flashinfer_prefill_workspace_size(
-            qo_indptr_host.as_ptr(),
-            kv_page_indptr_host.as_ptr(),
-            shape.total_qo_rows,
-            shape.batch_size,
-            shape.num_qo_heads,
-            shape.num_kv_heads,
-            shape.head_dim,
-            shape.page_size,
-            ptr::null_mut(),
-            &mut float_ws,
-            &mut int_ws,
-        )
-    };
-    check_ffi(op, status)?;
+    let cut = hopper_cut(qo_indptr_host, shape.batch_size as usize, have_kv_tails);
+    let (fa2_int, fa2_float, hopper_int) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
+    let int_ws = fa2_int.next_multiple_of(REGION_ALIGN) + hopper_int;
     Ok(PagedAttnWorkspaceSizes {
         device_int_bytes: int_ws,
-        device_float_bytes: float_ws,
+        device_float_bytes: fa2_float,
         // The pinned staging buffer mirrors the device int buffer 1:1 (`plan`
         // copies one into the other).
         host_int_bytes: int_ws,
     })
 }
 
-/// Runs the host scheduler into `ws` and returns the plan blob.
+/// Runs the host scheduler of each share into its region of `ws` and returns the
+/// plan blobs.
 pub(crate) fn plan(
     op: &'static str,
     shape: &PagedPrefillShape,
     qo_indptr_host: &[i32],
     kv_page_indptr_host: &[i32],
+    kv_last_page_len_host: &[i32],
     ws: PagedAttnWorkspace<'_>,
     stream: sys::CUstream,
 ) -> Result<CudaPrefillPlan> {
-    let sizes = workspace_size(op, shape, qo_indptr_host, kv_page_indptr_host)?;
+    let batch = shape.batch_size as usize;
+    let have_kv_tails = kv_last_page_len_host.len() == batch;
+    let sizes = workspace_size(op, shape, qo_indptr_host, kv_page_indptr_host, have_kv_tails)?;
     require_ws(op, ws.device_int.size, sizes.device_int_bytes)?;
     require_ws(op, ws.device_float.size, sizes.device_float_bytes)?;
     require_ws(op, ws.host_int.size, sizes.host_int_bytes)?;
 
-    let mut plan_info = [0i64; PLAN_INFO_LEN];
-    let status = unsafe {
-        flashinfer_prefill_plan(
-            addr(ws.device_float.ptr) as *mut c_void,
-            ws.device_float.size,
-            addr(ws.device_int.ptr) as *mut c_void,
-            addr(ws.host_int.ptr) as *mut c_void,
-            ws.device_int.size,
-            qo_indptr_host.as_ptr(),
-            kv_page_indptr_host.as_ptr(),
-            shape.total_qo_rows,
-            shape.batch_size,
-            shape.num_qo_heads,
-            shape.num_kv_heads,
-            shape.head_dim,
-            shape.page_size,
-            stream as *mut c_void,
-            plan_info.as_mut_ptr(),
-        )
-    };
-    check_ffi(op, status)?;
     let num_pages = kv_page_indptr_host
         .last()
         .copied()
         .unwrap_or(0)
         .max(0) as u32;
-    Ok(CudaPrefillPlan {
-        plan_info,
-        fingerprint: ShapeFingerprint {
-            total_qo_rows: shape.total_qo_rows,
-            batch_size: shape.batch_size,
-            num_pages,
-        },
-    })
+    let fingerprint = ShapeFingerprint {
+        total_qo_rows: shape.total_qo_rows,
+        batch_size: shape.batch_size,
+        num_pages,
+    };
+    let cut = hopper_cut(qo_indptr_host, batch, have_kv_tails);
+    let (fa2_int, _, _) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
+    let hopper_offset = fa2_int.next_multiple_of(REGION_ALIGN);
+    let (mut fa2, mut hopper) = (None, None);
+
+    if cut > 0 || batch == 0 {
+        let rows = if cut == batch { shape.total_qo_rows } else { qo_indptr_host[cut] as u32 };
+        let mut plan_info = [0i64; PLAN_INFO_LEN];
+        let status = unsafe {
+            flashinfer_prefill_plan(
+                addr(ws.device_float.ptr) as *mut c_void,
+                ws.device_float.size,
+                addr(ws.device_int.ptr) as *mut c_void,
+                addr(ws.host_int.ptr) as *mut c_void,
+                hopper_offset.max(fa2_int),
+                qo_indptr_host.as_ptr(),
+                kv_page_indptr_host.as_ptr(),
+                rows,
+                cut as u32,
+                shape.num_qo_heads,
+                shape.num_kv_heads,
+                shape.head_dim,
+                shape.page_size,
+                stream as *mut c_void,
+                plan_info.as_mut_ptr(),
+            )
+        };
+        check_ffi(op, status)?;
+        fa2 = Some(SubPlan { plan_info, count: cut, int_offset: 0 });
+    }
+
+    if cut < batch {
+        // Token KV length per request: whole pages plus the filled part of the last.
+        let kv_len: Vec<i32> = (cut..batch)
+            .map(|i| {
+                let pages = kv_page_indptr_host[i + 1] - kv_page_indptr_host[i];
+                if pages <= 0 { 0 } else { (pages - 1) * shape.page_size as i32 + kv_last_page_len_host[i] }
+            })
+            .collect();
+        let mut plan_info = [0i64; PLAN_INFO_LEN];
+        let status = unsafe {
+            flashinfer_sm90_plan(
+                (addr(ws.device_int.ptr) + hopper_offset as u64) as *mut c_void,
+                (addr(ws.host_int.ptr) + hopper_offset as u64) as *mut c_void,
+                ws.device_int.size - hopper_offset,
+                qo_indptr_host[cut..].as_ptr(),
+                kv_page_indptr_host[cut..].as_ptr(),
+                kv_len.as_ptr(),
+                (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32,
+                (batch - cut) as u32,
+                shape.num_qo_heads,
+                shape.num_kv_heads,
+                shape.head_dim,
+                shape.page_size,
+                i32::from(shape.causal),
+                stream as *mut c_void,
+                plan_info.as_mut_ptr(),
+            )
+        };
+        check_ffi(op, status)?;
+        hopper = Some(SubPlan { plan_info, count: batch - cut, int_offset: hopper_offset });
+    }
+    Ok(CudaPrefillPlan { fa2, hopper, fingerprint })
 }
 
-/// Launches the attention kernel for a previously computed `plan`.
+/// Launches the attention kernels for a previously computed `plan`: FA2 over the
+/// leading requests, then Hopper over the rest, in stream order.
 pub(crate) fn run(
     op: &'static str,
     plan: &CudaPrefillPlan,
@@ -267,36 +442,70 @@ pub(crate) fn run(
     let causal = if shape.causal { 1 } else { 0 };
     let lse = data.lse.map_or(ptr::null_mut(), |p| addr(p) as *mut f32);
 
-    let status = unsafe {
-        flashinfer_prefill_run(
-            addr(ws.device_float.ptr) as *mut c_void,
-            addr(ws.device_int.ptr) as *mut c_void,
-            plan.plan_info.as_ptr(),
-            addr(data.q.ptr) as *const c_void,
-            addr(data.k.ptr) as *const c_void,
-            addr(data.v.ptr) as *const c_void,
-            data.k_strides.as_ptr(),
-            data.v_strides.as_ptr(),
-            addr(ragged.qo_indptr) as *const i32,
-            addr(ragged.page_indptr) as *const i32,
-            addr(ragged.page_indices) as *const i32,
-            addr(ragged.last_page_len) as *const i32,
-            addr(data.out.ptr) as *mut c_void,
-            lse,
-            shape.batch_size,
-            shape.num_qo_heads,
-            shape.num_kv_heads,
-            ragged.page_size,
-            shape.head_dim,
-            data.q_stride_row,
-            data.q_stride_head,
-            layout,
-            data.sm_scale,
-            causal,
-            stream as *mut c_void,
-        )
-    };
-    check_ffi(op, status)
+    if let Some(fa2) = &plan.fa2 {
+        let status = unsafe {
+            flashinfer_prefill_run(
+                addr(ws.device_float.ptr) as *mut c_void,
+                (addr(ws.device_int.ptr) + fa2.int_offset as u64) as *mut c_void,
+                fa2.plan_info.as_ptr(),
+                addr(data.q.ptr) as *const c_void,
+                addr(data.k.ptr) as *const c_void,
+                addr(data.v.ptr) as *const c_void,
+                data.k_strides.as_ptr(),
+                data.v_strides.as_ptr(),
+                addr(ragged.qo_indptr) as *const i32,
+                addr(ragged.page_indptr) as *const i32,
+                addr(ragged.page_indices) as *const i32,
+                addr(ragged.last_page_len) as *const i32,
+                addr(data.out.ptr) as *mut c_void,
+                lse,
+                fa2.count as u32,
+                shape.num_qo_heads,
+                shape.num_kv_heads,
+                ragged.page_size,
+                shape.head_dim,
+                data.q_stride_row,
+                data.q_stride_head,
+                layout,
+                data.sm_scale,
+                causal,
+                stream as *mut c_void,
+            )
+        };
+        check_ffi(op, status)?;
+    }
+
+    if let Some(hopper) = &plan.hopper {
+        // The schedule holds absolute row and page offsets, so the whole batch's
+        // `q`, `out` and page table are passed as they are.
+        let status = unsafe {
+            flashinfer_sm90_run(
+                (addr(ws.device_int.ptr) + hopper.int_offset as u64) as *mut c_void,
+                hopper.plan_info.as_ptr(),
+                addr(data.q.ptr) as *const c_void,
+                addr(data.k.ptr) as *const c_void,
+                addr(data.v.ptr) as *const c_void,
+                data.k_strides.as_ptr(),
+                data.v_strides.as_ptr(),
+                addr(ragged.page_indices) as *const i32,
+                addr(data.out.ptr) as *mut c_void,
+                lse,
+                shape.num_qo_heads,
+                shape.num_kv_heads,
+                ragged.page_size,
+                shape.head_dim,
+                data.q_stride_row,
+                data.q_stride_head,
+                layout,
+                data.sm_scale,
+                causal,
+                shape.total_qo_rows,
+                stream as *mut c_void,
+            )
+        };
+        check_ffi(op, status)?;
+    }
+    Ok(())
 }
 
 

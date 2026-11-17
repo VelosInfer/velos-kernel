@@ -215,6 +215,22 @@ fn materialize_rank3_qkv() -> Result<()> {
     run_case("rank3_qkv", 3 * 20, &[3, 2, 4], &[20, 4, 1])
 }
 
+/// The 16-byte vector path and the shapes that must stay off it. Model-sized rows
+/// (a `[tokens, heads, 128]` window over a wider projection, and a plain `[n]` run)
+/// take the vector path; an inner extent that is not a whole vector, and a row
+/// stride that is not a multiple of one, fall back to the per-element kernel.
+#[test]
+fn materialize_vector_path_and_fallbacks() -> Result<()> {
+    // Vector path: [37, 16, 128] over [37, 12288], strides [12288, 128, 1].
+    run_case("vec_rank3", 37 * 12288, &[37, 16, 128], &[12288, 128, 1])?;
+    // Vector path: a one-axis run, n a multiple of 8.
+    run_case("vec_rank1", 1000, &[1000], &[1])?;
+    // Fallback: inner extent 12 is not a multiple of 8 bf16 elements.
+    run_case("inner_not_vector", 10 * 72, &[10, 6, 12], &[72, 12, 1])?;
+    // Fallback: row stride 100 is not a multiple of 8 elements.
+    run_case("row_stride_unaligned", 9 * 100, &[9, 64], &[100, 1])
+}
+
 /// General path (innermost stride ≠ 1): a transpose view `[b, a]` over a
 /// contiguous `[a, b]`, strides `[1, b]`.
 #[test]

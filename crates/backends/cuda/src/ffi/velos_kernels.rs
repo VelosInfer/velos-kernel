@@ -106,8 +106,12 @@ unsafe extern "C" {
         experts: i32,
         align: i32,
         rows: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
         stream: *mut c_void,
     ) -> i32;
+
+    fn velos_moe_permute_workspace_size(tokens: i32, k: i32, experts: i32) -> usize;
 
     fn velos_moe_gather(
         x: *const c_void,
@@ -436,13 +440,21 @@ pub(crate) struct MoePermutePtrs {
     pub(crate) slot_rows: DevicePtr,
 }
 
+/// Scratch bytes the slot permutation needs for `tokens × k` slots (0 for the
+/// small batches one block sorts).
+pub(crate) fn moe_permute_workspace_size(tokens: usize, k: usize, experts: usize) -> usize {
+    // SAFETY: a pure size query, no device access.
+    unsafe { velos_moe_permute_workspace_size(tokens as i32, k as i32, experts as i32) }
+}
+
 /// Enqueues the slot permutation of `[tokens, k]` expert ids over `experts`
-/// into `rows` rows with `align`-aligned segments.
+/// into `rows` rows with `align`-aligned segments; `workspace` as sized above.
 pub(crate) fn moe_permute(
     op: &'static str,
     p: &MoePermutePtrs,
     (tokens, k, experts, rows): (usize, usize, usize, usize),
     align: usize,
+    workspace: (DevicePtr, usize),
     stream: sys::CUstream,
 ) -> Result<()> {
     let status = unsafe {
@@ -457,6 +469,8 @@ pub(crate) fn moe_permute(
             experts as i32,
             align as i32,
             rows as i32,
+            addr(workspace.0) as *mut c_void,
+            workspace.1,
             stream as *mut c_void,
         )
     };

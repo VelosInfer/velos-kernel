@@ -2,20 +2,22 @@
 //!
 //! # Where the kernels come from
 //!
-//! The hand-written CUDA kernels in `csrc/gated_delta.cu` (the scan) and
+//! The hand-written CUDA kernels in `csrc/gated_delta.cu` (decode),
+//! `csrc/gated_delta_chunk.cu` and `csrc/gated_delta_scan_sm90.cu` (prefill) and
 //! `csrc/gdn_aux.cu` (the causal conv and the gate computation) are compiled
 //! offline into `libvelos_kernels.a` and linked under `velos_kernels`. The Rust
 //! launch sites call their C ABI directly, with no Python, DSL, or runtime JIT.
-//! Decode advances one token per batch row; prefill scans each ragged sequence
-//! in token order. Both split independent state heads and `v` rows across CTAs.
+//!
+//! Decode advances one token per batch row and splits the independent state
+//! heads and `v` rows across CTAs ([`v_blocks_for`]). Prefill is the chunk-parallel
+//! (WY) form: a per-chunk precompute over all (chunk, head) pairs, then a scan over
+//! chunks that carries the state in registers. It covers bf16 with 128-wide keys
+//! and values, any sequence length down to one token, and needs a workspace of
+//! [`gated_delta_prefill_workspace_size`](GatedDeltaOps::gated_delta_prefill_workspace_size)
+//! bytes from the caller.
 //!
 //! Without `velos_kernels` these entry points are [`Unsupported`] stubs, and
 //! `context.rs` drops [`OpGroup::LinearAttention`] from its capability report.
-//!
-//! Prefill advances a sequence one token at a time. [`v_blocks_for`] recovers
-//! parallelism on a single long prompt by splitting the independent `v` axis
-//! across blocks. Parallelising over token blocks as well needs a chunked scan
-//! (the WY form), which is a second algorithm rather than a tuning of this one.
 //!
 //! [`Unsupported`]: KernelError::Unsupported
 //! [`OpGroup::LinearAttention`]: hal_api::device::OpGroup::LinearAttention
@@ -38,7 +40,6 @@ use super::{Operand, check_operands};
 #[cfg(not(feature = "velos_kernels"))]
 use crate::BACKEND_NAME;
 
-#[cfg(feature = "velos_kernels")]
 use hal_api::dtype::DType;
 #[cfg(feature = "velos_kernels")]
 use hal_api::tensor::TensorDesc;
@@ -203,8 +204,7 @@ const MIN_ROWS_PER_BLOCK: u32 = 16;
 /// multiplies that.
 ///
 /// That trade is worth taking only when the batch axis cannot fill the device,
-/// which is precisely a prefill of one long prompt or a decode of one row: `hv`
-/// CTAs, against 78 SMs. Once the grid is already wide, slicing adds the
+/// which is precisely a decode of one row: `hv` CTAs, against 78 SMs. Once the grid is already wide, slicing adds the
 /// redundant traffic for nothing. Measured on H20 at `HV = 32, K = V = 128`, with
 /// the split forced on everywhere: a single decode row goes 9.9% -> 21.6% of peak
 /// while a 256-row batch falls 70.2% -> 48.0%. Sizing by target rather than
@@ -222,74 +222,6 @@ fn v_blocks_for(v_dim: u32, base_ctas: u32, compute_units: u32) -> u32 {
         return 1;
     }
     target.div_ceil(base_ctas).clamp(1, widest)
-}
-
-/// Bytes of a prefill block's `[rows, K]` state slice that the split aims to keep
-/// resident in L1.
-///
-/// Not an architectural constant, but where a measured trade turns over; see
-/// [`prefill_v_blocks_for`]. At `K = 128` and f32 state it is 48 rows.
-#[cfg(feature = "velos_kernels")]
-const PREFILL_SLAB_BUDGET_BYTES: u32 = 24 * 1024;
-
-/// Tokens a block must own before splitting `v` for residency can pay.
-///
-/// The split's saving is that tokens 2..t read the slice from L1 instead of L2;
-/// its cost is that every block re-reads the `q`/`k` rows for all `t` tokens. So
-/// the saving grows like `t - 1` while the cost grows like `t`, and below a few
-/// tokens the cost wins outright — measured, one token per sequence is 4% slower
-/// at 2 blocks and 11% slower at 3.
-#[cfg(feature = "velos_kernels")]
-const PREFILL_RESIDENCY_MIN_TOKENS: u32 = 4;
-
-/// How many slices of `v` a *prefill* launch should take.
-///
-/// [`v_blocks_for`] sizes the split by parallelism alone, which is the whole
-/// story for decode — a decode block touches its slab once and never again, so
-/// nothing about the slice's size can buy it anything. A prefill block is the
-/// opposite: it re-reads its own `[V, K]` slice once per token of its sequence,
-/// and that read is the dominant traffic of the kernel. Whether it is an L1 hit
-/// is decided by how much L1 the SM's resident blocks collectively want, so the
-/// slice's *size* is the prefill split's second, and larger, reason to exist.
-///
-/// Measured on H20 at `HV = 32, K = V = 128`, tokens fixed at 4096 and the split
-/// forced to 1/2/3/4:
-///
-/// | split | slice | L1 hit | 64 x 64 tok | 512 x 8 tok | 4096 x 1 tok |
-/// |-------|-------|--------|-------------|-------------|--------------|
-/// | 1     | 64 KiB| 56.7%  | 4.27 ms     | 4.18 ms     | 5.80 ms      |
-/// | 2     | 32 KiB| 93.4%  | 3.80 ms     | 3.92 ms     | 6.05 ms      |
-/// | 3     | 21 KiB| --     | 3.68 ms     | 3.92 ms     | 6.43 ms      |
-/// | 4     | 16 KiB| --     | 4.17 ms     | --          | --           |
-///
-/// Five blocks — the register limit, not the warp limit — times the unsplit
-/// 64 KiB slice is 320 KiB against a 256 KiB L1, which is exactly the 57% hit
-/// rate above; halving the slice fixes the thrash and the launch falls 11%. The
-/// turn at 16 KiB is the redundant `q`/`k` rows the fourth block re-reads
-/// outrunning the misses it removes, which is what [`PREFILL_SLAB_BUDGET_BYTES`]
-/// is set just above. The `t = 1` column is the same trade with no re-reads to
-/// save: it is why the residency split is held back until a block has
-/// [`PREFILL_RESIDENCY_MIN_TOKENS`] tokens to amortise the split over, and why
-/// the split there falls back to parallelism alone.
-#[cfg(feature = "velos_kernels")]
-fn prefill_v_blocks_for(
-    k_dim: u32,
-    v_dim: u32,
-    tokens_per_seq: u32,
-    base_ctas: u32,
-    compute_units: u32,
-) -> u32 {
-    let parallel = v_blocks_for(v_dim, base_ctas, compute_units);
-    if v_dim == 0 || tokens_per_seq < PREFILL_RESIDENCY_MIN_TOKENS {
-        return parallel;
-    }
-    // The state is f32 whatever the operand dtype is, so the slice is always
-    // `rows * k_dim * 4` bytes.
-    const STATE_ELEM: u32 = 4;
-    let rows_cap = (PREFILL_SLAB_BUDGET_BYTES / (k_dim.max(1) * STATE_ELEM))
-        .max(MIN_ROWS_PER_BLOCK);
-    let widest = v_dim.div_ceil(MIN_ROWS_PER_BLOCK).max(1);
-    parallel.max(v_dim.div_ceil(rows_cap)).clamp(1, widest)
 }
 
 impl GatedDeltaOps for CudaKernels {
@@ -366,18 +298,38 @@ impl GatedDeltaOps for CudaKernels {
             check_slots(OP, state.state_indices_host, ps)?;
             check_distinct_slots(OP, state.state_indices_host, ps)?;
 
-            // An empty batch has no tokens to average, and integer division is
-            // deliberate otherwise: a ragged batch of unequal sequences has one
-            // tokens-per-sequence only as an average, and the split it sizes is a
-            // heuristic either way.
-            let tokens_per_seq = t.checked_div(ns).unwrap_or(0) as u32;
-            let vblocks = prefill_v_blocks_for(
+            let max_seq_len = ragged
+                .cu_seqlens_host
+                .windows(2)
+                .map(|w| (w[1] - w[0]) as u32)
+                .max()
+                .unwrap_or(0);
+            if !crate::kernels::chunked_supported(data.q.desc.dtype, kd as u32, vd as u32) {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: format!(
+                        "GDN prefill runs bf16 with 128-wide keys and values, got {:?} with head_k_dim {kd}, head_v_dim {vd}",
+                        data.q.desc.dtype
+                    ),
+                });
+            }
+            // The intermediates of the two stages live in the caller's workspace.
+            let want = crate::kernels::chunked_workspace_bytes(
+                data.q.desc.dtype,
                 kd as u32,
                 vd as u32,
-                tokens_per_seq,
-                (ns as u32) * (hv as u32),
-                self.compute_units,
+                hv as u32,
+                t as u32,
             );
+            if lc.workspace.size < want {
+                return Err(KernelError::WorkspaceTooSmall {
+                    op: OP,
+                    required: want,
+                    provided: lc.workspace.size,
+                });
+            }
+            let scratch =
+                (lc.workspace.ptr.base + lc.workspace.ptr.byte_offset as u64, lc.workspace.size);
 
             let args = crate::kernels::PrefillArgs {
                 q: data.q.ptr,
@@ -396,9 +348,11 @@ impl GatedDeltaOps for CudaKernels {
                 num_v_heads: nv as u32,
                 k_dim: kd as u32,
                 v_dim: vd as u32,
-                vblocks,
                 use_initial_state: opts.use_initial_state,
                 dtype: data.q.desc.dtype,
+                max_seq_len,
+                total_tokens: t as u32,
+                scratch,
             };
             let stream = crate::stream::raw_stream(OP, lc)?;
             let variant = crate::kernels::gated_delta_prefill(OP, &args, stream)?;
@@ -411,6 +365,30 @@ impl GatedDeltaOps for CudaKernels {
                 op: OP,
                 backend: BACKEND_NAME,
             })
+        }
+    }
+
+    fn gated_delta_prefill_workspace_size(
+        &self,
+        shape: &GatedDeltaShape,
+        dtype: DType,
+        total_tokens: usize,
+    ) -> usize {
+        #[cfg(feature = "velos_kernels")]
+        {
+            let hv = shape.num_state_heads();
+            return crate::kernels::chunked_workspace_bytes(
+                dtype,
+                shape.head_k_dim,
+                shape.head_v_dim,
+                hv,
+                total_tokens as u32,
+            );
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (shape, dtype, total_tokens);
+            0
         }
     }
 
@@ -635,6 +613,7 @@ impl GatedDeltaOps for CudaKernels {
                 cu_seqlens: ragged.cu_seqlens,
                 state_indices: state.state_indices,
                 num_sequences: ns,
+                max_seq_len: ragged.cu_seqlens_host.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0),
                 channels: c,
                 width: wd,
                 use_initial_state: opts.use_initial_state,
@@ -727,7 +706,7 @@ impl GatedDeltaOps for CudaKernels {
 
 #[cfg(all(test, feature = "velos_kernels"))]
 mod tests {
-    use super::{prefill_v_blocks_for, v_blocks_for};
+    use super::v_blocks_for;
 
     /// The policy exists for the two ends of the table, so both are pinned: split
     /// when the batch axis cannot fill the device, leave it alone when it can.
@@ -754,35 +733,6 @@ mod tests {
         for vd in [16u32, 24, 32, 100, 128, 129, 256] {
             let blocks = v_blocks_for(vd, 1, SMS);
             assert!(blocks >= 1 && blocks <= vd.div_ceil(16), "vd={vd} blocks={blocks}");
-        }
-    }
-
-    /// Pins the two ends of the residency trade: the wide-but-long prefill that
-    /// wants its slice cut down to fit L1, and the one-token-per-sequence shape
-    /// that must not be cut at all, since it has no slice re-read to save.
-    #[test]
-    fn prefill_splits_for_residency_only_over_a_token_loop() {
-        const SMS: u32 = 78;
-        // 64 sequences x 32 heads already fills the device, so parallelism alone
-        // would ask for one block; the 64 KiB slice is what asks for three.
-        let wide = (64u32) * 32;
-        assert_eq!(prefill_v_blocks_for(128, 128, 64, wide, SMS), 3);
-        assert_eq!(prefill_v_blocks_for(128, 128, 16, wide, SMS), 3);
-
-        // One token per sequence: nothing to keep resident, no split.
-        assert_eq!(prefill_v_blocks_for(128, 128, 1, 4096 * 32, SMS), 1);
-        assert_eq!(prefill_v_blocks_for(128, 128, 2, 4096 * 32, SMS), 1);
-
-        // A narrow head already fits the budget, so it is left alone.
-        assert_eq!(prefill_v_blocks_for(64, 64, 64, wide, SMS), 1);
-
-        // A starved grid still gets its parallelism, and nothing exceeds the head.
-        assert!(prefill_v_blocks_for(128, 128, 64, 32, SMS) > 1);
-        for (kd, vd) in [(64u32, 64u32), (128, 128), (128, 256), (256, 128)] {
-            for t in [0u32, 1, 4, 64, 4096] {
-                let blocks = prefill_v_blocks_for(kd, vd, t, 1, SMS);
-                assert!(blocks >= 1 && blocks <= vd.div_ceil(16), "kd={kd} vd={vd} t={t}");
-            }
         }
     }
 }

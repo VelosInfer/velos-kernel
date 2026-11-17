@@ -206,11 +206,53 @@ __global__ void MaterializeKernel(const T* __restrict__ src, T* __restrict__ out
   }
 }
 
+// Vector path of the repack for the case every real caller is in: the innermost
+// axis is contiguous in `src`, its extent is a whole number of 16-byte vectors, and
+// every other stride and both base addresses keep 16-byte alignment. A thread then
+// moves one 16-byte vector, so the multi-index of the row it belongs to is decoded
+// once per vector rather than once per element, and a warp reads and writes
+// consecutive vectors of a row.
+template <typename T>
+__global__ void MaterializeVecKernel(const T* __restrict__ src, T* __restrict__ out,
+                                     MaterializeParams p, unsigned inner_vecs, unsigned vec,
+                                     size_t total_vecs) {
+  const unsigned inner = inner_vecs * vec;
+  for (size_t vi = blockIdx.x * size_t(blockDim.x) + threadIdx.x; vi < total_vecs;
+       vi += size_t(gridDim.x) * blockDim.x) {
+    const size_t row = vi / inner_vecs;
+    const unsigned col = static_cast<unsigned>(vi - row * inner_vecs) * vec;
+    size_t rem = row;
+    int64_t off = col;
+    for (int d = p.rank - 2; d >= 0; --d) {  // axes outside the contiguous one
+      const size_t dim = static_cast<size_t>(p.dims[d]);
+      const size_t next = rem / dim;
+      off += static_cast<int64_t>(rem - next * dim) * p.strides[d];
+      rem = next;
+    }
+    *reinterpret_cast<uint4*>(out + row * inner + col) = *reinterpret_cast<const uint4*>(src + off);
+  }
+}
+
 template <typename T>
 cudaError_t launch_materialize(const T* src, T* out, const MaterializeParams& p, size_t n,
                                cudaStream_t stream) {
   if (n == 0) return cudaSuccess;  // empty tensor: nothing to move
   constexpr int kBlock = 256;
+  constexpr int kVec = 16 / sizeof(T);
+  bool vectorised = p.rank >= 1 && p.strides[p.rank - 1] == 1 && p.dims[p.rank - 1] % kVec == 0 &&
+                    reinterpret_cast<uintptr_t>(src) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(out) % 16 == 0 &&
+                    p.dims[p.rank - 1] / kVec <= 0xffffffffll;
+  for (int d = 0; d + 1 < p.rank && vectorised; ++d) vectorised = p.strides[d] % kVec == 0;
+  if (vectorised) {
+    const unsigned inner_vecs = static_cast<unsigned>(p.dims[p.rank - 1] / kVec);
+    const size_t total_vecs = n / kVec;
+    size_t grid = (total_vecs + kBlock - 1) / kBlock;
+    if (grid > (1u << 20)) grid = 1u << 20;  // grid-stride loop covers the overflow
+    MaterializeVecKernel<T><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(
+        src, out, p, inner_vecs, kVec, total_vecs);
+    return cudaGetLastError();
+  }
   size_t grid = (n + kBlock - 1) / kBlock;
   if (grid > 65535) grid = 65535;  // grid-stride loop covers the overflow
   MaterializeKernel<T><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(src, out, p, n);

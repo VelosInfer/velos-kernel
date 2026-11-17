@@ -23,11 +23,12 @@ use hal_api::backend::{DeviceContext, KernelBackend};
 use hal_api::device::DeviceId;
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::{Allocation, DeviceAllocator, MemoryKind};
+use hal_api::memory::{Allocation, DeviceAllocator, MemoryKind, Workspace};
 use hal_api::ops::gated_delta::{
     GatedDeltaDecodeData, GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged,
     GatedDeltaShape, GatedDeltaState,
 };
+
 use hal_api::stream::Stream;
 use hal_api::shape::{Layout, MAX_RANK, Shape};
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
@@ -104,6 +105,18 @@ impl Dev {
         let stage = self.alloc(bytes, MemoryKind::HostPinned)?;
         // SAFETY: just-allocated pinned buffer of exactly `bytes`.
         unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), stage.base as *mut f32, values.len()) };
+        let dev = self.alloc(bytes, MemoryKind::Device)?;
+        self.stream.copy_h2d(dev, stage, bytes)?;
+        Ok(dev)
+    }
+
+    /// `values` rounded to bf16, uploaded the same way.
+    fn upload_bf16(&mut self, values: &[f32]) -> Result<DevicePtr> {
+        let bits: Vec<u16> = values.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+        let bytes = std::mem::size_of_val(bits.as_slice());
+        let stage = self.alloc(bytes, MemoryKind::HostPinned)?;
+        // SAFETY: just-allocated pinned buffer of exactly `bytes`.
+        unsafe { std::ptr::copy_nonoverlapping(bits.as_ptr(), stage.base as *mut u16, bits.len()) };
         let dev = self.alloc(bytes, MemoryKind::Device)?;
         self.stream.copy_h2d(dev, stage, bytes)?;
         Ok(dev)
@@ -253,6 +266,14 @@ fn tmut<'a>(ptr: DevicePtr, dims: &[usize], device: DeviceId) -> TensorMut<'a> {
     }
 }
 
+fn bref<'a>(ptr: DevicePtr, dims: &[usize], device: DeviceId) -> TensorRef<'a> {
+    TensorRef { ptr, desc: desc(dims, DType::Bf16), device, lifetime: PhantomData }
+}
+
+fn bmut<'a>(ptr: DevicePtr, dims: &[usize], device: DeviceId) -> TensorMut<'a> {
+    TensorMut { ptr, desc: desc(dims, DType::Bf16), device, lifetime: PhantomData }
+}
+
 fn desc(dims: &[usize], dtype: DType) -> TensorDesc {
     let mut shape = Shape {
         rank: dims.len() as u8,
@@ -356,12 +377,14 @@ fn prefill_case(dev: &mut Dev, shape: GatedDeltaShape, cu: Vec<i32>, label: Stri
     let g: Vec<f32> = (0..t * hv).map(|i| 0.5 + 0.45 * ((i % 7) as f32 / 7.0)).collect();
     let beta: Vec<f32> = (0..t * hv).map(|i| 0.5 + 0.45 * ((i % 5) as f32 / 5.0)).collect();
 
-    let q = dev.upload_f32(&fill(t * nq * kd, 0))?;
-    let k = dev.upload_f32(&fill(t * nk * kd, 11))?;
-    let v = dev.upload_f32(&fill(t * nv * vd, 23))?;
+    // bf16 operands, the one prefill dtype; `k` stays short of unit norm so the
+    // delta rule is in its stable regime over thousands of tokens.
+    let q = dev.upload_bf16(&fill(t * nq * kd, 0))?;
+    let k = dev.upload_bf16(&fill(t * nk * kd, 11).iter().map(|x| x * 0.1).collect::<Vec<_>>())?;
+    let v = dev.upload_bf16(&fill(t * nv * vd, 23))?;
     let g = dev.upload_f32(&g)?;
     let beta = dev.upload_f32(&beta)?;
-    let out = dev.zeros_f32(t * hv * vd)?;
+    let out = dev.zeros_f32((t * hv * vd).div_ceil(2))?; // bf16 rows, two per f32
     let pool = dev.zeros_f32(pool_size as usize * hv * vd * kd)?;
     let cu_dev = dev.upload_i32(&cu)?;
     let state_indices = dev.upload_i32(&slots)?;
@@ -374,15 +397,17 @@ fn prefill_case(dev: &mut Dev, shape: GatedDeltaShape, cu: Vec<i32>, label: Stri
         total_tokens: t as u32,
     };
     let data = GatedDeltaPrefillData {
-        q: tref(q, &[t, nq, kd], device),
-        k: tref(k, &[t, nk, kd], device),
-        v: tref(v, &[t, nv, vd], device),
+        q: bref(q, &[t, nq, kd], device),
+        k: bref(k, &[t, nk, kd], device),
+        v: bref(v, &[t, nv, vd], device),
         g: tref(g, &[t, hv], device),
         beta: tref(beta, &[t, hv], device),
-        out: tmut(out, &[t, hv, vd], device),
+        out: bmut(out, &[t, hv, vd], device),
     };
     let opts = GatedDeltaPrefillOpts::default();
 
+    let ws_bytes = dev.exec.gated_delta_prefill_workspace_size(&shape, DType::Bf16, t);
+    let ws_ptr = dev.alloc(ws_bytes, MemoryKind::Device)?;
     let dt = timed(
         || {
             dev.exec.gated_delta_prefill(
@@ -396,6 +421,7 @@ fn prefill_case(dev: &mut Dev, shape: GatedDeltaShape, cu: Vec<i32>, label: Stri
                     pool_size,
                 },
                 &opts,
+                Workspace { ptr: ws_ptr, size: ws_bytes, lifetime: PhantomData },
             )?;
             Ok(())
         },
@@ -507,8 +533,6 @@ fn main() -> Result<()> {
     let many: Vec<i32> = (0..=512).map(|i| i * 8).collect();
     prefill_case(&mut dev, target, many, "512 seq x 8 tok".into())?;
 
-    let long_small: Vec<i32> = vec![0, 4096];
-    prefill_case(&mut dev, small, long_small, "1 seq x 4096 tok (small)".into())?;
 
     prefill_sweep(
         &mut dev,

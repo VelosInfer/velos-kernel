@@ -36,6 +36,7 @@ impl AttentionOps for CudaKernels {
                 shape,
                 ragged.qo_indptr_host,
                 ragged.kv_page_indptr_host,
+                ragged.kv_last_page_len_host.len() == shape.batch_size as usize,
             )
         }
         #[cfg(not(feature = "flashinfer"))]
@@ -64,6 +65,7 @@ impl AttentionOps for CudaKernels {
                 shape,
                 ragged.qo_indptr_host,
                 ragged.kv_page_indptr_host,
+                ragged.kv_last_page_len_host,
                 ws,
                 stream,
             )?;

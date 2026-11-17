@@ -192,6 +192,10 @@ pub struct PagedRagged<'a> {
     /// `[batch_size + 1]` page offsets (units of pages), host copy. Drives
     /// scheduling and yields the batch's total page count.
     pub kv_page_indptr_host: &'a [i32],
+    /// `[batch_size]` count of valid tokens in each request's last page, host copy
+    /// of [`last_page_len`](Self::last_page_len). Gives a backend whose scheduler
+    /// wants token counts the KV length of every request.
+    pub kv_last_page_len_host: &'a [i32],
     /// `[batch_size + 1]` query-row offsets. Device buffer of `i32`.
     pub qo_indptr: DevicePtr,
     /// `[batch_size + 1]` offsets into `page_indices`, in units of pages. Device

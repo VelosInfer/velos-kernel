@@ -152,7 +152,17 @@ pub trait MoeOps {
     /// `data.layout` and, when asked, gathers the activation rows into it:
     /// vLLM's `moe_permute` (CUTLASS flow) and `deepgemm_moe_permute` (DeepGEMM
     /// flow). See [`MoePermuteData`] for what each output holds.
+    ///
+    /// Scratch comes from `lc.workspace`, at least
+    /// [`moe_permute_workspace_size`](MoeOps::moe_permute_workspace_size) bytes.
     fn moe_permute(&self, data: MoePermuteData<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
+
+    /// Bytes of `lc.workspace` that [`moe_permute`](MoeOps::moe_permute) needs for
+    /// `tokens × k` slots over `experts` experts.
+    fn moe_permute_workspace_size(&self, tokens: usize, k: usize, experts: usize) -> usize {
+        let _ = (tokens, k, experts);
+        0
+    }
 
     /// Unpermute and reduce, vLLM's `moe_unpermute` followed by its shared-expert
     /// add. Per token `t`, the routed term

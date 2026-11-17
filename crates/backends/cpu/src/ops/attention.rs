@@ -382,6 +382,7 @@ mod tests {
         let ragged = PagedRagged {
             qo_indptr_host: &qo_indptr,
             kv_page_indptr_host: &page_indptr,
+            kv_last_page_len_host: &last_page_len,
             qo_indptr: dptr(&qo_indptr),
             page_indptr: dptr(&page_indptr),
             page_indices: dptr(&page_indices),

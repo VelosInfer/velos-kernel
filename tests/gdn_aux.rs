@@ -406,6 +406,23 @@ fn conv_matches_cpu_at_edge_widths() {
 }
 
 #[test]
+fn conv_matches_cpu_across_token_tiles() {
+    // Sequences that span several 64-token tiles, sit exactly on a tile edge or one
+    // token past it, and ones shorter than the window, all in one launch.
+    let lens = [150, 64, 65, 7, 0, 130, 2];
+    let slots = [5, 0, 3, 1, 2, 4, 6];
+    for dtype in DTYPES {
+        for w in [1, 4, 8] {
+            for use_initial_state in [true, false] {
+                let mut sp = ConvSpec::new(dtype, &lens, &slots, w);
+                sp.use_initial_state = use_initial_state;
+                check_conv(&format!("tiles w={w} init={use_initial_state}"), &sp);
+            }
+        }
+    }
+}
+
+#[test]
 fn conv_matches_cpu_at_model_geometry() {
     // conv_dim = 2*16*128 + 32*128 = 8192, kernel 4, a decode-style batch.
     let mut sp = ConvSpec::new(DType::Bf16, &[1, 1, 1], &[4, 0, 2], 4);

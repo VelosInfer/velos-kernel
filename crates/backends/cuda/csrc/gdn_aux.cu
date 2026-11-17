@@ -95,10 +95,21 @@ constexpr int kConvThreads = 128;
 /// `velos_causal_conv1d` status for a `width` outside `1..=kMaxConvWidth`.
 constexpr int kErrConvWidth = -2;
 
-/// One thread per (sequence, channel): the `W - 1` most recent inputs live in
-/// registers, seeded from the pool slot (or zeros) and written back at the end,
-/// so a thread reads and writes only its own state column. Tap `W - 1` takes the
-/// current token, as in the oracle.
+/// Tokens each thread walks before it stops; a sequence is split into tiles of
+/// this many tokens along the grid's `y` axis.
+constexpr int kConvTile = 64;
+
+/// One thread per (sequence, token tile, channel). The convolution has no
+/// recurrence: an output depends only on the `W - 1` inputs before it, so a tile
+/// seeds its window from `x` (or, before the sequence start, from the pool slot or
+/// zeros) instead of waiting for the previous tile. Tap `W - 1` takes the current
+/// token, as in the oracle.
+///
+/// The first tile of a sequence also writes the new state: it is the only tile
+/// that reads the slot, so every read and write of a slot is by one thread and
+/// needs no ordering against the other tiles. The state is the last `W - 1`
+/// inputs, taken from `x` directly (or from the old state when the sequence is
+/// shorter than that).
 template <typename E>
 __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restrict__ weight,
                                      E* __restrict__ out, E* pool, const int* __restrict__ cu,
@@ -106,9 +117,13 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restric
                                      int use_initial, int silu) {
   const int c = blockIdx.x * kConvThreads + threadIdx.x;
   if (c >= channels) return;
-  const int seq = blockIdx.y;
+  const int seq = blockIdx.z;
   const int t0 = cu[seq];
   const int t1 = cu[seq + 1];
+  const int ts = t0 + blockIdx.y * kConvTile;
+  const bool first = blockIdx.y == 0;
+  if (ts >= t1 && !first) return;
+  const int te = min(ts + kConvTile, t1);
   const int wm1 = width - 1;
   E* st = pool + ((int64_t)slots[seq] * channels + c) * wm1;
   const E* wrow = weight + (int64_t)c * width;
@@ -119,10 +134,36 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restric
 #pragma unroll
   for (int j = 0; j < kMaxConvWidth; ++j) {
     tap[j] = j < wm1 ? Conv<E>::to(wrow[j]) : 0.0f;
-    win[j] = (j < wm1 && use_initial) ? Conv<E>::to(st[j]) : 0.0f;
+    win[j] = 0.0f;
+    if (j < wm1) {
+      const int p = ts - wm1 + j;
+      if (p >= t0) {
+        win[j] = Conv<E>::to(x[(int64_t)p * channels + c]);
+      } else if (use_initial) {
+        win[j] = Conv<E>::to(st[p - t0 + wm1]);
+      }
+    }
   }
 
-  for (int t = t0; t < t1; ++t) {
+  // The state a later launch continues from is read here, before any write of it.
+  float last[kMaxConvWidth];
+  if (first) {
+#pragma unroll
+    for (int j = 0; j < kMaxConvWidth; ++j) {
+      last[j] = 0.0f;
+      if (j < wm1) {
+        const int p = t1 - wm1 + j;
+        if (p >= t0) {
+          last[j] = Conv<E>::to(x[(int64_t)p * channels + c]);
+        } else if (use_initial) {
+          last[j] = Conv<E>::to(st[p - t0 + wm1]);
+        }
+      }
+    }
+  }
+
+#pragma unroll 4
+  for (int t = ts; t < te; ++t) {
     const float xv = Conv<E>::to(x[(int64_t)t * channels + c]);
     float acc = wcur * xv;
 #pragma unroll
@@ -137,9 +178,11 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restric
     }
   }
 
+  if (first) {
 #pragma unroll
-  for (int j = 0; j < kMaxConvWidth; ++j) {
-    if (j < wm1) st[j] = Conv<E>::from(win[j]);
+    for (int j = 0; j < kMaxConvWidth; ++j) {
+      if (j < wm1) st[j] = Conv<E>::from(last[j]);
+    }
   }
 }
 
@@ -210,11 +253,13 @@ extern "C" int velos_gdn_gating(const void* a, const void* b, const float* a_log
 
 extern "C" int velos_causal_conv1d(const void* x, const void* weight, void* out, void* pool,
                                    const int* cu_seqlens, const int* state_indices,
-                                   int num_sequences, int channels, int width, int use_initial_state,
-                                   int silu, int dtype, void* stream) {
+                                   int num_sequences, int max_seq_len, int channels, int width,
+                                   int use_initial_state, int silu, int dtype, void* stream) {
   if (width < 1 || width > kMaxConvWidth) return kErrConvWidth;
   if (num_sequences == 0 || channels == 0) return 0;
-  const dim3 grid((unsigned)blocks_for(channels, kConvThreads), (unsigned)num_sequences);
+  const dim3 grid((unsigned)blocks_for(channels, kConvThreads),
+                  (unsigned)(max_seq_len > 0 ? blocks_for(max_seq_len, kConvTile) : 1),
+                  (unsigned)num_sequences);
   return by_dtype(dtype, [&](auto* tag) {
     using E = std::remove_pointer_t<decltype(tag)>;
     causal_conv1d_kernel<E><<<grid, kConvThreads, 0, (cudaStream_t)stream>>>(

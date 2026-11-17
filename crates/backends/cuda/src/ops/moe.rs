@@ -79,11 +79,22 @@ impl MoeOps for CudaKernels {
             0
         }
     }
+    fn moe_permute_workspace_size(&self, tokens: usize, k: usize, experts: usize) -> usize {
+        #[cfg(feature = "velos_kernels")]
+        return ffi::moe_permute_workspace_size(tokens, k, experts);
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (tokens, k, experts);
+            0
+        }
+    }
+
     fn moe_permute(&self, data: MoePermuteData<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
         const OP: &str = "moe_permute";
         #[cfg(feature = "velos_kernels")]
         {
             let d = check::permute(self.device, &data)?;
+            workspace(OP, lc, ffi::moe_permute_workspace_size(d.tokens, d.k, d.experts))?;
             let stream = raw_stream(OP, lc)?;
             let p = MoePermutePtrs {
                 ids: data.ids.ptr,
@@ -92,7 +103,7 @@ impl MoeOps for CudaKernels {
                 row_experts: data.row_experts.as_ref().map(|r| r.ptr),
                 slot_rows: data.slot_rows.ptr,
             };
-            ffi::moe_permute(OP, &p, (d.tokens, d.k, d.experts, d.rows), data.layout.align, stream)?;
+            ffi::moe_permute(OP, &p, (d.tokens, d.k, d.experts, d.rows), data.layout.align, (lc.workspace.ptr, lc.workspace.size), stream)?;
             if let (Some((out, x)), Some(hidden)) = (&data.gather, d.hidden) {
                 let row_bytes = hidden * x.desc.dtype.size_bytes();
                 let vec = row_bytes % 16 == 0 && aligned16(out.ptr) && aligned16(x.ptr);

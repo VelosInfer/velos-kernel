@@ -46,8 +46,7 @@ use hal_api_cpu::CpuBackend;
 /// The FFI wrapper is compiled only for this head dimension (returns -1 for
 /// anything else); every scenario must use it.
 const HEAD_DIM: usize = 256;
-/// Tokens per KV page. Scenarios keep each request's `kv_len <= PAGE_SIZE` so
-/// one request maps to exactly one page and the block table stays trivial.
+/// Tokens per KV page.
 const PAGE_SIZE: usize = 16;
 /// Absolute+relative tolerance for the CUDA bf16 output vs the CPU reference.
 #[cfg_attr(not(feature = "flashinfer"), allow(dead_code))]
@@ -180,8 +179,9 @@ struct Request {
     kv_len: usize,
 }
 
-/// A batch shape plus head config. Each request occupies its own single KV page
-/// (enforced: `kv_len <= PAGE_SIZE`), so page `i` belongs to request `i`.
+/// A batch shape plus head config. Each request owns `ceil(kv_len / PAGE_SIZE)`
+/// consecutive entries of the page table, which lists the physical pages in
+/// reverse order.
 struct Scenario {
     name: &'static str,
     requests: &'static [Request],
@@ -235,6 +235,7 @@ fn execute(
     let ragged = PagedRagged {
         qo_indptr_host,
         kv_page_indptr_host: page_indptr_host,
+        kv_last_page_len_host: last_page_len_host,
         qo_indptr: qo_indptr_ptr,
         page_indptr: page_indptr_ptr,
         page_indices: page_indices_ptr,
@@ -304,24 +305,27 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
         "num_qo_heads must be a multiple of num_kv_heads"
     );
     for r in sc.requests {
-        assert!(
-            r.kv_len <= PAGE_SIZE && r.kv_len >= r.qo_len,
-            "scenario keeps kv_len in [qo_len, PAGE_SIZE]"
-        );
+        assert!(r.kv_len >= r.qo_len && r.qo_len >= 1, "scenario keeps kv_len >= qo_len >= 1");
     }
 
     let batch = sc.requests.len();
     let total_rows: usize = sc.requests.iter().map(|r| r.qo_len).sum();
-    let num_pages = batch; // one page per request (kv_len <= PAGE_SIZE)
+    let pages_of = |r: &Request| r.kv_len.div_ceil(PAGE_SIZE);
+    let num_pages: usize = sc.requests.iter().map(pages_of).sum();
 
     let mut qo_indptr_host = vec![0i32];
     let mut page_indptr_host = vec![0i32];
     for (i, r) in sc.requests.iter().enumerate() {
         qo_indptr_host.push(qo_indptr_host[i] + r.qo_len as i32);
-        page_indptr_host.push(page_indptr_host[i] + 1);
+        page_indptr_host.push(page_indptr_host[i] + pages_of(r) as i32);
     }
-    let page_indices_host: Vec<i32> = (0..num_pages as i32).collect();
-    let last_page_len_host: Vec<i32> = sc.requests.iter().map(|r| r.kv_len as i32).collect();
+    // Physical pages in reverse order, so the page table is a real indirection.
+    let page_indices_host: Vec<i32> = (0..num_pages as i32).rev().collect();
+    let last_page_len_host: Vec<i32> = sc
+        .requests
+        .iter()
+        .map(|r| (r.kv_len - (pages_of(r) - 1) * PAGE_SIZE) as i32)
+        .collect();
 
     let round = |x: f32| bf16::from_f32(x).to_f32();
     let q: Vec<f32> = (0..total_rows * sc.num_qo_heads * HEAD_DIM)
@@ -422,6 +426,79 @@ fn mixed_prefill_and_decode_gqa() -> Result<()> {
             Request { qo_len: 1, kv_len: 9 }, // decode
         ],
         num_qo_heads: 4,
+        num_kv_heads: 2,
+        causal: true,
+    })
+}
+
+/// Long query chunks go to the Hopper (FA3-style) kernel under the `flashinfer`
+/// feature: every request has at least 128 query rows. Two requests with chunked
+/// causal prefill over several pages (one continuing a cached context, one whole),
+/// and the Qwen3.5 head layout (16 query heads over 2 KV heads).
+#[test]
+fn long_chunks_gqa_hopper() -> Result<()> {
+    run_scenario(&Scenario {
+        name: "long_chunks_gqa_hopper",
+        requests: &[
+            Request { qo_len: 160, kv_len: 300 },
+            Request { qo_len: 130, kv_len: 130 },
+        ],
+        num_qo_heads: 16,
+        num_kv_heads: 2,
+        causal: true,
+    })
+}
+
+/// The same chunks, non-causal.
+#[test]
+fn long_chunks_non_causal_hopper() -> Result<()> {
+    run_scenario(&Scenario {
+        name: "long_chunks_non_causal_hopper",
+        requests: &[Request { qo_len: 128, kv_len: 200 }],
+        num_qo_heads: 16,
+        num_kv_heads: 2,
+        causal: false,
+    })
+}
+
+/// Short requests ahead of long ones split the batch: the decode rows and the
+/// short chunk run on FA2, the two long chunks on Hopper, in one plan.
+#[test]
+fn short_then_long_splits_fa2_hopper() -> Result<()> {
+    run_scenario(&Scenario {
+        name: "short_then_long_splits_fa2_hopper",
+        requests: &[
+            Request { qo_len: 1, kv_len: 50 },
+            Request { qo_len: 20, kv_len: 100 },
+            Request { qo_len: 1, kv_len: 200 },
+            Request { qo_len: 160, kv_len: 300 },
+            Request { qo_len: 130, kv_len: 130 },
+        ],
+        num_qo_heads: 16,
+        num_kv_heads: 2,
+        causal: true,
+    })
+}
+
+/// A long chunk ahead of a decode row, and a decode row between two long chunks,
+/// do not split: the whole batch stays on FA2.
+#[test]
+fn long_before_short_stays_on_fa2() -> Result<()> {
+    run_scenario(&Scenario {
+        name: "long_before_short_stays_on_fa2",
+        requests: &[Request { qo_len: 160, kv_len: 300 }, Request { qo_len: 1, kv_len: 50 }],
+        num_qo_heads: 16,
+        num_kv_heads: 2,
+        causal: true,
+    })?;
+    run_scenario(&Scenario {
+        name: "short_between_long_stays_on_fa2",
+        requests: &[
+            Request { qo_len: 130, kv_len: 130 },
+            Request { qo_len: 1, kv_len: 50 },
+            Request { qo_len: 160, kv_len: 300 },
+        ],
+        num_qo_heads: 16,
         num_kv_heads: 2,
         causal: true,
     })

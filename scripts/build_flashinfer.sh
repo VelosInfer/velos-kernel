@@ -29,6 +29,9 @@ FI_DIR="$REPO_ROOT/third_party/flashinfer"
 # instead of flashinfer's nested 3rdparty/cutlass — one cutlass for the repo.
 CUT_DIR="$REPO_ROOT/third_party/cutlass"
 CSRC="$CRATE_DIR/csrc/flashinfer_ffi.cu"
+# The Hopper (FA3-style) prefill lives in its own translation unit, in a renamed
+# namespace, because its params/dispatch names clash with the FA2 ones (see the file).
+CSRC_SM90="$CRATE_DIR/csrc/flashinfer_sm90_ffi.cu"
 OUT_DIR="$CRATE_DIR/prebuilt/$ARCH"
 LIB="$OUT_DIR/libflashinfer_ffi.a"
 STAMP="$OUT_DIR/stamp.flashinfer.txt"
@@ -82,7 +85,7 @@ echo ">> using CCCL at $CCCL_ROOT"
 FI_SHA="$(git -C "$FI_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUT_SHA="$(git -C "$CUT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)"
-SRC_HASH="$(sha1sum "$CSRC" | cut -c1-12)"
+SRC_HASH="$(cat "$CSRC" "$CSRC_SM90" | sha1sum | cut -c1-12)"
 WANT="flashinfer=$FI_SHA cutlass=$CUT_SHA arch=$ARCH cuda=$CUDA_VER src=$SRC_HASH"
 
 # 3. Skip if the cached artifact already matches.
@@ -117,8 +120,18 @@ nvcc -std=c++17 -O3 \
   "${INCLUDES[@]}" \
   -c "$CSRC" -o "$OBJ"
 
-ar rcs "$LIB" "$OBJ"
-rm -f "$OBJ"
+# The Hopper unit needs the arch-specific sm_90a target (WGMMA / TMA).
+OBJ_SM90="$OUT_DIR/flashinfer_sm90_ffi.o"
+nvcc -std=c++17 -O3 \
+  -gencode "arch=compute_${SM}a,code=sm_${SM}a" \
+  --expt-relaxed-constexpr --expt-extended-lambda \
+  -Xcompiler -fPIC \
+  "${INCLUDES[@]}" \
+  -c "$CSRC_SM90" -o "$OBJ_SM90"
+
+rm -f "$LIB"
+ar rcs "$LIB" "$OBJ" "$OBJ_SM90"
+rm -f "$OBJ" "$OBJ_SM90"
 
 echo "$WANT" > "$STAMP"
 echo ">> done: $LIB"

@@ -42,14 +42,25 @@ impl Executor {
     /// Forwards to
     /// [`MoeOps::moe_permute`](crate::ops::moe::MoeOps::moe_permute) on the bound
     /// stream: groups the routed slots by expert and gathers their rows.
-    pub fn moe_permute(&self, data: MoePermuteData<'_>) -> Result<LaunchInfo> {
+    /// `workspace` is the op's scratch, sized by
+    /// [`moe_permute_workspace_size`](Executor::moe_permute_workspace_size).
+    pub fn moe_permute(&self, data: MoePermuteData<'_>, workspace: Workspace<'_>) -> Result<LaunchInfo> {
         let operands = [
             Operand { name: "ids", desc: data.ids.desc },
             Operand { name: "expert_offsets", desc: data.expert_offsets.desc },
             Operand { name: "row_tokens", desc: data.row_tokens.desc },
             Operand { name: "slot_rows", desc: data.slot_rows.desc },
         ];
-        self.intercept("moe_permute", &operands, || self.kernels().moe_permute(data, &self.launch_ctx()))
+        self.intercept("moe_permute", &operands, || {
+            let lc = LaunchCtx { stream: &*self.stream, workspace };
+            self.kernels().moe_permute(data, &lc)
+        })
+    }
+
+    /// Scratch bytes [`moe_permute`](Executor::moe_permute) needs for `tokens × k`
+    /// slots over `experts` experts on the bound backend.
+    pub fn moe_permute_workspace_size(&self, tokens: usize, k: usize, experts: usize) -> usize {
+        self.kernels().moe_permute_workspace_size(tokens, k, experts)
     }
 
     /// Forwards to

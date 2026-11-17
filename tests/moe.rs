@@ -263,7 +263,8 @@ fn permute(dev: &mut Dev, ids: &[i32], tokens: usize, k: usize, experts: usize, 
         slot_rows: dev.m(slot_rows, DType::I32, &[tokens, k]),
         gather: (hidden > 0).then(|| (dev.m(gathered, DType::Bf16, &[rows, hidden]), dev.r(x, DType::Bf16, &[tokens, hidden]))),
     };
-    dev.exec.moe_permute(data).expect("moe_permute");
+    let ws = dev.workspace(dev.exec.moe_permute_workspace_size(tokens, k, experts));
+    dev.exec.moe_permute(data, ws).expect("moe_permute");
     let bits: Vec<bf16> = dev.download(gathered, rows * hidden);
     (
         dev.download(offs, experts + 1),
