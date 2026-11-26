@@ -95,6 +95,41 @@ pub(crate) fn check_operands(
     Ok(())
 }
 
+/// [`check_operands`] for operands that may be *row-strided* windows of a wider
+/// matrix ([`TensorDesc::row_stride`](hal_api::tensor::TensorDesc::row_stride))
+/// rather than strictly contiguous; the device and dtype rules are the same.
+#[cfg(any(feature = "flashinfer", feature = "nccl", feature = "velos_kernels"))]
+pub(crate) fn check_operands_rows(
+    op: &'static str,
+    expected_device: DeviceId,
+    operands: &[Operand<'_>],
+) -> hal_api::error::Result<()> {
+    use hal_api::error::KernelError;
+    for o in operands {
+        if o.device != expected_device {
+            return Err(KernelError::DeviceMismatch {
+                op,
+                expected: expected_device,
+                actual: o.device,
+            });
+        }
+        if o.desc.dtype != operands[0].desc.dtype {
+            return Err(KernelError::DTypeMismatch {
+                op,
+                expected: operands[0].desc.dtype,
+                actual: o.desc.dtype,
+            });
+        }
+        if o.desc.row_stride().is_none() {
+            return Err(KernelError::UnsupportedConfig {
+                op,
+                detail: "operands must be contiguous, or windows of rows that are packed inside and a fixed stride apart".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Shared operand validation for the norm family. Returns `(rows, hidden)` on
 /// success. Both `rms_norm` and `gemma_rms_norm` have the identical operand
 /// contract (`input`/`out` same shape, `weight` == `[hidden]`, one dtype,

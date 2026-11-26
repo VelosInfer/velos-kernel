@@ -9,6 +9,7 @@ CUDA 通过薄 C ABI 调用 FlashInfer，没有复制或重写其采样内核。
 对外只有两个入口，由参数里的枚举选择 kernel：
 
 - `exec.sample(SamplingArgs, ws)`：输出 token。`source: SamplingInput` × `filter: SamplingFilter` 选 kernel。
+  组合 kernel 的中间矩阵放在 `SamplingArgs::temps`（见下文）。
 - `exec.sampling_transform(SamplingTransformArgs, ws)`：输出矩阵。`transform: SamplingTransform` 选 kernel。
 
 每个枚举变体只携带它的 kernel 实际读取的参数。`SamplingOp` 保留为内部 kernel 编号，
@@ -51,17 +52,34 @@ CUDA 通过薄 C ABI 调用 FlashInfer，没有复制或重写其采样内核。
   GPU 不会把 tensor 值拷回主机检查，tensor 阈值和 indices 值合法性由调用方保证。
   metadata 和标量参数错误同步返回。输入、输出及 workspace 不能重叠。
 
-## 工作区和执行
+## 临时矩阵与工作区
 
+组合 kernel（`TopKTopP`）在两个阶段之间要传递 `[rows, vocab]` 的 F32 矩阵。它们和输入一样大，
+所以是调用方分配的普通 tensor 操作数（`SamplingArgs::temps`），不属于 workspace，
+调用方按 tensor 精确计量。个数由 `args.temp_matrices()` 给出（也可用
+`SamplingOp::temp_matrices(order)` 在操作数建好之前查询），先填 `first` 再填 `second`；
+个数或形状不对返回 `InvalidArgument` / `ShapeMismatch`。launch 之后内容不再有意义，
+同一条 stream 上的下一次 launch 可以复用同一批 tensor。
+
+| 组合 | `first` | `second` |
+| --- | --- | --- |
+| `Logits` + `TopKTopP`，`TopKFirst` | top-k 掩码后的 logits | `first` 的 softmax |
+| `Logits` + `TopKTopP`，`Joint` | 输入的 softmax | 不用 |
+| `Probs` + `TopKTopP`，`TopKFirst` | top-k renorm 后的概率 | 不用 |
+| 其他 | 不用 | 不用 |
+
+workspace 只放 kernel 自己的小状态（radix 直方图、分块 softmax 的部分结果），
 先调用 `exec.sampling_workspace_size(op, rows, vocab)`（`op` 取 `args.op()`，或在初始化时直接
 指定最大配置，如 `TopKTopPSamplingFromLogits`），再用设备 allocator 分配相应字节数
 （256 字节对齐），以 `Workspace` 作为 Executor 方法的第二个参数传入。
 Executor 将其借用到本次 `LaunchCtx`，不把临时借用存成 `'static`。零需求可传 size=0 的 workspace。
 
-CPU 的查询返回 0，参考实现使用 host 临时向量。CUDA 查询是保守大小，combined 为两张
-临时矩阵加可复用 scratch，覆盖两种过滤模式。后续可在不改变语义的情况下优化工作区大小。
+CPU 的查询返回 0，参考实现使用 host 临时向量，不读写 `temps`（形状和个数照样检查，
+两个后端接受的参数一致）。CUDA 的查询是保守大小，覆盖两种过滤模式：组合 kernel 取 radix 状态
+（每行约 3 KiB）与分块 softmax 的部分结果（只在 rows ≤ 128 时用）两者的较大者。
 CUDA launch 不分配设备内存、不同步；所有依赖操作和 radix 状态清零均在传入 stream 上。
 调用方必须保证 tensor/workspace 活到 stream 完成，同一工作区不能在不同 stream 上并发复用。
+输入、输出、`temps` 和 workspace 两两不能重叠。
 
 ## 随机状态
 

@@ -60,6 +60,7 @@
 //! ├── error.rs    DriverError / CUresult -> KernelError mapping (cuda feature)
 //! ├── context.rs  CudaCtx: properties, capabilities, handles  (cuda feature)
 //! ├── stream.rs   CudaStreamHandle / CudaEventHandle          (cuda feature)
+//! ├── graph.rs    CudaGraphCapture: stream-capture CUDA graphs (cuda feature)
 //! ├── alloc.rs    CudaAllocator: raw cuMemAlloc behind DevicePtr (cuda feature)
 //! ├── vmem.rs     CudaVirtualMemory: VMM reserve/map          (cuda feature)
 //! ├── green.rs    CudaRootPartition: green-context SM splits  (cuda feature)
@@ -88,6 +89,8 @@ mod alloc;
 mod context;
 #[cfg(feature = "cuda")]
 mod error;
+#[cfg(feature = "cuda")]
+mod graph;
 #[cfg(feature = "cuda")]
 mod green;
 #[cfg(feature = "cuda")]

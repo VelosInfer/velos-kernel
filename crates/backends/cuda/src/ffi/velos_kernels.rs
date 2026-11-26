@@ -66,6 +66,32 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    fn velos_embedding_gather(
+        table: *const c_void,
+        ids: *const i32,
+        out: *mut c_void,
+        rows: i64,
+        row_bytes: i64,
+        tokens: i64,
+        vocab_start: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_paged_kv_append(
+        k: *const c_void,
+        v: *const c_void,
+        slots: *const i32,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        tokens: i64,
+        row_bytes: i64,
+        k_page_bytes: i64,
+        k_slot_bytes: i64,
+        v_page_bytes: i64,
+        v_slot_bytes: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
     fn velos_quantize_fp8(
         src: *const c_void,
         packed_out: *mut c_void,
@@ -97,6 +123,7 @@ unsafe extern "C" {
 
     fn velos_moe_permute(
         ids: *const i32,
+        token_mask: *const i32,
         offsets: *mut i32,
         row_tokens: *mut i32,
         row_experts: *mut i32,
@@ -124,12 +151,30 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    fn velos_moe_permute_gather_small(
+        ids: *const i32,
+        token_mask: *const i32,
+        offsets: *mut i32,
+        row_tokens: *mut i32,
+        row_experts: *mut i32,
+        slot_rows: *mut i32,
+        x: *const c_void,
+        out: *mut c_void,
+        tokens: i32,
+        k: i32,
+        experts: i32,
+        rows: i32,
+        row_bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+
     fn velos_moe_unpermute(
         expert_out: *const c_void,
         weights: *const f32,
         slot_rows: *const i32,
         shared: *const c_void,
         gate: *const c_void,
+        residual: *const c_void,
         out: *mut c_void,
         tokens: i32,
         k: i32,
@@ -310,6 +355,69 @@ pub(crate) fn cast(
     check_ffi(op, src_dtype, status)
 }
 
+/// Enqueues the embedding row gather: `out[t, :] = table[ids[t] - vocab_start, :]`
+/// for `t` in `0..tokens`, and a zero row where the id is outside
+/// `[vocab_start, vocab_start + rows)`. `table` is `[rows, row_bytes]` bytes,
+/// `ids` `tokens` device-resident `i32`s, `out` `[tokens, row_bytes]` bytes; the
+/// ids are read when the kernel runs, not when it is enqueued.
+pub(crate) fn embedding_gather(
+    op: &'static str,
+    out: DevicePtr,
+    table: DevicePtr,
+    ids: DevicePtr,
+    rows: usize,
+    row_bytes: usize,
+    tokens: usize,
+    vocab_start: u32,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let status = unsafe {
+        velos_embedding_gather(
+            addr(table) as *const c_void,
+            addr(ids) as *const i32,
+            addr(out) as *mut c_void,
+            rows as i64,
+            row_bytes as i64,
+            tokens as i64,
+            i64::from(vocab_start),
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, dtype, status)
+}
+
+/// Enqueues the paged KV append: token `t`'s key and value rows go to the
+/// `(page, slot)` pair `slots[t]` of the two caches, at byte offset
+/// `page * *_page_bytes + slot * *_slot_bytes` from each cache's page 0.
+pub(crate) fn paged_kv_append(
+    op: &'static str,
+    a: &hal_api::ops::transform::PagedKvAppend<'_>,
+    tokens: usize,
+    row: usize,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let dtype = a.k.desc.dtype;
+    let elem = dtype.size_bytes() as i64;
+    let status = unsafe {
+        velos_paged_kv_append(
+            addr(a.k.ptr) as *const c_void,
+            addr(a.v.ptr) as *const c_void,
+            addr(a.slots.ptr) as *const i32,
+            addr(a.k_cache.ptr) as *mut c_void,
+            addr(a.v_cache.ptr) as *mut c_void,
+            tokens as i64,
+            (row as i64) * elem,
+            a.k_strides[0] * elem,
+            a.k_strides[1] * elem,
+            a.v_strides[0] * elem,
+            a.v_strides[1] * elem,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, dtype, status)
+}
+
 /// Maps a [`ScaleLayout`] to the C ABI's `scale_layout` selector (0 = row-major,
 /// 1 = MN-major TMA-aligned), or `None` for a layout the kernel cannot emit.
 fn scale_layout_code(layout: ScaleLayout) -> Option<i32> {
@@ -434,6 +542,8 @@ pub(crate) fn moe_topk_softmax(
 /// Device pointers of one slot permutation.
 pub(crate) struct MoePermutePtrs {
     pub(crate) ids: DevicePtr,
+    /// `[tokens]` i32: a negative entry drops the token's slots.
+    pub(crate) token_mask: Option<DevicePtr>,
     pub(crate) offsets: DevicePtr,
     pub(crate) row_tokens: DevicePtr,
     pub(crate) row_experts: Option<DevicePtr>,
@@ -460,6 +570,7 @@ pub(crate) fn moe_permute(
     let status = unsafe {
         velos_moe_permute(
             addr(p.ids) as *const i32,
+            p.token_mask.map_or(core::ptr::null(), |m| addr(m) as *const i32),
             addr(p.offsets) as *mut i32,
             addr(p.row_tokens) as *mut i32,
             p.row_experts.map_or(core::ptr::null_mut(), |r| addr(r) as *mut i32),
@@ -505,6 +616,56 @@ pub(crate) fn moe_gather(
     check_moe(op, DType::U8, status)
 }
 
+/// Largest batch [`moe_permute_gather_small`] takes, mirroring `kFusedMax*` in
+/// `csrc/moe.cu`: slots, permuted rows and experts one block holds.
+const FUSED_MAX_SLOTS: usize = 32;
+const FUSED_MAX_ROWS: usize = 32;
+const FUSED_MAX_EXPERTS: usize = 1024;
+
+/// Whether the permutation of `slots` slots over `experts` experts into `rows`
+/// rows with `align`-aligned segments can run as the single fused launch of
+/// [`moe_permute_gather_small`]: the tight layout and a small batch.
+pub(crate) fn permute_gather_small_fits(slots: usize, experts: usize, rows: usize, align: usize) -> bool {
+    align == 1
+        && (1..=FUSED_MAX_SLOTS).contains(&slots)
+        && (1..=FUSED_MAX_EXPERTS).contains(&experts)
+        && (slots..=FUSED_MAX_ROWS).contains(&rows)
+}
+
+/// The slot permutation and the activation gather in one launch, for the batches
+/// [`permute_gather_small_fits`] accepts, with 16-byte-aligned `out` / `x` rows of
+/// `row_bytes` (a multiple of 16). The same outputs as [`moe_permute`] then
+/// [`moe_gather`].
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel input")]
+pub(crate) fn moe_permute_gather_small(
+    op: &'static str,
+    p: &MoePermutePtrs,
+    (out, x): (DevicePtr, DevicePtr),
+    (tokens, k, experts, rows): (usize, usize, usize, usize),
+    row_bytes: usize,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let status = unsafe {
+        velos_moe_permute_gather_small(
+            addr(p.ids) as *const i32,
+            p.token_mask.map_or(core::ptr::null(), |m| addr(m) as *const i32),
+            addr(p.offsets) as *mut i32,
+            addr(p.row_tokens) as *mut i32,
+            p.row_experts.map_or(core::ptr::null_mut(), |r| addr(r) as *mut i32),
+            addr(p.slot_rows) as *mut i32,
+            addr(x) as *const c_void,
+            addr(out) as *mut c_void,
+            tokens as i32,
+            k as i32,
+            experts as i32,
+            rows as i32,
+            row_bytes,
+            stream as *mut c_void,
+        )
+    };
+    check_moe(op, DType::U8, status)
+}
+
 /// Device pointers of one unpermute.
 pub(crate) struct MoeUnpermutePtrs {
     pub(crate) out: DevicePtr,
@@ -513,6 +674,7 @@ pub(crate) struct MoeUnpermutePtrs {
     pub(crate) slot_rows: DevicePtr,
     pub(crate) shared: Option<DevicePtr>,
     pub(crate) gate: Option<DevicePtr>,
+    pub(crate) residual: Option<DevicePtr>,
 }
 
 /// Enqueues the unpermute of `[tokens, k]` slots over `[rows, hidden]` expert
@@ -533,6 +695,7 @@ pub(crate) fn moe_unpermute(
             addr(p.slot_rows) as *const i32,
             opt(p.shared),
             opt(p.gate),
+            opt(p.residual),
             addr(p.out) as *mut c_void,
             tokens as i32,
             k as i32,

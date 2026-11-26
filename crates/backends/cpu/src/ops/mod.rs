@@ -94,6 +94,39 @@ pub(crate) fn check_operands(
     Ok(())
 }
 
+/// [`check_operands`] for operands that may be *row-strided* windows of a wider
+/// matrix ([`TensorDesc::row_stride`]) rather than strictly contiguous; the
+/// device and dtype rules are the same.
+pub(crate) fn check_operands_rows(
+    op: &'static str,
+    expected_device: DeviceId,
+    operands: &[Operand<'_>],
+) -> Result<()> {
+    for o in operands {
+        if o.device != expected_device {
+            return Err(KernelError::DeviceMismatch {
+                op,
+                expected: expected_device,
+                actual: o.device,
+            });
+        }
+        if o.desc.dtype != operands[0].desc.dtype {
+            return Err(KernelError::DTypeMismatch {
+                op,
+                expected: operands[0].desc.dtype,
+                actual: o.desc.dtype,
+            });
+        }
+        if o.desc.row_stride().is_none() {
+            return Err(KernelError::UnsupportedConfig {
+                op,
+                detail: "cpu reference backend accepts contiguous operands, or windows of rows packed inside and a fixed stride apart".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolves a device pointer to a host address. Valid only because this
 /// backend stores virtual addresses in `DevicePtr::base`. Byte-typed;
 /// kernels cast to their element type after dtype dispatch.

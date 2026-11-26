@@ -80,6 +80,14 @@ pub struct MoePermuteData<'a> {
     /// Optional activation gather `(permuted [R, H], x [T, H])`, one floating
     /// dtype: `permuted[p] = x[row_tokens[p]]`, zero where `row_tokens[p] < 0`.
     pub gather: Option<(TensorMut<'a>, TensorRef<'a>)>,
+    /// Optional `[T]`, `i32`: which tokens are real. A token whose entry is negative is
+    /// padding (the convention of
+    /// [`PAD_STATE_SLOT`](crate::ops::gated_delta::PAD_STATE_SLOT), so a batch's state-slot
+    /// table can be passed as it is): all of its slots are dropped as if `ids` held an id
+    /// outside `0..E`, so it reads no expert and takes no row. A batch padded to a fixed
+    /// size (a CUDA graph's bucket) uses this to keep its padding rows from making the
+    /// experts read more weights.
+    pub token_mask: Option<TensorRef<'a>>,
 }
 
 /// Device operands for one [`MoeOps::moe_unpermute`] call.
@@ -103,6 +111,10 @@ pub struct MoeUnpermuteData<'a> {
     /// Pre-activation gate on [`shared`](Self::shared), `[T, 1]`. Requires
     /// `shared`.
     pub shared_gate: Option<TensorRef<'a>>,
+    /// A residual `[T, H]` added last: `out[t] = round(residual[t] + v)`, where `v` is
+    /// what `out[t]` would hold without it. A decoder layer passes its input here to
+    /// skip a separate add kernel; the rounding is that of the add it replaces.
+    pub residual: Option<TensorRef<'a>>,
 }
 /// Mixture-of-experts operations.
 ///
@@ -291,6 +303,7 @@ pub mod validation {
             Some((&data.row_tokens.desc, data.row_tokens.device)),
             Some((&data.slot_rows.desc, data.slot_rows.device)),
             data.row_experts.as_ref().map(|r| (&r.desc, r.device)),
+            data.token_mask.as_ref().map(|m| (&m.desc, m.device)),
         ];
         for (d, at) in i32_operands.into_iter().flatten() {
             operand(OP, device, at, d, Some(DType::I32))?;
@@ -317,6 +330,9 @@ pub mod validation {
         }
         fits_i32(OP, "rows", rows.max(tokens * k))?;
         shape(OP, "slot_rows", &data.slot_rows.desc, &[tokens, k])?;
+        if let Some(m) = &data.token_mask {
+            shape(OP, "token_mask", &m.desc, &[tokens])?;
+        }
         if let Some(r) = &data.row_experts {
             shape(OP, "row_experts", &r.desc, &[rows])?;
         }
@@ -390,6 +406,10 @@ pub mod validation {
             }
             operand(OP, device, g.device, &g.desc, Some(dtype))?;
             shape(OP, "shared_gate", &g.desc, &[tokens, 1])?;
+        }
+        if let Some(r) = &data.residual {
+            operand(OP, device, r.device, &r.desc, Some(dtype))?;
+            shape(OP, "residual", &r.desc, &[tokens, hidden])?;
         }
         fits_i32(OP, "expert rows", rows)?;
         Ok((tokens, k, hidden, rows))

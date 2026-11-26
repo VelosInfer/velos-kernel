@@ -244,10 +244,11 @@ fn activations(tokens: usize, hidden: usize) -> Vec<bf16> {
     bf16s(tokens * hidden, 4242 + hidden, 3.0)
 }
 
-fn permute(dev: &mut Dev, ids: &[i32], tokens: usize, k: usize, experts: usize, align: usize, hidden: usize) -> Permutation {
+fn permute(dev: &mut Dev, ids: &[i32], mask: Option<&[i32]>, tokens: usize, k: usize, experts: usize, align: usize, hidden: usize) -> Permutation {
     let layout = MoeLayout { align };
     let rows = layout.capacity(tokens * k, experts);
     let ids_d = dev.upload(ids);
+    let mask_d = mask.map(|m| dev.upload(m));
     let offs = dev.alloc((experts + 1) * 4, MemoryKind::Device);
     let row_tokens = dev.upload(&vec![-9i32; rows]);
     let row_experts = dev.upload(&vec![-9i32; rows]);
@@ -256,6 +257,7 @@ fn permute(dev: &mut Dev, ids: &[i32], tokens: usize, k: usize, experts: usize, 
     let gathered = dev.upload(&vec![bf16::from_f32(1234.0); rows * hidden]);
     let data = MoePermuteData {
         ids: dev.r(ids_d, DType::I32, &[tokens, k]),
+        token_mask: mask_d.map(|m| dev.r(m, DType::I32, &[tokens])),
         layout,
         expert_offsets: dev.m(offs, DType::I32, &[experts + 1]),
         row_tokens: dev.m(row_tokens, DType::I32, &[rows]),
@@ -279,43 +281,104 @@ fn permute(dev: &mut Dev, ids: &[i32], tokens: usize, k: usize, experts: usize, 
 /// produce it exactly — from an empty batch to one wide enough to spread over
 /// the whole permutation block and an expert count that limits its warps — in
 /// the tight layout and DeepGEMM's 128-row one, gathering 16-byte rows (64
-/// bf16) and ragged ones (3 bf16, the byte path).
+/// bf16) and ragged ones (3 bf16, the byte path). The small tight batches of a
+/// decode step take the fused single-block kernel on CUDA: the shapes around its
+/// limits (32 slots, 1024 experts) check both sides of each, and a 2048-wide row
+/// is the model's own.
 #[test]
 fn permute_matches_across_backends() {
-    let shapes = [(0, 8, 256), (1, 8, 256), (3, 2, 4), (1000, 8, 256), (8192, 8, 256), (300, 4, 4096), (50, 1, 7)];
+    let shapes = [
+        (0, 8, 256),
+        (1, 8, 256),
+        (3, 2, 4),
+        (3, 8, 256),
+        (4, 8, 256),
+        (5, 8, 256),
+        (4, 8, 1024),
+        (4, 8, 1025),
+        (1000, 8, 256),
+        (8192, 8, 256),
+        (300, 4, 4096),
+        (50, 1, 7),
+    ];
     for (tokens, k, experts) in shapes {
-        let ids = route_ids(tokens * k, experts, tokens + experts);
-        for (align, hidden) in [(1, 64), (128, 64), (1, 3), (128, 0)] {
-            let label = format!("permute t{tokens} k{k} e{experts} align{align} h{hidden}");
-            cross_check(&label, false, |d| permute(d, &ids, tokens, k, experts, align, hidden), |l, got, want| {
-                assert_eq!(got.0, want.0, "[{l}] expert_offsets");
-                assert_eq!(got.1, want.1, "[{l}] row_tokens");
-                assert_eq!(got.2, want.2, "[{l}] row_experts");
-                assert_eq!(got.3, want.3, "[{l}] slot_rows");
-                assert!(got.4 == want.4, "[{l}] gathered rows differ");
-            });
-            let (offs, rows, row_experts, slot_rows, gathered) = permute(&mut cpu(), &ids, tokens, k, experts, align, hidden);
-            assert!(offs.iter().all(|&o| o as usize % align == 0), "[{label}] segments start on the alignment");
-            let x = activations(tokens, hidden);
-            for (s, &r) in slot_rows.iter().enumerate() {
-                if r >= 0 {
-                    let r = r as usize;
-                    assert_eq!(rows[r] as usize, s / k, "[{label}] row of slot {s} reads its token");
-                    assert_eq!(row_experts[r], ids[s], "[{label}] row of slot {s} belongs to its expert");
-                    let t = s / k;
-                    assert!(
-                        gathered[r * hidden..(r + 1) * hidden].iter().zip(&x[t * hidden..(t + 1) * hidden]).all(|(g, v)| *g == v.to_bits()),
-                        "[{label}] row {r} gathers token {t}"
-                    );
-                } else {
-                    assert!(!(0..experts as i32).contains(&ids[s]), "[{label}] only bad ids drop");
-                }
+        check_permutation(tokens, k, experts, &route_ids(tokens * k, experts, tokens + experts), None);
+    }
+}
+
+/// A decode step's few slots with ids outside `0..experts` among them: the fused
+/// kernel must drop them as the sort does (no row, `slot_rows` of -1, a zero
+/// padding row at the end), including every slot of a token.
+#[test]
+fn permute_drops_bad_ids_in_small_batches() {
+    for (tokens, k, experts) in [(1, 8, 256), (3, 8, 256), (4, 8, 64), (2, 3, 5)] {
+        let mut ids = route_ids(tokens * k, experts, 17 * tokens + experts);
+        for (i, bad) in [-1, experts as i32, i32::MIN, experts as i32 + 99].into_iter().enumerate() {
+            let at = (i * 5 + 1) % ids.len();
+            ids[at] = bad;
+        }
+        let first = k.min(ids.len());
+        ids[..first].fill(-1); // the first token loses every slot
+        check_permutation(tokens, k, experts, &ids, None);
+    }
+}
+
+/// A decode step padded to its graph bucket: the padding tokens carry a negative
+/// mask entry and must not take a row, whatever ids they hold. Every other token
+/// routes as without the mask. Shapes cover the fused kernel and the general
+/// ones, a fully masked batch, and the mask with bad ids in the mix.
+#[test]
+fn permute_skips_masked_tokens() {
+    for (tokens, k, experts) in [(1, 8, 256), (3, 8, 256), (4, 8, 256), (8, 8, 256), (5, 3, 7), (300, 8, 256), (1000, 4, 64)] {
+        let mut ids = route_ids(tokens * k, experts, 29 * tokens + experts);
+        ids[0] = -1;
+        let masks: [Vec<i32>; 3] = [
+            (0..tokens).map(|t| if t + 1 == tokens { -1 } else { 0 }).collect(),
+            (0..tokens).map(|t| if t % 3 == 1 { -7 } else { t as i32 }).collect(),
+            vec![-1; tokens],
+        ];
+        for mask in &masks {
+            check_permutation(tokens, k, experts, &ids, Some(mask));
+        }
+    }
+}
+
+/// One routing table over every backend, layout and row width: the outputs must
+/// agree exactly, and each slot's row must hold its token's activations.
+fn check_permutation(tokens: usize, k: usize, experts: usize, ids: &[i32], mask: Option<&[i32]>) {
+    let wide: &[(usize, usize)] = if tokens * k <= 512 { &[(1, 2048)] } else { &[] };
+    for &(align, hidden) in [(1, 64), (128, 64), (1, 3), (128, 0)].iter().chain(wide) {
+        let label = format!("permute t{tokens} k{k} e{experts} align{align} h{hidden}");
+        cross_check(&label, false, |d| permute(d, ids, mask, tokens, k, experts, align, hidden), |l, got, want| {
+            assert_eq!(got.0, want.0, "[{l}] expert_offsets");
+            assert_eq!(got.1, want.1, "[{l}] row_tokens");
+            assert_eq!(got.2, want.2, "[{l}] row_experts");
+            assert_eq!(got.3, want.3, "[{l}] slot_rows");
+            assert!(got.4 == want.4, "[{l}] gathered rows differ");
+        });
+        let (offs, rows, row_experts, slot_rows, gathered) = permute(&mut cpu(), ids, mask, tokens, k, experts, align, hidden);
+        assert!(offs.iter().all(|&o| o as usize % align == 0), "[{label}] segments start on the alignment");
+        let x = activations(tokens, hidden);
+        for (s, &r) in slot_rows.iter().enumerate() {
+            if r >= 0 {
+                assert!(mask.is_none_or(|m| m[s / k] >= 0), "[{label}] masked slot {s} took a row");
+                let r = r as usize;
+                assert_eq!(rows[r] as usize, s / k, "[{label}] row of slot {s} reads its token");
+                assert_eq!(row_experts[r], ids[s], "[{label}] row of slot {s} belongs to its expert");
+                let t = s / k;
+                assert!(
+                    gathered[r * hidden..(r + 1) * hidden].iter().zip(&x[t * hidden..(t + 1) * hidden]).all(|(g, v)| *g == v.to_bits()),
+                    "[{label}] row {r} gathers token {t}"
+                );
+            } else {
+                let masked = mask.is_some_and(|m| m[s / k] < 0);
+                assert!(masked || !(0..experts as i32).contains(&ids[s]), "[{label}] only bad ids and masked tokens drop");
             }
-            for (r, &t) in rows.iter().enumerate() {
-                if t < 0 {
-                    assert_eq!(row_experts[r], -1, "[{label}] padding row {r} has no expert");
-                    assert!(gathered[r * hidden..(r + 1) * hidden].iter().all(|&g| g == 0), "[{label}] padding row {r} is zero");
-                }
+        }
+        for (r, &t) in rows.iter().enumerate() {
+            if t < 0 {
+                assert_eq!(row_experts[r], -1, "[{label}] padding row {r} has no expert");
+                assert!(gathered[r * hidden..(r + 1) * hidden].iter().all(|&g| g == 0), "[{label}] padding row {r} is zero");
             }
         }
     }
@@ -341,7 +404,7 @@ impl Gemm {
     fn routed(tokens: usize, top_k: usize, experts: usize, n: usize, k: usize) -> Self {
         let rows = tokens * top_k;
         let ids = route_ids(rows, experts, 31 * tokens + n);
-        let (offsets, ..) = permute(&mut cpu(), &ids, tokens, top_k, experts, 1, 0);
+        let (offsets, ..) = permute(&mut cpu(), &ids, None, tokens, top_k, experts, 1, 0);
         Self { n, k, experts, rows, a: bf16s(rows * k, 11, 1.0), b: bf16s(experts * n * k, 977, 0.5), offsets }
     }
 
@@ -433,8 +496,8 @@ fn grouped_gemm_rejects_forms_of_the_other_entry_point() {
 
 
 /// `out[t] = round(Σⱼ w·y[row])` plus vLLM's gated shared term over
-/// `[rows, hidden]` expert outputs.
-fn unpermute(dev: &mut Dev, tokens: usize, k: usize, hidden: usize, shared: bool, gate: bool) -> Vec<f32> {
+/// `[rows, hidden]` expert outputs, and a residual when asked.
+fn unpermute(dev: &mut Dev, tokens: usize, k: usize, hidden: usize, shared: bool, gate: bool, residual: bool) -> Vec<f32> {
     let rows = tokens * k;
     let y = dev.upload(&bf16s(rows * hidden, 5, 4.0));
     let w: Vec<f32> = (0..rows).map(|i| sample(7 + i) + 0.5).collect();
@@ -447,6 +510,7 @@ fn unpermute(dev: &mut Dev, tokens: usize, k: usize, hidden: usize, shared: bool
     let (w, slot_rows) = (dev.upload(&w), dev.upload(&slot_rows));
     let shared = shared.then(|| dev.upload(&bf16s(tokens * hidden, 99, 2.0)));
     let gate = gate.then(|| dev.upload(&bf16s(tokens, 3, 8.0)));
+    let residual = residual.then(|| dev.upload(&bf16s(tokens * hidden, 123, 6.0)));
     let out = dev.alloc(tokens * hidden * 2, MemoryKind::Device);
     let data = MoeUnpermuteData {
         out: dev.m(out, DType::Bf16, &[tokens, hidden]),
@@ -455,6 +519,7 @@ fn unpermute(dev: &mut Dev, tokens: usize, k: usize, hidden: usize, shared: bool
         slot_rows: dev.r(slot_rows, DType::I32, &[tokens, k]),
         shared: shared.map(|s| dev.r(s, DType::Bf16, &[tokens, hidden])),
         shared_gate: gate.map(|g| dev.r(g, DType::Bf16, &[tokens, 1])),
+        residual: residual.map(|r| dev.r(r, DType::Bf16, &[tokens, hidden])),
     };
     let info = dev.exec.moe_unpermute(data).expect("moe_unpermute");
     eprintln!("  variant {:?}", info.variant);
@@ -462,16 +527,34 @@ fn unpermute(dev: &mut Dev, tokens: usize, k: usize, hidden: usize, shared: bool
 }
 
 /// The vectorised and scalar paths (a `hidden` of 100 bf16 is not a whole
-/// number of 16-byte vectors), with and without the (gated) shared term. Both
-/// backends round at the same points, so they agree to a bf16 step.
+/// number of 16-byte vectors), with and without the (gated) shared term and the
+/// residual. Both backends round at the same points, so they agree to a bf16 step.
 #[test]
 fn unpermute_matches_across_backends() {
     for (tokens, k, hidden) in [(5, 8, 2048), (3, 2, 100), (1, 1, 8)] {
-        for (shared, gate) in [(false, false), (true, false), (true, true)] {
-            let label = format!("unpermute t{tokens} k{k} h{hidden} shared={shared} gate={gate}");
-            cross_check(&label, false, |d| unpermute(d, tokens, k, hidden, shared, gate), |l, got, want| {
+        for (shared, gate, residual) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, true, true)] {
+            let label = format!("unpermute t{tokens} k{k} h{hidden} shared={shared} gate={gate} residual={residual}");
+            cross_check(&label, false, |d| unpermute(d, tokens, k, hidden, shared, gate, residual), |l, got, want| {
                 assert_close(l, got, want, TOL)
             });
+        }
+    }
+}
+
+/// The residual folded into the unpermute is the add it replaces: the same bits
+/// as an unpermute without it followed by `out + residual`.
+#[test]
+fn unpermute_residual_is_the_add_it_replaces() {
+    for (tokens, k, hidden) in [(1, 8, 2048), (5, 8, 2048), (3, 2, 100)] {
+        let (plain, fused) = (|dev: &mut Dev| unpermute(dev, tokens, k, hidden, true, true, false), |dev: &mut Dev| unpermute(dev, tokens, k, hidden, true, true, true));
+        let res = widen(&bf16s(tokens * hidden, 123, 6.0));
+        for (label, ctx) in backends(false) {
+            let mut dev = Dev::new(&ctx);
+            let (a, b) = (plain(&mut dev), fused(&mut dev));
+            for i in 0..a.len() {
+                let want = bf16::from_f32(res[i] + a[i]).to_f32();
+                assert_eq!(b[i], want, "[{label} t{tokens} h{hidden}] element {i}");
+            }
         }
     }
 }

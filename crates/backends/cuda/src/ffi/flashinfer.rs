@@ -55,6 +55,21 @@ fn hopper_cut(qo_indptr_host: &[i32], batch: usize, have_kv_tails: bool) -> usiz
     if have_kv_tails && lens.skip(first).all(long) { first } else { batch }
 }
 
+/// First request of the Hopper group for `shape`'s batch.
+///
+/// A graph-stable plan never uses the Hopper kernel: whether a batch splits
+/// between the two kernels depends on its request lengths, and a captured launch
+/// cannot change which kernels it runs.
+fn split_point(shape: &PagedPrefillShape, qo_indptr_host: &[i32], have_kv_tails: bool) -> usize {
+    let batch = shape.batch_size as usize;
+    if shape.graph.is_some() { batch } else { hopper_cut(qo_indptr_host, batch, have_kv_tails) }
+}
+
+/// The FA2 scheduler's `(enable_cuda_graph, uniform_q_len)` for `shape`.
+fn graph_args(shape: &PagedPrefillShape) -> (i32, i64) {
+    shape.graph.map_or((0, 0), |g| (1, i64::from(g.uniform_q_len)))
+}
+
 /// One family's share of a batch: the serialised plan of its `count` requests and
 /// where its region starts in the int workspace (the layouts of the two families
 /// differ, so each gets its own).
@@ -76,6 +91,8 @@ unsafe extern "C" {
         head_dim: u32,
         page_size: u32,
         stream: *mut c_void,
+        enable_cuda_graph: i32,
+        uniform_q_len: i64,
         out_float_ws_bytes: *mut usize,
         out_int_ws_bytes: *mut usize,
     ) -> i32;
@@ -150,6 +167,8 @@ unsafe extern "C" {
         head_dim: u32,
         page_size: u32,
         stream: *mut c_void,
+        enable_cuda_graph: i32,
+        uniform_q_len: i64,
         plan_info_out: *mut i64,
     ) -> i32;
 }
@@ -226,6 +245,13 @@ fn check_ffi(op: &'static str, status: i32) -> Result<()> {
             op,
             detail: "the Hopper prefill kernel needs K and V caches with the same page and row strides".into(),
         }),
+        -5 => Err(KernelError::InvalidArgument {
+            op,
+            detail: "the attention scheduler rejected the batch (for a graph-stable plan: a \
+                     request's query length differs from `uniform_q_len`, or the batch no longer \
+                     fits the padded grid)"
+                .into(),
+        }),
         code => Err(KernelError::Driver {
             op,
             code: code as i64,
@@ -270,6 +296,7 @@ fn share_sizes(
     cut: usize,
 ) -> Result<(usize, usize, usize)> {
     let batch = shape.batch_size as usize;
+    let (graph, uniform_q_len) = graph_args(shape);
     let (mut fa2_int, mut fa2_float, mut hopper_int) = (0usize, 0usize, 0usize);
     // An empty batch is sized (and planned) as FA2, as before the split existed.
     if cut > 0 || batch == 0 {
@@ -285,6 +312,8 @@ fn share_sizes(
                 shape.head_dim,
                 shape.page_size,
                 ptr::null_mut(),
+                graph,
+                uniform_q_len,
                 &mut fa2_float,
                 &mut fa2_int,
             )
@@ -319,7 +348,7 @@ pub(crate) fn workspace_size(
 ) -> Result<PagedAttnWorkspaceSizes> {
     check_indptr(op, "qo_indptr_host", qo_indptr_host, shape.batch_size)?;
     check_indptr(op, "kv_page_indptr_host", kv_page_indptr_host, shape.batch_size)?;
-    let cut = hopper_cut(qo_indptr_host, shape.batch_size as usize, have_kv_tails);
+    let cut = split_point(shape, qo_indptr_host, have_kv_tails);
     let (fa2_int, fa2_float, hopper_int) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
     let int_ws = fa2_int.next_multiple_of(REGION_ALIGN) + hopper_int;
     Ok(PagedAttnWorkspaceSizes {
@@ -359,7 +388,8 @@ pub(crate) fn plan(
         batch_size: shape.batch_size,
         num_pages,
     };
-    let cut = hopper_cut(qo_indptr_host, batch, have_kv_tails);
+    let cut = split_point(shape, qo_indptr_host, have_kv_tails);
+    let (graph, uniform_q_len) = graph_args(shape);
     let (fa2_int, _, _) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
     let hopper_offset = fa2_int.next_multiple_of(REGION_ALIGN);
     let (mut fa2, mut hopper) = (None, None);
@@ -383,6 +413,8 @@ pub(crate) fn plan(
                 shape.head_dim,
                 shape.page_size,
                 stream as *mut c_void,
+                graph,
+                uniform_q_len,
                 plan_info.as_mut_ptr(),
             )
         };

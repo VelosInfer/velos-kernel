@@ -116,11 +116,12 @@ fn launch_rms_norm_gated(
     eps: f32,
     lc: &LaunchCtx<'_>,
 ) -> Result<LaunchInfo> {
-    use super::{check_operands, Operand};
+    use super::{check_operands_rows, Operand};
     use hal_api::error::KernelError;
     const OP: &str = "rms_norm_gated";
     let (rows, hidden) = super::validate_norm(OP, kernels.device, &out, &input, &weight)?;
-    check_operands(
+    // The gate may be a row-strided window (the `z` columns of a fused projection).
+    check_operands_rows(
         OP,
         kernels.device,
         &[
@@ -136,6 +137,10 @@ fn launch_rms_norm_gated(
             actual: format!("{:?}", &gate.desc.shape.dims[..gate.desc.shape.rank as usize]),
         });
     }
+    // Rows are (token, head...) groups: the gate's outermost axis steps by its row
+    // stride and everything inside it is packed.
+    let heads = (rows / input.desc.shape.dims[0].max(1)).max(1);
+    let gate_stride = gate.desc.row_stride().unwrap_or(heads * hidden);
     let stream = raw_stream(OP, lc)?;
     let variant = crate::kernels::rms_norm_gated(
         OP,
@@ -146,6 +151,8 @@ fn launch_rms_norm_gated(
             out: out.ptr,
             rows,
             hidden,
+            heads,
+            gate_stride,
             eps,
             dtype: input.desc.dtype,
         },

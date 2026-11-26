@@ -343,6 +343,7 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
         head_dim: HEAD_DIM as u32,
         page_size: PAGE_SIZE as u32,
         causal: sc.causal,
+        graph: None,
     };
     // The CPU reference backend is the trusted reference here; its own
     // correctness is covered by the unit tests in `hal_api_cpu`. It runs on

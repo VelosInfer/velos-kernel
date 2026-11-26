@@ -25,7 +25,7 @@ use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 use hal_api::variant::{Variant, VariantSet};
 
-use super::{check_operands, host_ptr, CpuKernels, Operand};
+use super::{check_operands, check_operands_rows, host_ptr, CpuKernels, Operand};
 
 /// Selection key: element type.
 struct RmsNormKey {
@@ -106,9 +106,21 @@ const fn l2_scalar_variant<E: Element>(name: &'static str) -> Variant<RmsNormKey
     }
 }
 
-/// `rms_norm_gated` adds the gate operand to the [`RmsNormFn`] signature.
-type RmsNormGatedFn =
-    unsafe fn(y: *mut u8, x: *const u8, z: *const u8, w: *const u8, rows: usize, hidden: usize, eps: f32);
+/// `rms_norm_gated` adds the gate operand to the [`RmsNormFn`] signature, and the
+/// layout of that operand: the rows come in groups of `heads` (the per-head rows
+/// of one token), a group starts `gate_stride` elements after the previous one, and
+/// the rows of a group are packed `hidden` apart.
+type RmsNormGatedFn = unsafe fn(
+    y: *mut u8,
+    x: *const u8,
+    z: *const u8,
+    w: *const u8,
+    rows: usize,
+    hidden: usize,
+    heads: usize,
+    gate_stride: usize,
+    eps: f32,
+);
 
 static RMS_NORM_GATED: VariantSet<RmsNormKey, RmsNormGatedFn> = VariantSet {
     op: "rms_norm_gated",
@@ -305,7 +317,8 @@ impl NormOps for CpuKernels {
         const OP: &str = "rms_norm_gated";
 
         let (rows, hidden) = validate_norm(OP, self.device, &out, &input, &weight)?;
-        check_operands(
+        // The gate may be a row-strided window (the `z` columns of a fused projection).
+        check_operands_rows(
             OP,
             self.device,
             &[
@@ -324,6 +337,10 @@ impl NormOps for CpuKernels {
             dtype: input.desc.dtype,
         };
         let variant = RMS_NORM_GATED.select(&key)?;
+        // Rows are (token, head...) groups: the gate's outermost axis steps by its row
+        // stride, everything inside is packed, so a row `r` sits at group `r / heads`.
+        let heads = (rows / input.desc.shape.dims[0].max(1)).max(1);
+        let gate_stride = gate.desc.row_stride().unwrap_or(heads * hidden);
         unsafe {
             (variant.kernel)(
                 host_ptr(out.ptr),
@@ -332,6 +349,8 @@ impl NormOps for CpuKernels {
                 host_ptr(weight.ptr),
                 rows,
                 hidden,
+                heads,
+                gate_stride,
                 eps,
             )
         }
@@ -429,6 +448,8 @@ unsafe fn rms_norm_gated_scalar<E: Element>(
     w: *const u8,
     rows: usize,
     hidden: usize,
+    heads: usize,
+    gate_stride: usize,
     eps: f32,
 ) {
     unsafe {
@@ -438,7 +459,7 @@ unsafe fn rms_norm_gated_scalar<E: Element>(
         let y = y as *mut E;
         for r in 0..rows {
             let row_in = x.add(r * hidden);
-            let row_gate = z.add(r * hidden);
+            let row_gate = z.add((r / heads) * gate_stride + (r % heads) * hidden);
             let row_out = y.add(r * hidden);
             let mut sum_sq = 0.0f32;
             for i in 0..hidden {
@@ -675,6 +696,8 @@ mod tests {
                         z.as_ptr() as *const u8,
                         w.as_ptr() as *const u8,
                         ROWS,
+                        hidden,
+                        1,
                         hidden,
                         eps,
                     );

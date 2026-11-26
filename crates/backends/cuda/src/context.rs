@@ -20,6 +20,7 @@ use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
 use crate::BACKEND_NAME;
 use crate::alloc::CudaAllocator;
 use crate::error::map_driver;
+use crate::graph::CudaGraphCapture;
 use crate::green::{self, CudaRootPartition};
 use crate::ipc::CudaIpcMemory;
 use crate::ops::CudaKernels;
@@ -188,8 +189,10 @@ fn capabilities(virtual_memory: bool, compute_partitioning: bool, ipc_memory: bo
             virtual_memory,
             ipc_memory,
             compute_partitioning,
-            // graph_capture / peer / unified land with the features that use
-            // them.
+            // Stream capture has been in the driver since CUDA 10, so there is
+            // nothing to probe; `graph.rs` implements it.
+            graph_capture: true,
+            // peer / unified land with the features that use them.
             ..FeatureSet::default()
         },
         layout_requirements,
@@ -244,6 +247,8 @@ pub(crate) struct CudaCtx {
     ipc: CudaIpcMemory,
     /// `None` when the driver predates green contexts.
     partitioning: Option<CudaRootPartition>,
+    /// Always present: stream capture needs no probe.
+    graph: CudaGraphCapture,
     /// Communicator bootstrap for collectives; present only under `nccl`.
     #[cfg(feature = "nccl")]
     comm_provider: crate::ffi::nccl::CudaCommProvider,
@@ -302,6 +307,7 @@ impl CudaCtx {
             vmem,
             ipc: CudaIpcMemory::new(device, ctx.clone()),
             partitioning,
+            graph: CudaGraphCapture::new(device, ctx.clone()),
             #[cfg(feature = "nccl")]
             comm_provider: crate::ffi::nccl::CudaCommProvider::new(ctx.clone()),
             ctx,
@@ -334,7 +340,7 @@ impl DeviceContext for CudaCtx {
         &self.default_stream
     }
     fn graph_capture(&self) -> Option<&dyn GraphCapture> {
-        None // FeatureSet::graph_capture is false until capture lands.
+        Some(&self.graph)
     }
     fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
         self.vmem.as_ref().map(|v| v as &dyn VirtualMemory)

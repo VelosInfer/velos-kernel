@@ -5,6 +5,9 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <mutex>
 
 /// Storage-dtype conversion. `to` widens a stored element into the `f32` every
 /// kernel here accumulates in; `from` rounds a result back to storage dtype.
@@ -61,3 +64,32 @@ constexpr int kDtypeBf16 = 2;
 
 /// A `dtype` code that names no storage type this backend can instantiate.
 constexpr int kErrUnknownDtype = -1;
+
+/// Raises a kernel's dynamic shared-memory limit on the **current device**, once
+/// per device.
+///
+/// A function attribute belongs to a device: `cudaFuncSetAttribute` on device 0
+/// leaves the same kernel on device 1 at the default 48 KB, and a launch there that
+/// asks for more fails with `invalid value`. A process that drives several GPUs
+/// (tensor-parallel ranks are threads, one per device) therefore cannot set the
+/// attribute once in a `static`; keep one `PerDeviceSmem` per kernel instead.
+class PerDeviceSmem {
+ public:
+  template <typename Kernel>
+  cudaError_t ensure(Kernel kernel, int bytes) {
+    int dev = 0;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    if (dev < 0 || dev >= kMaxDevices) return cudaErrorInvalidDevice;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (done_[dev]) return cudaSuccess;
+    e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (e == cudaSuccess) done_[dev] = true;
+    return e;
+  }
+
+ private:
+  static constexpr int kMaxDevices = 64;
+  std::mutex mu_;
+  bool done_[kMaxDevices] = {};
+};

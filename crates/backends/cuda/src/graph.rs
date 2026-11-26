@@ -1,0 +1,223 @@
+//! CUDA graph capture and replay, on top of the driver's stream-capture API.
+//!
+//! `begin_capture` switches one stream into capture mode
+//! (`cuStreamBeginCapture`): from then on the driver records what is enqueued on
+//! it into a graph instead of running it. `end_capture` closes the recording
+//! (`cuStreamEndCapture`), instantiates it (`cuGraphInstantiateWithFlags`) and
+//! returns the executable. `launch` is a single `cuGraphLaunch`.
+//!
+//! # Capture mode
+//!
+//! Capture runs in `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`. `GLOBAL` would make an
+//! unrelated thread's `cuMemAlloc` fail while any thread captures, and the engine
+//! drives one worker thread per device (tensor parallelism), so one rank
+//! capturing must not break another rank allocating. `THREAD_LOCAL` only polices
+//! the capturing thread, which is the one thing the engine controls.
+//!
+//! # Errors and invariants
+//!
+//! - Misuse that the driver would report as an opaque code is checked first and
+//!   reported as [`KernelError::InvalidArgument`]: beginning twice, ending when
+//!   not capturing.
+//! - `abort_capture` on a stream that is not capturing is a no-op, so an error
+//!   path can always call it.
+//! - A host callback is rejected while capturing (`stream.rs`): it is one-shot,
+//!   and a graph would run it on every replay.
+//! - Launching a graph onto a stream that is itself capturing is allowed; the
+//!   driver nests it as a child graph.
+//!
+//! The executable owns its `CUgraphExec` and releases it on drop. The driver
+//! defers that release until any launch still in flight has finished. The
+//! intermediate `CUgraph` is released as soon as it has been instantiated.
+//!
+//! Replay reuses the addresses recorded at capture time, so operands must stay
+//! live and unmoved for as long as the executable is launched (see
+//! [`GraphCapture`]).
+
+use std::any::Any;
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, DriverError, sys};
+use hal_api::device::DeviceId;
+use hal_api::error::{KernelError, Result};
+use hal_api::stream::{ExecutableGraph, GraphCapture, Stream};
+
+use crate::BACKEND_NAME;
+use crate::error::{check, map_driver};
+use crate::stream::CudaStreamHandle;
+
+/// Recovers this backend's stream from the interface handle, checking that it
+/// belongs to `device`.
+fn cuda_stream<'a>(
+    op: &'static str,
+    device: DeviceId,
+    stream: &'a dyn Stream,
+) -> Result<&'a CudaStreamHandle> {
+    let handle = stream
+        .as_any()
+        .downcast_ref::<CudaStreamHandle>()
+        .ok_or(KernelError::ForeignHandle {
+            op,
+            backend: BACKEND_NAME,
+        })?;
+    if stream.device() != device {
+        return Err(KernelError::DeviceMismatch {
+            op,
+            expected: device,
+            actual: stream.device(),
+        });
+    }
+    Ok(handle)
+}
+
+/// A `CUgraph` released on drop. Null (nothing was recorded or capture was
+/// invalidated) is a no-op.
+struct OwnedGraph(sys::CUgraph);
+
+impl Drop for OwnedGraph {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { sys::cuGraphDestroy(self.0) };
+        }
+    }
+}
+
+impl OwnedGraph {
+    /// Top-level node count, for [`ExecutableGraph::node_count`].
+    fn node_count(&self, op: &'static str) -> Result<usize> {
+        let mut count: usize = 0;
+        check(op, unsafe {
+            sys::cuGraphGetNodes(self.0, std::ptr::null_mut(), &mut count)
+        })?;
+        Ok(count)
+    }
+}
+
+/// The context's graph-capture entry point.
+pub(crate) struct CudaGraphCapture {
+    device: DeviceId,
+    ctx: Arc<CudaContext>,
+}
+
+impl CudaGraphCapture {
+    pub(crate) fn new(device: DeviceId, ctx: Arc<CudaContext>) -> Self {
+        Self { device, ctx }
+    }
+
+    /// Capture and instantiation act on the calling thread's current context.
+    fn bind(&self, op: &'static str) -> Result<()> {
+        self.ctx.bind_to_thread().map_err(|e| map_driver(op, e))
+    }
+}
+
+fn not_capturing(op: &'static str) -> KernelError {
+    KernelError::InvalidArgument {
+        op,
+        detail: "stream is not capturing".into(),
+    }
+}
+
+impl GraphCapture for CudaGraphCapture {
+    fn begin_capture(&self, stream: &dyn Stream) -> Result<()> {
+        const OP: &str = "graph.begin_capture";
+        let s = cuda_stream(OP, self.device, stream)?;
+        self.bind(OP)?;
+        if s.is_capturing(OP)? {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "stream is already capturing".into(),
+            });
+        }
+        check(OP, unsafe {
+            sys::cuStreamBeginCapture_v2(
+                s.raw(),
+                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+        })
+    }
+
+    fn end_capture(&self, stream: &dyn Stream) -> Result<Box<dyn ExecutableGraph>> {
+        const OP: &str = "graph.end_capture";
+        let s = cuda_stream(OP, self.device, stream)?;
+        self.bind(OP)?;
+        if !s.is_capturing(OP)? {
+            return Err(not_capturing(OP));
+        }
+        let mut raw: sys::CUgraph = std::ptr::null_mut();
+        // A capture the driver invalidated (an illegal call was made on the
+        // stream) also leaves capture mode here and reports the cause.
+        check(OP, unsafe { sys::cuStreamEndCapture(s.raw(), &mut raw) })?;
+        let graph = OwnedGraph(raw);
+        let node_count = graph.node_count(OP)?;
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        check(OP, unsafe {
+            sys::cuGraphInstantiateWithFlags(&mut exec, graph.0, 0)
+        })?;
+        Ok(Box::new(CudaExecutableGraph {
+            device: self.device,
+            ctx: self.ctx.clone(),
+            exec,
+            node_count,
+        }))
+    }
+
+    fn abort_capture(&self, stream: &dyn Stream) -> Result<()> {
+        const OP: &str = "graph.abort_capture";
+        let s = cuda_stream(OP, self.device, stream)?;
+        self.bind(OP)?;
+        if !s.is_capturing(OP)? {
+            return Ok(());
+        }
+        let mut raw: sys::CUgraph = std::ptr::null_mut();
+        match unsafe { sys::cuStreamEndCapture(s.raw(), &mut raw) } {
+            sys::CUresult::CUDA_SUCCESS => {}
+            // The capture was already invalidated; ending it is what was wanted.
+            sys::CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED => {}
+            e => return Err(map_driver(OP, DriverError(e))),
+        }
+        drop(OwnedGraph(raw)); // discard what was recorded
+        Ok(())
+    }
+}
+
+/// An instantiated graph, launched with one `cuGraphLaunch`.
+pub(crate) struct CudaExecutableGraph {
+    device: DeviceId,
+    /// Keeps the primary context alive for as long as the executable exists, and
+    /// is what `launch` and `drop` bind to the calling thread.
+    ctx: Arc<CudaContext>,
+    exec: sys::CUgraphExec,
+    node_count: usize,
+}
+
+// SAFETY: a `CUgraphExec` is an opaque driver handle valid from any thread.
+// Concurrent `cuGraphLaunch` calls on it are safe: the driver orders each launch
+// behind the previous launches of the same executable.
+unsafe impl Send for CudaExecutableGraph {}
+unsafe impl Sync for CudaExecutableGraph {}
+
+impl Drop for CudaExecutableGraph {
+    fn drop(&mut self) {
+        // Nothing useful to do with a failure while tearing down. The driver
+        // defers the release past any launch still running.
+        let _ = self.ctx.bind_to_thread();
+        let _ = unsafe { sys::cuGraphExecDestroy(self.exec) };
+    }
+}
+
+impl ExecutableGraph for CudaExecutableGraph {
+    fn launch(&self, stream: &dyn Stream) -> Result<()> {
+        const OP: &str = "graph.launch";
+        let s = cuda_stream(OP, self.device, stream)?;
+        self.ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
+        check(OP, unsafe { sys::cuGraphLaunch(self.exec, s.raw()) })
+    }
+
+    fn node_count(&self) -> usize {
+        self.node_count
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}

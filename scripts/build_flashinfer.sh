@@ -85,7 +85,7 @@ echo ">> using CCCL at $CCCL_ROOT"
 FI_SHA="$(git -C "$FI_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUT_SHA="$(git -C "$CUT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)"
-SRC_HASH="$(cat "$CSRC" "$CSRC_SM90" | sha1sum | cut -c1-12)"
+SRC_HASH="$(cat "$CSRC" "$CSRC_SM90" "$CRATE_DIR/csrc/launch_lock.h" | sha1sum | cut -c1-12)"
 WANT="flashinfer=$FI_SHA cutlass=$CUT_SHA arch=$ARCH cuda=$CUDA_VER src=$SRC_HASH"
 
 # 3. Skip if the cached artifact already matches.

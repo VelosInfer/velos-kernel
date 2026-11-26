@@ -93,6 +93,14 @@ impl Harness {
             lifetime: PhantomData,
         }
     }
+    /// The first `n` intermediate matrices of a combined kernel.
+    fn temps(&self, n: usize, rows: usize, vocab: usize) -> SamplingTemps<'_> {
+        let matrix = || self.output(DType::F32, &[rows, vocab]);
+        SamplingTemps {
+            first: (n > 0).then(matrix),
+            second: (n > 1).then(matrix),
+        }
+    }
     fn transform(&self, t: SamplingTransform<'_>, x: &[f32], rows: usize) -> Result<Vec<f32>> {
         let vocab = x.len() / rows;
         let input = self.tensor(x, DType::F32, &[rows, vocab]);
@@ -126,16 +134,18 @@ impl Harness {
         let valid = self.output(DType::Bool, &[n]);
         let vp = valid.ptr;
         let indices = indices.map(|v| self.tensor(v, DType::I32, &[v.len()]));
-        let a = SamplingArgs {
+        let mut a = SamplingArgs {
             input,
             out,
             valid,
             source,
             filter,
             indices,
+            temps: SamplingTemps::default(),
             rng,
             deterministic: true,
         };
+        a.temps = self.temps(a.temp_matrices()?, rows, vocab);
         let ws = self.workspace(a.op()?, rows, vocab);
         self.exec.sample(a, ws)?;
         assert!(self.read::<u8>(vp, n).iter().all(|v| *v == 1));
@@ -466,6 +476,7 @@ fn metadata_layout_device_and_validity_contract() {
             source,
             filter,
             indices: None,
+            temps: SamplingTemps::default(),
             rng: SamplingRng::default(),
             deterministic: true,
         };
@@ -516,6 +527,79 @@ fn metadata_layout_device_and_validity_contract() {
             h.exec.sampling_transform(args, ws),
             Err(KernelError::UnsupportedConfig { .. })
         ));
+    });
+}
+
+/// The combined kernels take the matrices between their stages as operands: how
+/// many each needs is checked, in order, and so is each one's shape.
+#[test]
+fn combined_kernels_take_their_temporaries_as_operands() {
+    use FilterApplyOrder::{Joint, TopKFirst};
+    use SamplingInput::{Logits, Probs};
+    backends(|h| {
+        let (rows, vocab) = (2, 4);
+        // Valid both as logits and as probabilities.
+        let x = [0.1f32, 0.2, 0.3, 0.4, 0.4, 0.3, 0.2, 0.1];
+        let input = h.tensor(&x, DType::F32, &[rows, vocab]);
+        let both = |order| SamplingFilter::TopKTopP {
+            top_k: SamplingParam::Scalar(2),
+            top_p: SamplingParam::Scalar(0.9),
+            order,
+        };
+        // One launch with the given intermediate matrices (`None`: absent).
+        let launch = |source, filter, temps: [Option<&[usize]>; 2]| {
+            let matrix = |dims: &[usize]| h.output(DType::F32, dims);
+            let args = SamplingArgs {
+                input,
+                out: h.output(DType::I32, &[rows]),
+                valid: h.output(DType::Bool, &[rows]),
+                source,
+                filter,
+                indices: None,
+                temps: SamplingTemps {
+                    first: temps[0].map(matrix),
+                    second: temps[1].map(matrix),
+                },
+                rng: SamplingRng::default(),
+                deterministic: true,
+            };
+            let ws = h.workspace(args.op().unwrap(), rows, vocab);
+            h.exec.sample(args, ws)
+        };
+        let full: &[usize] = &[rows, vocab];
+        let narrow: &[usize] = &[1, vocab];
+        for (source, order, need) in [
+            (Logits, TopKFirst, 2),
+            (Logits, Joint, 1),
+            (Probs, TopKFirst, 1),
+            (Probs, Joint, 0),
+        ] {
+            for have in 0..=2 {
+                let temps = [(have > 0).then_some(full), (have > 1).then_some(full)];
+                let result = launch(source, both(order), temps);
+                if have == need {
+                    assert!(result.is_ok(), "{source:?} {order:?} with {have} matrices");
+                } else {
+                    assert!(
+                        matches!(result, Err(KernelError::InvalidArgument { .. })),
+                        "{source:?} {order:?} needs {need}, given {have}"
+                    );
+                }
+            }
+            // The second matrix without the first is not a prefix.
+            let result = launch(source, both(order), [None, Some(full)]);
+            assert!(matches!(result, Err(KernelError::InvalidArgument { .. })));
+            if need > 0 {
+                // Right count, wrong shape.
+                let temps = [Some(narrow), (need > 1).then_some(full)];
+                let result = launch(source, both(order), temps);
+                assert!(matches!(result, Err(KernelError::ShapeMismatch { .. })));
+            }
+        }
+        // The kernels without intermediates take none.
+        assert!(launch(Probs, SamplingFilter::None, [None, None]).is_ok());
+        let result = launch(Probs, SamplingFilter::None, [Some(full), None]);
+        assert!(matches!(result, Err(KernelError::InvalidArgument { .. })));
     });
 }
 
@@ -627,6 +711,9 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
             seed: SamplingParam::Scalar(42),
             offset: SamplingParam::Tensor(offset),
         };
+        // Top-k-first on probabilities takes one `[rows, vocab]` matrix.
+        let temp = h.output(DType::F32, &[1, vocab]);
+        let (temp_ptr, temp_desc) = (temp.ptr, temp.desc);
         let args = || SamplingArgs {
             input,
             out: TensorMut {
@@ -644,6 +731,15 @@ fn cuda_workspace_rejection_and_graph_replay_rng() {
             source: SamplingInput::Probs,
             filter,
             indices: Some(indices),
+            temps: SamplingTemps {
+                first: Some(TensorMut {
+                    ptr: temp_ptr,
+                    desc: temp_desc,
+                    device: d,
+                    lifetime: PhantomData,
+                }),
+                second: None,
+            },
             rng,
             deterministic: true,
         };

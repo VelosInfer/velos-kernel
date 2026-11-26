@@ -63,6 +63,7 @@ impl MoeOps for CpuKernels {
             row_tokens: host_ptr(data.row_tokens.ptr) as *mut i32,
             row_experts: data.row_experts.as_ref().map(|r| host_ptr(r.ptr) as *mut i32),
             slot_rows: host_ptr(data.slot_rows.ptr) as *mut i32,
+            token_mask: data.token_mask.as_ref().map(|m| host_ptr(m.ptr) as *const i32),
             align: data.layout.align,
         };
         // SAFETY: validated i32 operands of the extents in `d`; the gather pair
@@ -86,6 +87,7 @@ impl MoeOps for CpuKernels {
             slot_rows: host_ptr(data.slot_rows.ptr) as *const i32,
             shared: data.shared.map(|s| host_ptr(s.ptr) as *const u8),
             gate: data.shared_gate.map(|g| host_ptr(g.ptr) as *const u8),
+            residual: data.residual.map(|r| host_ptr(r.ptr) as *const u8),
         };
         // SAFETY: validated operands with the extents in `dims`.
         unsafe {
@@ -166,6 +168,8 @@ struct Permute {
     row_tokens: *mut i32,
     row_experts: Option<*mut i32>,
     slot_rows: *mut i32,
+    /// `[tokens]`: a negative entry is a padding token, whose slots are all dropped.
+    token_mask: Option<*const i32>,
     align: usize,
 }
 
@@ -175,7 +179,10 @@ struct Permute {
 unsafe fn permute(p: &Permute, d: PermuteDims) {
     unsafe {
         let slots = d.tokens * d.k;
-        let expert = |s: usize| usize::try_from(*p.ids.add(s)).ok().filter(|&e| e < d.experts);
+        let expert = |s: usize| {
+            let padding = p.token_mask.is_some_and(|m| *m.add(s / d.k) < 0);
+            usize::try_from(*p.ids.add(s)).ok().filter(|&e| e < d.experts && !padding)
+        };
         let mut cursor = vec![0usize; d.experts];
         for s in 0..slots {
             if let Some(e) = expert(s) {
@@ -233,11 +240,12 @@ struct Unpermute {
     slot_rows: *const i32,
     shared: Option<*const u8>,
     gate: Option<*const u8>,
+    residual: Option<*const u8>,
 }
 
 /// `r = round(Σₖ w·y[row])` with fused multiply-adds in f32, then vLLM's
 /// shared-expert roundings: `g = round(sigmoid(gate))`, `s = round(g · shared)`,
-/// `out = round(r + s)`. A row outside `expert_out` is a dropped slot.
+/// `out = round(r + s)`, then `round(residual + out)`. A row outside `expert_out` is a dropped slot.
 unsafe fn unpermute<E: Element>(u: &Unpermute, (tokens, k, hidden, rows): (usize, usize, usize, usize)) {
     unsafe {
         let (out, y) = (u.out as *mut E, u.expert_out as *const E);
@@ -258,6 +266,9 @@ unsafe fn unpermute<E: Element>(u: &Unpermute, (tokens, k, hidden, rows): (usize
                     let s = (*(s as *const E).add(t * hidden + h)).to_f32();
                     let s = g.map_or(s, |g| E::from_f32(g * s).to_f32());
                     v = E::from_f32(v.to_f32() + s);
+                }
+                if let Some(res) = u.residual {
+                    v = E::from_f32((*(res as *const E).add(t * hidden + h)).to_f32() + v.to_f32());
                 }
                 *out.add(t * hidden + h) = v;
             }

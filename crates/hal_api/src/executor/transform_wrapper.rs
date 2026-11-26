@@ -2,6 +2,7 @@
 
 use super::Executor;
 use crate::error::Result;
+use crate::ops::transform::PagedKvAppend;
 use crate::stream::LaunchInfo;
 use crate::tensor::{TensorMut, TensorRef};
 use crate::trace::Operand;
@@ -33,5 +34,42 @@ impl Executor {
             Operand { name: "src", desc: src.desc },
         ];
         self.intercept("cast", &operands, || self.kernels().cast(out, src, &self.launch_ctx()))
+    }
+
+    /// Forwards to
+    /// [`TransformOps::embedding`](crate::ops::transform::TransformOps::embedding)
+    /// on the bound stream — gathers `table`'s rows named by the device-resident
+    /// `ids` into `out`, with zero rows for ids outside the table's slice of the
+    /// vocabulary starting at `vocab_start`.
+    pub fn embedding(
+        &self,
+        out: TensorMut<'_>,
+        table: TensorRef<'_>,
+        ids: TensorRef<'_>,
+        vocab_start: u32,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "table", desc: table.desc },
+            Operand { name: "ids", desc: ids.desc },
+        ];
+        self.intercept("embedding", &operands, || {
+            self.kernels().embedding(out, table, ids, vocab_start, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`TransformOps::paged_kv_append`](crate::ops::transform::TransformOps::paged_kv_append)
+    /// on the bound stream — writes the new K/V rows into the paged cache at the
+    /// device-resident `(page, slot)` pairs.
+    pub fn paged_kv_append(&self, append: PagedKvAppend<'_>) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "k", desc: append.k.desc },
+            Operand { name: "v", desc: append.v.desc },
+            Operand { name: "slots", desc: append.slots.desc },
+        ];
+        self.intercept("paged_kv_append", &operands, || {
+            self.kernels().paged_kv_append(append, &self.launch_ctx())
+        })
     }
 }

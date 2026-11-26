@@ -279,6 +279,14 @@ impl CudaStreamHandle {
         self.raw
     }
 
+    /// Whether the stream is in capture mode (including a capture the driver has
+    /// invalidated, which still has to be ended).
+    pub(crate) fn is_capturing(&self, op: &'static str) -> Result<bool> {
+        let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        check(op, unsafe { sys::cuStreamIsCapturing(self.raw, &mut status) })?;
+        Ok(status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+    }
+
     /// Creates a stream on the calling thread's current context with `priority`
     /// honoured. Bind before calling.
     ///
@@ -362,7 +370,17 @@ impl Stream for CudaStreamHandle {
     }
 
     fn enqueue_host_callback(&self, callback: Box<dyn FnOnce() + Send + 'static>) -> Result<()> {
-        enqueue_host_callback_on("stream.enqueue_host_callback", self.raw, callback)
+        const OP: &str = "stream.enqueue_host_callback";
+        // The driver would capture this as a host node and run it on every graph
+        // replay, but the callback is `FnOnce` and is freed after its first run.
+        if self.is_capturing(OP)? {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "cannot enqueue a host callback while the stream is capturing a graph"
+                    .into(),
+            });
+        }
+        enqueue_host_callback_on(OP, self.raw, callback)
     }
 
     fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {

@@ -29,6 +29,8 @@ unsafe extern "C" {
         out: *mut c_void,
         a: *const c_void,
         b: *const c_void,
+        a_stride: i64,
+        b_stride: i64,
         a_log: *const f32,
         dt_bias: *const f32,
         pool: *mut f32,
@@ -92,6 +94,8 @@ unsafe extern "C" {
         out: *mut c_void,
         rows: i64,
         hidden: i32,
+        heads: i32,
+        gate_stride: i64,
         eps: f32,
         dtype: i32,
         stream: *mut c_void,
@@ -100,6 +104,8 @@ unsafe extern "C" {
     fn velos_gdn_gating(
         a: *const c_void,
         b: *const c_void,
+        a_stride: i64,
+        b_stride: i64,
         a_log: *const f32,
         dt_bias: *const f32,
         g: *mut f32,
@@ -112,8 +118,13 @@ unsafe extern "C" {
 
     fn velos_causal_conv1d(
         x: *const c_void,
+        x_stride: i64,
         weight: *const c_void,
-        out: *mut c_void,
+        out_q: *mut c_void,
+        out_k: *mut c_void,
+        out_v: *mut c_void,
+        cq: i32,
+        ck: i32,
         pool: *mut c_void,
         cu_seqlens: *const i32,
         state_indices: *const i32,
@@ -202,6 +213,10 @@ pub(crate) struct DecodeArgs {
     pub(crate) pool: DevicePtr,
     pub(crate) state_indices: DevicePtr,
     pub(crate) batch: u32,
+    /// Elements between the starts of consecutive batch rows of `a` / `b`: the
+    /// row width when they are packed, more when they are windows of a wider matrix.
+    pub(crate) a_stride: usize,
+    pub(crate) b_stride: usize,
     pub(crate) hv: u32,
     pub(crate) num_q_heads: u32,
     pub(crate) num_k_heads: u32,
@@ -237,6 +252,8 @@ pub(crate) fn gated_delta_decode(
             addr(args.out) as *mut c_void,
             addr(args.a) as *const c_void,
             addr(args.b) as *const c_void,
+            args.a_stride as i64,
+            args.b_stride as i64,
             addr(args.a_log) as *const f32,
             addr(args.dt_bias) as *const f32,
             addr(args.pool) as *mut f32,
@@ -453,6 +470,11 @@ pub(crate) struct GatedNormArgs {
     pub(crate) out: DevicePtr,
     pub(crate) rows: usize,
     pub(crate) hidden: usize,
+    /// Rows come in groups of `heads` (one token's heads); a group of `gate` starts
+    /// `gate_stride` elements after the previous one. A packed gate is `1` head and a
+    /// stride of `hidden`.
+    pub(crate) heads: usize,
+    pub(crate) gate_stride: usize,
     pub(crate) eps: f32,
     pub(crate) dtype: DType,
 }
@@ -474,6 +496,8 @@ pub(crate) fn rms_norm_gated(
             addr(a.out) as *mut c_void,
             a.rows as i64,
             a.hidden as i32,
+            a.heads as i32,
+            a.gate_stride as i64,
             a.eps,
             dtype,
             stream as *mut c_void,
@@ -487,6 +511,9 @@ pub(crate) fn rms_norm_gated(
 pub(crate) struct GatingArgs {
     pub(crate) a: DevicePtr,
     pub(crate) b: DevicePtr,
+    /// Elements between the starts of consecutive rows of `a` / `b`.
+    pub(crate) a_stride: usize,
+    pub(crate) b_stride: usize,
     pub(crate) a_log: DevicePtr,
     pub(crate) dt_bias: DevicePtr,
     pub(crate) g: DevicePtr,
@@ -513,6 +540,8 @@ pub(crate) fn gdn_gating(
         velos_gdn_gating(
             addr(a.a) as *const c_void,
             addr(a.b) as *const c_void,
+            a.a_stride as i64,
+            a.b_stride as i64,
             addr(a.a_log) as *const f32,
             addr(a.dt_bias) as *const f32,
             addr(a.g) as *mut f32,
@@ -530,8 +559,17 @@ pub(crate) fn gdn_gating(
 /// Validated operands of [`causal_conv1d`].
 pub(crate) struct ConvArgs {
     pub(crate) x: DevicePtr,
+    /// Elements between the starts of consecutive token rows of `x`.
+    pub(crate) x_stride: usize,
     pub(crate) weight: DevicePtr,
-    pub(crate) out: DevicePtr,
+    /// The destinations by channel: `[0, c_q)` to `out_q`, the next `c_k` to `out_k`,
+    /// the rest to `out_v`, each a contiguous `[T, its width]`. A packed output is
+    /// `out_q` alone with `c_q == channels` (the other two unused).
+    pub(crate) out_q: DevicePtr,
+    pub(crate) out_k: DevicePtr,
+    pub(crate) out_v: DevicePtr,
+    pub(crate) c_q: usize,
+    pub(crate) c_k: usize,
     pub(crate) pool: DevicePtr,
     pub(crate) cu_seqlens: DevicePtr,
     pub(crate) state_indices: DevicePtr,
@@ -560,8 +598,13 @@ pub(crate) fn causal_conv1d(
     let status = unsafe {
         velos_causal_conv1d(
             addr(a.x) as *const c_void,
+            a.x_stride as i64,
             addr(a.weight) as *const c_void,
-            addr(a.out) as *mut c_void,
+            addr(a.out_q) as *mut c_void,
+            addr(a.out_k) as *mut c_void,
+            addr(a.out_v) as *mut c_void,
+            a.c_q as i32,
+            a.c_k as i32,
             addr(a.pool) as *mut c_void,
             addr(a.cu_seqlens) as *const i32,
             addr(a.state_indices) as *const i32,

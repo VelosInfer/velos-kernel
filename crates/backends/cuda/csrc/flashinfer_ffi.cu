@@ -31,7 +31,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <vector>
+
+#include "launch_lock.h"
 
 #include <flashinfer/allocator.h>
 #include <flashinfer/fastdiv.cuh>
@@ -63,6 +66,12 @@ using flashinfer::QKVLayout;
 // instantiates — matches the default FA2 AOT set (flashinfer/aot.py: (256,256)).
 constexpr uint32_t kHeadDim = 256;
 
+// Returned when the scheduler refuses a batch. FlashInfer reports bad input by
+// throwing, which must not cross this C ABI, so the plan entry points catch it.
+// In graph mode that is a request whose query length differs from
+// `uniform_q_len`, or a batch that no longer fits the padded grid.
+constexpr int kPlanRejected = -5;
+
 using Params = flashinfer::BatchPrefillPagedParams<DTypeQ, DTypeKV, DTypeO, IdType>;
 
 // No custom mask / sliding window / logits soft-cap / alibi for full_attention.
@@ -88,19 +97,29 @@ extern "C" {
 // scheduler reads page counts and multiplies its chunk size by page_size.
 // Returns a cudaError_t as int (0 == cudaSuccess).
 // ---------------------------------------------------------------------------
+// `enable_cuda_graph` / `uniform_q_len` select graph-stable planning (see the
+// plan notes below); `uniform_q_len` is only read when `enable_cuda_graph` is set,
+// and 0 there means "ragged": tiles are sized for the batch's worst case.
 int flashinfer_prefill_workspace_size(const int32_t* qo_indptr_h, const int32_t* kv_page_indptr_h,
                                       uint32_t total_num_rows, uint32_t batch_size,
                                       uint32_t num_qo_heads, uint32_t num_kv_heads,
                                       uint32_t head_dim, uint32_t page_size, void* stream,
+                                      int32_t enable_cuda_graph, int64_t uniform_q_len,
                                       size_t* out_float_ws_bytes, size_t* out_int_ws_bytes) {
   if (head_dim != kHeadDim) return -1;
   size_t float_ws = 0, int_ws = 0;
-  cudaError_t status = flashinfer::PrefillPlanWorkspaceSize<IdType>(
-      float_ws, int_ws, const_cast<IdType*>(qo_indptr_h), const_cast<IdType*>(kv_page_indptr_h),
-      total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim, head_dim, page_size,
-      /*enable_cuda_graph=*/false, /*sizeof_dtype_o=*/2, /*window_left=*/-1,
-      /*fixed_split_size=*/-1, /*disable_split_kv=*/false, /*num_colocated_ctas=*/0,
-      /*uniform_q_len=*/0, static_cast<cudaStream_t>(stream), /*kv_dtype_bytes=*/2);
+  cudaError_t status;
+  try {
+    status = flashinfer::PrefillPlanWorkspaceSize<IdType>(
+        float_ws, int_ws, const_cast<IdType*>(qo_indptr_h), const_cast<IdType*>(kv_page_indptr_h),
+        total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim, head_dim, page_size,
+        /*enable_cuda_graph=*/enable_cuda_graph != 0, /*sizeof_dtype_o=*/2, /*window_left=*/-1,
+        /*fixed_split_size=*/-1, /*disable_split_kv=*/false, /*num_colocated_ctas=*/0,
+        /*uniform_q_len=*/enable_cuda_graph != 0 ? uniform_q_len : 0,
+        static_cast<cudaStream_t>(stream), /*kv_dtype_bytes=*/2);
+  } catch (const std::exception&) {
+    return kPlanRejected;
+  }
   *out_float_ws_bytes = float_ws;
   *out_int_ws_bytes = int_ws;
   return static_cast<int>(status);
@@ -116,21 +135,36 @@ int flashinfer_prefill_workspace_size(const int32_t* qo_indptr_h, const int32_t*
 // and passes back to `run`. Re-run only when the batch shape changes; the int /
 // float workspaces must stay alive across the plan -> run boundary.
 // ---------------------------------------------------------------------------
+// `enable_cuda_graph` makes the plan graph-stable: the grid (`padded_batch_size`),
+// the CTA tile, and whether split-KV is on depend only on the batch *shape*
+// (batch size, total rows, heads, page size, `uniform_q_len`), never on how long
+// each request's KV is. A launch captured once therefore stays valid when this
+// is re-run, into the same workspace, for the same shape with new `indptr`
+// contents: the new work assignment and KV chunk size land in device memory the
+// kernel reads at run time. Every request must then have exactly `uniform_q_len`
+// query rows (decode: 1) when that is non-zero.
 int flashinfer_prefill_plan(void* float_ws, size_t float_ws_bytes, void* int_ws,
                             void* pinned_int_ws, size_t int_ws_bytes, const int32_t* qo_indptr_h,
                             const int32_t* kv_page_indptr_h, uint32_t total_num_rows,
                             uint32_t batch_size, uint32_t num_qo_heads, uint32_t num_kv_heads,
                             uint32_t head_dim, uint32_t page_size, void* stream,
+                            int32_t enable_cuda_graph, int64_t uniform_q_len,
                             int64_t* plan_info_out) {
   if (head_dim != kHeadDim) return -1;
   PrefillPlanInfo plan_info;
-  cudaError_t status = flashinfer::PrefillPlan<IdType>(
-      float_ws, float_ws_bytes, int_ws, pinned_int_ws, int_ws_bytes, plan_info,
-      const_cast<IdType*>(qo_indptr_h), const_cast<IdType*>(kv_page_indptr_h), total_num_rows,
-      batch_size, num_qo_heads, num_kv_heads, head_dim, head_dim, page_size,
-      /*enable_cuda_graph=*/false, /*sizeof_dtype_o=*/2, /*window_left=*/-1,
-      /*fixed_split_size=*/-1, /*disable_split_kv=*/false, /*num_colocated_ctas=*/0,
-      /*uniform_q_len=*/0, static_cast<cudaStream_t>(stream), /*kv_dtype_bytes=*/2);
+  cudaError_t status;
+  try {
+    status = flashinfer::PrefillPlan<IdType>(
+        float_ws, float_ws_bytes, int_ws, pinned_int_ws, int_ws_bytes, plan_info,
+        const_cast<IdType*>(qo_indptr_h), const_cast<IdType*>(kv_page_indptr_h), total_num_rows,
+        batch_size, num_qo_heads, num_kv_heads, head_dim, head_dim, page_size,
+        /*enable_cuda_graph=*/enable_cuda_graph != 0, /*sizeof_dtype_o=*/2, /*window_left=*/-1,
+        /*fixed_split_size=*/-1, /*disable_split_kv=*/false, /*num_colocated_ctas=*/0,
+        /*uniform_q_len=*/enable_cuda_graph != 0 ? uniform_q_len : 0,
+        static_cast<cudaStream_t>(stream), /*kv_dtype_bytes=*/2);
+  } catch (const std::exception&) {
+    return kPlanRejected;
+  }
   if (status != cudaSuccess) return static_cast<int>(status);
 
   std::vector<int64_t> serialized = plan_info.ToVector();  // exactly 15 entries
@@ -166,6 +200,7 @@ int flashinfer_prefill_run(void* float_ws, void* int_ws, const int64_t* plan_inf
                            uint32_t num_kv_heads, uint32_t page_size, uint32_t head_dim,
                            int64_t q_stride_n, int64_t q_stride_h, int32_t layout, float sm_scale,
                            int32_t causal, void* stream) {
+  LaunchGuard guard;  // see launch_lock.h
   if (head_dim != kHeadDim) return -1;
   if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) return -2;
 
@@ -219,7 +254,17 @@ int flashinfer_prefill_run(void* float_ws, void* int_ws, const int64_t* plan_inf
         flashinfer::GetPtrFromBaseOffset<IdType>(int_ws, plan_info.merge_indptr_offset);
     tmp_v = flashinfer::GetPtrFromBaseOffset<DTypeO>(float_ws, plan_info.v_offset);
     tmp_s = flashinfer::GetPtrFromBaseOffset<float>(float_ws, plan_info.s_offset);
-    // enable_cuda_graph is always false here, so block_valid_mask is unused.
+    // Graph-stable plans pad the grid beyond the real work; the mask makes the
+    // padding blocks return at once (same wiring as FlashInfer's torch binding).
+    if (plan_info.enable_cuda_graph) {
+      params.block_valid_mask =
+          flashinfer::GetPtrFromBaseOffset<bool>(int_ws, plan_info.block_valid_mask_offset);
+    }
+  }
+  if (plan_info.enable_cuda_graph) {
+    // The real row count lives on the device, so a replay reads the current one.
+    params.total_num_rows =
+        flashinfer::GetPtrFromBaseOffset<uint32_t>(int_ws, plan_info.total_num_rows_offset);
   }
   params.padded_batch_size = plan_info.padded_batch_size;
   params.max_total_num_rows = plan_info.total_num_rows;
@@ -268,6 +313,7 @@ template <typename T>
 cudaError_t launch_rmsnorm(const void* input, const void* weight, void* output,
                            uint32_t batch_size, uint32_t d, float eps, bool gemma,
                            cudaStream_t stream) {
+  LaunchGuard guard;  // see launch_lock.h
   T* in = const_cast<T*>(static_cast<const T*>(input));
   T* w = const_cast<T*>(static_cast<const T*>(weight));
   T* out = static_cast<T*>(output);
@@ -363,6 +409,7 @@ int velos_apply_rope(const void* q, const void* k, void* q_rope, void* k_rope,
                      const int* pos_ids, uint32_t nnz, uint32_t num_qo_heads,
                      uint32_t num_kv_heads, uint32_t rotary_dim, uint32_t head_dim, int interleave,
                      float rope_scale, float rope_theta, int dtype, void* stream) {
+  LaunchGuard guard;  // see launch_lock.h
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   bool il = interleave != 0;
   const int32_t* pos = static_cast<const int32_t*>(pos_ids);
@@ -403,6 +450,10 @@ struct VelosSamplingParams {
   float* min_p;
   uint64_t* seed;
   uint64_t* offset;
+  // The caller's intermediate [rows, vocab] matrices of the combined kernels (ops 6/7):
+  // top-k-first uses tmp0 (op 7: and tmp1), joint op 7 uses tmp0, joint op 6 none.
+  float* tmp0;
+  float* tmp1;
   float temperature_value;
   int32_t top_k_value;
   float top_p_value;
@@ -454,14 +505,17 @@ extern "C" size_t velos_sampling_workspace_size(int op, uint32_t rows, uint32_t 
     case 8: case 10: return sampling_radix_bytes(rows);
     case 9: return vocab < fs::air_top_p::NUM_BUCKETS ? 0 : sampling_air_bytes(rows, vocab);
     case 6: case 7:
-      return 2 * sampling_align(size_t(rows) * vocab * sizeof(float)) +
-             std::max(sampling_radix_bytes(rows), sampling_softmax_bytes(rows, vocab));
+      // The [rows, vocab] matrices between the stages are the caller's tmp0/tmp1.
+      // What stays in the workspace is the stages' own state, and they run one
+      // after another over the same region.
+      return std::max(sampling_radix_bytes(rows), sampling_softmax_bytes(rows, vocab));
     default: return 0;
   }
 }
 
 extern "C" int velos_sampling(int op, const VelosSamplingParams* params, void* workspace,
                                size_t workspace_size, cudaStream_t stream) {
+  LaunchGuard guard;  // see launch_lock.h
   const auto& p = *params;
   if (workspace_size < velos_sampling_workspace_size(op, p.rows, p.vocab))
     return int(cudaErrorInvalidValue);
@@ -494,11 +548,15 @@ extern "C" int velos_sampling(int op, const VelosSamplingParams* params, void* w
           p.indices, p.samples, p.min_p_value, p.vocab, deterministic,
           p.seed, p.seed_value, p.offset, p.offset_value, stream);
     case 6: case 7: {
-      const size_t matrix_bytes = sampling_align(size_t(p.rows) * p.vocab * sizeof(float));
-      auto tmp0 = static_cast<float*>(workspace);
-      auto tmp1 = reinterpret_cast<float*>(static_cast<uint8_t*>(workspace) + matrix_bytes);
-      auto scratch = static_cast<uint8_t*>(workspace) + 2 * matrix_bytes;
-      const size_t scratch_size = workspace_size - 2 * matrix_bytes;
+      // Matrices needed: top-k-first 2 (op 7) / 1 (op 6); joint 1 (op 7) / 0 (op 6).
+      // The Rust side checks the count; a null here would be a wild write.
+      const int temps = op == 7 ? (p.joint == 0 ? 2 : 1) : (p.joint == 0 ? 1 : 0);
+      if ((temps > 0 && p.tmp0 == nullptr) || (temps > 1 && p.tmp1 == nullptr))
+        return int(cudaErrorInvalidValue);
+      float* tmp0 = p.tmp0;
+      float* tmp1 = p.tmp1;
+      auto scratch = static_cast<uint8_t*>(workspace);
+      const size_t scratch_size = workspace_size;
       float* probs = p.input;
       cudaError_t status;
       if (p.joint == 0) {

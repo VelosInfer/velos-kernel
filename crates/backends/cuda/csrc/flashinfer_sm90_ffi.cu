@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "launch_lock.h"
+
 #include <flashinfer/allocator.h>
 #include <flashinfer/layout.cuh>
 #include <flashinfer/utils.cuh>
@@ -120,6 +122,7 @@ int flashinfer_sm90_run(void* int_ws, const int64_t* plan_info_vec, const void* 
                         uint32_t page_size, uint32_t head_dim, int64_t q_stride_n,
                         int64_t q_stride_h, int32_t layout, float sm_scale, int32_t causal,
                         uint32_t total_num_rows, void* stream) {
+  LaunchGuard guard;  // see launch_lock.h
   if (head_dim != kHeadDim) return -1;
   if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) return -2;
   flashinfer::PrefillPlanSM90Info plan_info;

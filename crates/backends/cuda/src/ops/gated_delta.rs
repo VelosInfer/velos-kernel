@@ -26,14 +26,16 @@ use hal_api::error::{KernelError, Result};
 use hal_api::ops::gated_delta::{
     CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData, GatedDeltaOps,
     GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
-    GatedDeltaState, GdnGatingData,
+    GatedDeltaState, GdnGatingData, PAD_STATE_SLOT,
 };
+#[cfg(feature = "velos_kernels")]
+use hal_api::ops::gated_delta::CausalConv1dOut;
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 
 use super::CudaKernels;
 // The shared validation is compiled only with the kernels that use it.
 #[cfg(feature = "velos_kernels")]
-use super::{Operand, check_operands};
+use super::{Operand, check_operands, check_operands_rows};
 
 // Only the `Unsupported` stubs name the backend; with the kernels linked in, both
 // entry points end in a real launch instead.
@@ -42,7 +44,7 @@ use crate::BACKEND_NAME;
 
 use hal_api::dtype::DType;
 #[cfg(feature = "velos_kernels")]
-use hal_api::tensor::TensorDesc;
+use hal_api::tensor::{TensorDesc, TensorMut};
 
 // ── argument validation ────────────────────────────────────────────────────
 //
@@ -92,10 +94,14 @@ fn check_head_grouping(op: &'static str, shape: &GatedDeltaShape) -> Result<usiz
     Ok(hv)
 }
 
-/// Bounds-checks the per-row slot indices against the pool.
+/// Bounds-checks the per-row slot indices against the pool. With `padding`, a
+/// slot of [`PAD_STATE_SLOT`] is also accepted: that row holds no state.
 #[cfg(feature = "velos_kernels")]
-fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> {
+fn check_slots(op: &'static str, slots: &[i32], pool_size: usize, padding: bool) -> Result<()> {
     for &slot in slots {
+        if padding && slot == PAD_STATE_SLOT {
+            continue;
+        }
         if slot < 0 || slot as usize >= pool_size {
             return Err(KernelError::InvalidArgument {
                 op,
@@ -104,6 +110,22 @@ fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// The sequence length a launch is sized for: the caller's bound when given, else
+/// the batch's longest. A bound below the longest would drop tokens, so it is an
+/// error rather than a clamp.
+#[cfg(feature = "velos_kernels")]
+fn launch_bound(op: &'static str, cu_seqlens_host: &[i32], bound: Option<u32>) -> Result<u32> {
+    let longest = cu_seqlens_host.windows(2).map(|w| (w[1] - w[0]) as u32).max().unwrap_or(0);
+    match bound {
+        Some(b) if b < longest => Err(KernelError::InvalidArgument {
+            op,
+            detail: format!("max_seq_len_bound {b} is below the longest sequence ({longest} tokens)"),
+        }),
+        Some(b) => Ok(b),
+        None => Ok(longest),
+    }
 }
 
 /// Rejects a batch that names the same pool slot twice.
@@ -123,6 +145,9 @@ fn check_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> 
 fn check_distinct_slots(op: &'static str, slots: &[i32], pool_size: usize) -> Result<()> {
     let mut seen = vec![false; pool_size];
     for &slot in slots {
+        if slot == PAD_STATE_SLOT {
+            continue; // holds no state, so shares nothing
+        }
         if std::mem::replace(&mut seen[slot as usize], true) {
             return Err(KernelError::InvalidArgument {
                 op,
@@ -295,15 +320,10 @@ impl GatedDeltaOps for CudaKernels {
                     ),
                 });
             }
-            check_slots(OP, state.state_indices_host, ps)?;
+            check_slots(OP, state.state_indices_host, ps, true)?;
             check_distinct_slots(OP, state.state_indices_host, ps)?;
 
-            let max_seq_len = ragged
-                .cu_seqlens_host
-                .windows(2)
-                .map(|w| (w[1] - w[0]) as u32)
-                .max()
-                .unwrap_or(0);
+            let max_seq_len = launch_bound(OP, ragged.cu_seqlens_host, opts.max_seq_len_bound)?;
             if !crate::kernels::chunked_supported(data.q.desc.dtype, kd as u32, vd as u32) {
                 return Err(KernelError::UnsupportedConfig {
                     op: OP,
@@ -414,7 +434,8 @@ impl GatedDeltaOps for CudaKernels {
                     Operand { desc: &data.out.desc, device: data.out.device },
                 ],
             )?;
-            check_operands(
+            // `a` / `b` may be row-strided windows (columns of a fused `b|a` projection).
+            check_operands_rows(
                 OP,
                 self.device,
                 &[
@@ -479,7 +500,7 @@ impl GatedDeltaOps for CudaKernels {
                     ),
                 });
             }
-            check_slots(OP, state.state_indices_host, ps)?;
+            check_slots(OP, state.state_indices_host, ps, true)?;
             check_distinct_slots(OP, state.state_indices_host, ps)?;
 
             // A valid empty decode leaves the pool untouched. CUDA rejects a
@@ -499,6 +520,8 @@ impl GatedDeltaOps for CudaKernels {
                 out: data.out.ptr,
                 a: data.a.ptr,
                 b: data.b.ptr,
+                a_stride: data.a.desc.row_stride().unwrap_or(hv),
+                b_stride: data.b.desc.row_stride().unwrap_or(hv),
                 a_log: data.a_log.ptr,
                 dt_bias: data.dt_bias.ptr,
                 pool: state.pool.ptr,
@@ -539,16 +562,22 @@ impl GatedDeltaOps for CudaKernels {
         const OP: &str = "causal_conv1d";
         #[cfg(feature = "velos_kernels")]
         {
-            check_operands(
+            // `x` may be a row-strided window; the rest is contiguous, in `x`'s dtype.
+            check_operands_rows(
                 OP,
                 self.device,
                 &[
                     Operand { desc: &data.x.desc, device: data.x.device },
                     Operand { desc: &data.weight.desc, device: data.weight.device },
-                    Operand { desc: &data.out.desc, device: data.out.device },
-                    Operand { desc: &state.pool.desc, device: state.pool.device },
                 ],
             )?;
+            let outs = data.out.parts();
+            let mut packed: Vec<Operand<'_>> = vec![
+                Operand { desc: &data.weight.desc, device: data.weight.device },
+                Operand { desc: &state.pool.desc, device: state.pool.device },
+            ];
+            packed.extend(outs.iter().map(|(_, o)| Operand { desc: &o.desc, device: o.device }));
+            check_operands(OP, self.device, &packed)?;
             if data.weight.desc.shape.rank != 2 {
                 return Err(KernelError::ShapeMismatch {
                     op: OP,
@@ -576,11 +605,37 @@ impl GatedDeltaOps for CudaKernels {
             let ns = ragged.num_sequences as usize;
             let ps = state.pool_size as usize;
             expect_shape(OP, "x", &data.x.desc, &[t, c])?;
-            expect_shape(OP, "out", &data.out.desc, &[t, c])?;
             expect_shape(OP, "conv state pool", &state.pool.desc, &[ps, c, wd - 1])?;
+            // The three destinations (a packed output is one part of all `c` channels).
+            let (q, k, v, c_q, c_k) = match &data.out {
+                CausalConv1dOut::Packed(out) => {
+                    expect_shape(OP, "out", &out.desc, &[t, c])?;
+                    (out.ptr, out.ptr, out.ptr, c, 0)
+                }
+                CausalConv1dOut::Split { q, k, v } => {
+                    let width = |name: &str, o: &TensorMut<'_>| -> Result<usize> {
+                        if o.desc.shape.rank != 2 || o.desc.shape.dims[0] != t {
+                            return Err(KernelError::ShapeMismatch {
+                                op: OP,
+                                expected: format!("{name} [{t}, width]"),
+                                actual: format!("{:?}", &o.desc.shape.dims[..o.desc.shape.rank as usize]),
+                            });
+                        }
+                        Ok(o.desc.shape.dims[1])
+                    };
+                    let (wq, wk, wv) = (width("out_q", q)?, width("out_k", k)?, width("out_v", v)?);
+                    if wq + wk + wv != c {
+                        return Err(KernelError::ShapeMismatch {
+                            op: OP,
+                            expected: format!("out_q + out_k + out_v widths summing to {c}"),
+                            actual: format!("{wq} + {wk} + {wv}"),
+                        });
+                    }
+                    (q.ptr, k.ptr, v.ptr, wq, wk)
+                }
+            };
             if t > 0
-                && data.out.ptr.base == data.x.ptr.base
-                && data.out.ptr.byte_offset == data.x.ptr.byte_offset
+                && [q, k, v].iter().any(|o| o.base == data.x.ptr.base && o.byte_offset == data.x.ptr.byte_offset)
             {
                 return Err(KernelError::InvalidArgument {
                     op: OP,
@@ -597,7 +652,7 @@ impl GatedDeltaOps for CudaKernels {
                     ),
                 });
             }
-            check_slots(OP, state.state_indices_host, ps)?;
+            check_slots(OP, state.state_indices_host, ps, true)?;
             check_distinct_slots(OP, state.state_indices_host, ps)?;
 
             if ns == 0 || c == 0 {
@@ -607,13 +662,18 @@ impl GatedDeltaOps for CudaKernels {
 
             let args = crate::kernels::ConvArgs {
                 x: data.x.ptr,
+                x_stride: data.x.desc.row_stride().unwrap_or(c),
                 weight: data.weight.ptr,
-                out: data.out.ptr,
+                out_q: q,
+                out_k: k,
+                out_v: v,
+                c_q,
+                c_k,
                 pool: state.pool.ptr,
                 cu_seqlens: ragged.cu_seqlens,
                 state_indices: state.state_indices,
                 num_sequences: ns,
-                max_seq_len: ragged.cu_seqlens_host.windows(2).map(|w| (w[1] - w[0]) as usize).max().unwrap_or(0),
+                max_seq_len: launch_bound(OP, ragged.cu_seqlens_host, opts.max_seq_len_bound)? as usize,
                 channels: c,
                 width: wd,
                 use_initial_state: opts.use_initial_state,
@@ -638,8 +698,9 @@ impl GatedDeltaOps for CudaKernels {
         const OP: &str = "gdn_gating";
         #[cfg(feature = "velos_kernels")]
         {
-            // a/b share the storage dtype; the parameters and outputs are f32.
-            check_operands(
+            // a/b share the storage dtype and may be row-strided; the parameters and
+            // outputs are f32.
+            check_operands_rows(
                 OP,
                 self.device,
                 &[
@@ -681,6 +742,8 @@ impl GatedDeltaOps for CudaKernels {
             let args = crate::kernels::GatingArgs {
                 a: data.a.ptr,
                 b: data.b.ptr,
+                a_stride: data.a.desc.row_stride().unwrap_or(hv),
+                b_stride: data.b.desc.row_stride().unwrap_or(hv),
                 a_log: data.a_log.ptr,
                 dt_bias: data.dt_bias.ptr,
                 g: data.g.ptr,

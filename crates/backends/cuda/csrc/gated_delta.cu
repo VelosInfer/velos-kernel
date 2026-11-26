@@ -147,6 +147,7 @@ template <typename E, typename G, int PER_LANE>
 __global__ void gated_delta_decode_kernel(const E* __restrict__ q, const E* __restrict__ k,
                                           const E* __restrict__ v, E* __restrict__ out,
                                           const G* __restrict__ a, const G* __restrict__ b,
+                                          int64_t a_stride, int64_t b_stride,
                                           const float* __restrict__ a_log,
                                           const float* __restrict__ dt_bias,
                                           float* __restrict__ pool,
@@ -174,9 +175,19 @@ __global__ void gated_delta_decode_kernel(const E* __restrict__ q, const E* __re
   const int kh = h / (hv / nk);
   const int vh = h / (hv / nv);
 
+  // A negative slot is a padding row: no state to read or update, so it writes
+  // zeros. Every thread of the block takes this branch together, ahead of the
+  // warp reductions below.
+  const int slot = state_indices[j];
+  if (slot < 0) {
+    E* const pad_out = out + (j * hv + h) * vd;
+    for (int vi = r0 + threadIdx.x; vi < r1; vi += blockDim.x) pad_out[vi] = Conv<E>::from(0.0f);
+    return;
+  }
+
   float alpha, beta;
-  decode_gates(Conv<G>::to(a[j * hv + h]), Conv<G>::to(b[j * hv + h]), a_log[h], dt_bias[h],
-               &alpha, &beta);
+  decode_gates(Conv<G>::to(a[j * a_stride + h]), Conv<G>::to(b[j * b_stride + h]), a_log[h],
+               dt_bias[h], &alpha, &beta);
 
   // Hoisted out of the row loop: this warp reads the same k and q row for every
   // v row it owns.
@@ -193,7 +204,6 @@ __global__ void gated_delta_decode_kernel(const E* __restrict__ q, const E* __re
   }
   kq = warp_sum(kq);
 
-  const int slot = state_indices[j];
   // 64-bit element offset: the pool is [pool_size, hv, vd, kd], and the slab
   // index of a large pool times hv*vd*kd overflows 32 bits well before the
   // device runs out of memory.
@@ -276,7 +286,8 @@ int with_per_lane(int kd, F&& launch) {
 /// mirrors this function's argument order; it reaches here only once every
 /// operand has been checked against the pool and the head grouping.
 extern "C" int velos_gated_delta_decode(const void* q, const void* k, const void* v, void* out,
-                                        const void* a, const void* b, const float* a_log,
+                                        const void* a, const void* b, int64_t a_stride,
+                                        int64_t b_stride, const float* a_log,
                                         const float* dt_bias, float* pool,
                                         const int* state_indices, int batch, int hv, int nq, int nk,
                                         int nv, int kd, int vd, int dtype, int gates_f32,
@@ -292,11 +303,11 @@ extern "C" int velos_gated_delta_decode(const void* q, const void* k, const void
     if (gates_f32) {
       gated_delta_decode_kernel<E, float, P><<<grid, kThreads, 0, s>>>(
           (const E*)q, (const E*)k, (const E*)v, (E*)out, (const float*)a, (const float*)b,
-          a_log, dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
+          a_stride, b_stride, a_log, dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
     } else {
       gated_delta_decode_kernel<E, E, P><<<grid, kThreads, 0, s>>>(
-          (const E*)q, (const E*)k, (const E*)v, (E*)out, (const E*)a, (const E*)b, a_log,
-          dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
+          (const E*)q, (const E*)k, (const E*)v, (E*)out, (const E*)a, (const E*)b, a_stride,
+          b_stride, a_log, dt_bias, pool, state_indices, hv, nq, nk, nv, kd, vd, vblocks);
     }
   };
 

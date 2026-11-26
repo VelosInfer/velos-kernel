@@ -120,6 +120,40 @@ impl TensorDesc {
         }
     }
 
+    /// The element stride between the rows (index along the outermost axis) when
+    /// every row is itself packed: a [`Contiguous`](Layout::Contiguous) layout, or a
+    /// [`Strided`](Layout::Strided) one whose inner strides are the row-major ones of
+    /// the inner shape (the stride of a size-1 axis is never stepped, so it is
+    /// ignored) and whose row stride is at least a row. That is a column window of a
+    /// wider matrix, such as the `q|k|v` part of a fused projection's `[T, C_total]`
+    /// output sliced along its last axis, and what an op that takes a *row-strided*
+    /// operand accepts. `None` for any other layout (a permuted or overlapping
+    /// view, a negative stride) and for a rank-0 descriptor.
+    ///
+    /// With one row (or none) the stride is never used and the row length is
+    /// returned.
+    pub fn row_stride(&self) -> Option<usize> {
+        let rank = self.shape.rank as usize;
+        if rank == 0 {
+            return None;
+        }
+        let row: usize = self.shape.dims[1..rank].iter().product();
+        let Layout::Strided(s) = self.layout else { return Some(row) };
+        let mut expected = 1isize;
+        for d in (1..rank).rev() {
+            let size = self.shape.dims[d];
+            if size != 1 && s.strides[d] != expected {
+                return None;
+            }
+            expected *= size as isize;
+        }
+        if self.shape.dims[0] <= 1 {
+            return Some(row);
+        }
+        let outer = s.strides[0];
+        (outer >= row as isize).then_some(outer as usize)
+    }
+
     /// **Not yet implemented.** Reinterprets the elements under a new shape
     /// without moving them, when the current layout permits it. The interface is
     /// reserved so call sites can be written against it; today it always returns
@@ -311,6 +345,29 @@ mod tests {
     fn a_gap_or_a_transpose_is_not_contiguous() {
         assert!(!desc(&[2, 3], strided(&[2, 3], &[4, 1])).is_contiguous()); // inner row gap
         assert!(!desc(&[3, 2], strided(&[3, 2], &[1, 3])).is_contiguous()); // transposed
+    }
+
+    #[test]
+    fn a_window_of_a_wider_matrix_has_a_row_stride() {
+        // Contiguous: the row length. A column window of a 12-wide matrix: 12.
+        assert_eq!(desc(&[4, 8], Layout::Contiguous).row_stride(), Some(8));
+        assert_eq!(desc(&[4, 8], strided(&[4, 8], &[12, 1])).row_stride(), Some(12));
+        // Per-head view of the same window: the heads are packed within a row.
+        assert_eq!(desc(&[4, 2, 4], strided(&[4, 2, 4], &[12, 4, 1])).row_stride(), Some(12));
+        // One row: the stride is never stepped, so any value (and the row length) is fine.
+        assert_eq!(desc(&[1, 8], strided(&[1, 8], &[12, 1])).row_stride(), Some(8));
+        // A size-1 axis inside a row has a stride nobody steps.
+        assert_eq!(desc(&[4, 1, 8], strided(&[4, 1, 8], &[12, 99, 1])).row_stride(), Some(12));
+    }
+
+    #[test]
+    fn a_gap_inside_a_row_or_overlapping_rows_has_no_row_stride() {
+        assert_eq!(desc(&[4, 8], strided(&[4, 8], &[12, 2])).row_stride(), None); // gap inside a row
+        assert_eq!(desc(&[4, 2, 4], strided(&[4, 2, 4], &[12, 8, 1])).row_stride(), None); // gap between heads
+        assert_eq!(desc(&[4, 8], strided(&[4, 8], &[4, 1])).row_stride(), None); // rows overlap
+        assert_eq!(desc(&[4, 8], strided(&[4, 8], &[-12, 1])).row_stride(), None); // reversed
+        assert_eq!(desc(&[3, 2], strided(&[3, 2], &[1, 3])).row_stride(), None); // transposed
+        assert_eq!(desc(&[], Layout::Contiguous).row_stride(), None); // rank 0
     }
 }
 

@@ -22,9 +22,14 @@
 //!
 //! Launches are asynchronous on `LaunchCtx::stream`. Metadata/scalar errors are
 //! synchronous. Tensor contents are not copied to the host for validation.
-//! Query scratch before launching; the caller supplies 256-byte-aligned device
-//! workspace in `LaunchCtx`, with lifetime extending through stream completion.
-//! No host plan, hidden GPU allocation or device synchronization is needed.
+//!
+//! The caller owns all scratch, of two kinds. The `[rows, vocab]` matrices a
+//! combined kernel passes between its stages are as large as the input, so they
+//! are operands like any tensor ([`SamplingTemps`], counted by the caller as
+//! tensors). The kernels' small internal state (radix histograms, split-softmax
+//! partials) is the 256-byte-aligned device workspace in `LaunchCtx`, sized by
+//! [`SamplingOps::sampling_workspace_size`]. Both must outlive the stream's
+//! work. No host plan, hidden GPU allocation or device synchronization is needed.
 
 use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{TensorDesc, TensorMut, TensorRef};
@@ -158,6 +163,43 @@ impl SamplingTransformArgs<'_> {
     }
 }
 
+/// The `[rows, vocab]` F32 matrices a combined kernel (`TopKTopP`) passes between
+/// its stages, lent by the caller.
+///
+/// They are as large as the input, so they are operands, not workspace: the caller
+/// allocates them like any other tensor. What they hold after the launch is
+/// unspecified, so the same tensors can serve the next launch on the same stream.
+/// They must not overlap the input, the outputs or each other. A launch takes
+/// exactly [`SamplingArgs::temp_matrices`] of them, `first` before `second`:
+///
+/// | kernel | `first` | `second` |
+/// | --- | --- | --- |
+/// | logits, `TopKTopP`, `TopKFirst` | logits below the top k masked to -inf | probabilities of `first` |
+/// | logits, `TopKTopP`, `Joint` | probabilities of the input | unused |
+/// | probs, `TopKTopP`, `TopKFirst` | probabilities renormalized to the top k | unused |
+/// | any other | unused | unused |
+#[derive(Default)]
+pub struct SamplingTemps<'a> {
+    /// The first intermediate matrix.
+    pub first: Option<TensorMut<'a>>,
+    /// The second intermediate matrix.
+    pub second: Option<TensorMut<'a>>,
+}
+impl SamplingTemps<'_> {
+    /// How many matrices a launch of `source` × `filter` takes: what
+    /// [`SamplingArgs::temp_matrices`] answers before the operands exist.
+    pub fn needed(source: SamplingInput, filter: &SamplingFilter<'_>) -> Result<usize> {
+        let order = match *filter {
+            SamplingFilter::TopKTopP { order, .. } => order,
+            _ => FilterApplyOrder::default(),
+        };
+        Ok(SamplingOp::for_sample(source, filter)?.temp_matrices(order))
+    }
+    fn count(&self) -> usize {
+        self.first.is_some() as usize + self.second.is_some() as usize
+    }
+}
+
 /// Operands for token selection.
 pub struct SamplingArgs<'a> {
     /// I32 `[samples]` token IDs.
@@ -176,6 +218,8 @@ pub struct SamplingArgs<'a> {
     /// [`FilterApplyOrder::TopKFirst`], which has `[rows]` entries (filter, then
     /// indexed sampling).
     pub indices: Option<TensorRef<'a>>,
+    /// The intermediate matrices of a combined kernel; empty for the others.
+    pub temps: SamplingTemps<'a>,
     /// Explicit seed and offset.
     pub rng: SamplingRng<'a>,
     /// Requests the deterministic FlashInfer sampling variant. Does not imply
@@ -187,6 +231,10 @@ impl SamplingArgs<'_> {
     /// combinations FlashInfer has no kernel for.
     pub fn op(&self) -> Result<SamplingOp> {
         SamplingOp::for_sample(self.source, &self.filter)
+    }
+    /// How many `[rows, vocab]` F32 matrices [`temps`](Self::temps) must hold.
+    pub fn temp_matrices(&self) -> Result<usize> {
+        SamplingTemps::needed(self.source, &self.filter)
     }
 }
 
@@ -243,6 +291,17 @@ impl SamplingOp {
             Self::Softmax | Self::TopKRenormProbs | Self::TopPRenormProbs | Self::TopKMaskLogits
         )
     }
+    /// The `[rows, vocab]` F32 matrices a launch of this kernel takes as
+    /// [`SamplingTemps`]: what its combined stages hand to one another. `order`
+    /// is the order of a `TopKTopP` filter; the other kernels ignore it.
+    pub fn temp_matrices(self, order: FilterApplyOrder) -> usize {
+        match (self, order) {
+            (Self::TopKTopPSamplingFromLogits, FilterApplyOrder::TopKFirst) => 2,
+            (Self::TopKTopPSamplingFromLogits, FilterApplyOrder::Joint) => 1,
+            (Self::TopKTopPSamplingFromProbs, FilterApplyOrder::TopKFirst) => 1,
+            _ => 0,
+        }
+    }
     /// Kernel for a sampling combination; `UnsupportedConfig` when FlashInfer
     /// has no native kernel for it.
     pub fn for_sample(source: SamplingInput, filter: &SamplingFilter<'_>) -> Result<Self> {
@@ -271,10 +330,13 @@ impl SamplingOp {
 /// Non-speculative sampling surface. Backends without FlashInfer support return
 /// Unsupported and must omit Sampling from their capability report.
 pub trait SamplingOps {
-    /// Required bytes for input shape `[rows, vocab]`. An upper bound supporting
-    /// either filter order and any indices length; CPU needs no device scratch.
-    /// `op` comes from [`SamplingArgs::op`] / [`SamplingTransformArgs::op`], or
-    /// is named directly when sizing before operands exist.
+    /// Bytes of workspace a launch needs for input shape `[rows, vocab]`: the
+    /// kernels' own state (radix histograms, split-softmax partials). The
+    /// matrices between the stages of a combined kernel are not part of it; they
+    /// are [`SamplingTemps`] operands. An upper bound supporting either filter
+    /// order and any indices length; CPU needs none. `op` comes from
+    /// [`SamplingArgs::op`] / [`SamplingTransformArgs::op`], or is named
+    /// directly when sizing before operands exist.
     fn sampling_workspace_size(&self, op: SamplingOp, rows: usize, vocab: usize) -> Result<usize>;
     /// Draws one token per output row; `source` and `filter` select the kernel.
     fn sample(&self, args: SamplingArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
@@ -476,7 +538,34 @@ pub mod validation {
         filter(op, device, &a.filter, kr, n, v)?;
         param(op, device, a.rng.seed, DType::U64, 1, |_| true)?;
         param(op, device, a.rng.offset, DType::U64, 1, |_| true)?;
+        temps(op, device, a, r, v)?;
         Ok((op, r, v, n))
+    }
+    /// `a.temps` holds exactly the matrices the kernel takes, `first` before
+    /// `second`, each an F32 `[rows, vocab]` on the launch device.
+    fn temps(
+        op: SamplingOp,
+        device: DeviceId,
+        a: &SamplingArgs<'_>,
+        r: usize,
+        v: usize,
+    ) -> Result<()> {
+        let want = a.temp_matrices()?;
+        let given = [a.temps.first.as_ref(), a.temps.second.as_ref()];
+        if a.temps.count() != want || given[..want].iter().any(Option::is_none) {
+            return Err(invalid(
+                op,
+                &format!(
+                    "this kernel takes {want} F32 [rows, vocab] temporaries in `temps` \
+                     (first, then second), got {}",
+                    a.temps.count()
+                ),
+            ));
+        }
+        for t in given.into_iter().flatten() {
+            tensor(op, device, &t.desc, t.device, DType::F32, &[r, v])?;
+        }
+        Ok(())
     }
     /// Whether top-k filters per input row before top-p (combined top-k-first).
     pub fn top_k_first(f: &SamplingFilter<'_>) -> bool {

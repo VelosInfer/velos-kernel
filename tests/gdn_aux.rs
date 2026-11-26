@@ -15,9 +15,9 @@ use hal_api::element::{Element, bf16, f16};
 use hal_api::error::{KernelError, Result};
 use hal_api::memory::{Allocation, MemoryKind};
 use hal_api::ops::gated_delta::{
-    CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaRagged, GdnGatingData,
+    CausalConv1dData, CausalConv1dOpts, CausalConv1dOut, CausalConv1dState, GatedDeltaRagged, GdnGatingData,
 };
-use hal_api::shape::{Layout, MAX_RANK, Shape};
+use hal_api::shape::{Layout, MAX_RANK, Shape, Strides};
 use hal_api::stream::Stream;
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 use hal_api_cpu::CpuBackend;
@@ -45,6 +45,24 @@ fn tref<'a>(ptr: DevicePtr, dims: &[usize], dtype: DType, device: DeviceId) -> T
 
 fn tmut<'a>(ptr: DevicePtr, dims: &[usize], dtype: DType, device: DeviceId) -> TensorMut<'a> {
     TensorMut { ptr, desc: desc(dims, dtype), device, lifetime: PhantomData }
+}
+
+/// A view of `dims` with element `strides`, starting `offset` elements into the buffer at
+/// `ptr`: a window of a wider matrix.
+fn tview<'a>(
+    ptr: DevicePtr,
+    offset: usize,
+    dims: &[usize],
+    strides: &[isize],
+    dtype: DType,
+    device: DeviceId,
+) -> TensorRef<'a> {
+    let mut d = desc(dims, dtype);
+    let mut st = [0isize; MAX_RANK];
+    st[..strides.len()].copy_from_slice(strides);
+    d.layout = Layout::Strided(Strides { rank: dims.len() as u8, strides: st });
+    let ptr = DevicePtr { base: ptr.base, byte_offset: ptr.byte_offset + offset * dtype_bytes(dtype) };
+    TensorRef { ptr, desc: d, device, lifetime: PhantomData }
 }
 
 fn dtype_bytes(dtype: DType) -> usize {
@@ -313,6 +331,14 @@ struct ConvSpec {
     w: usize,
     silu: bool,
     use_initial_state: bool,
+    /// Sizes the launch by this instead of the longest sequence.
+    bound: Option<u32>,
+    /// `x` lies in a `[T, pad + c + pad]` buffer whose other columns hold junk, and the
+    /// op is given the `c`-wide window in the middle.
+    x_pad: usize,
+    /// `Some((c_q, c_k))`: the output goes to `[T, c_q]`, `[T, c_k]` and `[T, c - c_q - c_k]`
+    /// tensors instead of one `[T, c]`. `run_conv` still returns it as `[T, c]`.
+    split: Option<(usize, usize)>,
 }
 
 impl ConvSpec {
@@ -326,6 +352,9 @@ impl ConvSpec {
             w,
             silu: true,
             use_initial_state: true,
+            bound: None,
+            x_pad: 0,
+            split: None,
         }
     }
 }
@@ -339,9 +368,30 @@ fn run_conv(env: &Env, arena: &mut Arena, sp: &ConvSpec) -> Result<Vec<Vec<f32>>
     }
     let t = *cu.last().unwrap() as usize;
     let pool_n = sp.pool_size * sp.c * (sp.w - 1);
-    let x = arena.upload(s, &values(t * sp.c, 11, 4.0), dt)?;
+    let xv = values(t * sp.c, 11, 4.0);
+    let wide = sp.c + 2 * sp.x_pad;
+    let (x, x_view) = if sp.x_pad == 0 {
+        (arena.upload(s, &xv, dt)?, None)
+    } else {
+        let mut buf = vec![99.0f32; t * wide];
+        for r in 0..t {
+            buf[r * wide + sp.x_pad..r * wide + sp.x_pad + sp.c].copy_from_slice(&xv[r * sp.c..(r + 1) * sp.c]);
+        }
+        let ptr = arena.upload(s, &buf, dt)?;
+        (ptr, Some(tview(ptr, sp.x_pad, &[t, sp.c], &[wide as isize, 1], dt, dev)))
+    };
     let weight = arena.upload(s, &values(sp.c * sp.w, 12, 2.0), dt)?;
     let out = arena.upload(s, &vec![0.0; t * sp.c], dt)?;
+    let (cq, ck) = sp.split.unwrap_or((sp.c, 0));
+    let cv = sp.c - cq - ck;
+    let parts = sp.split.map(|_| -> Result<[DevicePtr; 3]> {
+        Ok([
+            arena.upload(s, &vec![0.0; t * cq], dt)?,
+            arena.upload(s, &vec![0.0; t * ck], dt)?,
+            arena.upload(s, &vec![0.0; t * cv], dt)?,
+        ])
+    });
+    let parts = parts.transpose()?;
     let pool = if pool_n == 0 {
         arena.alloc(1, MemoryKind::Device)?
     } else {
@@ -356,9 +406,16 @@ fn run_conv(env: &Env, arena: &mut Arena, sp: &ConvSpec) -> Result<Vec<Vec<f32>>
         total_tokens: t as u32,
     };
     let data = CausalConv1dData {
-        x: tref(x, &[t, sp.c], dt, dev),
+        x: x_view.unwrap_or_else(|| tref(x, &[t, sp.c], dt, dev)),
         weight: tref(weight, &[sp.c, sp.w], dt, dev),
-        out: tmut(out, &[t, sp.c], dt, dev),
+        out: match parts {
+            Some([q, k, v]) => CausalConv1dOut::Split {
+                q: tmut(q, &[t, cq], dt, dev),
+                k: tmut(k, &[t, ck], dt, dev),
+                v: tmut(v, &[t, cv], dt, dev),
+            },
+            None => tmut(out, &[t, sp.c], dt, dev).into(),
+        },
     };
     let state = CausalConv1dState {
         pool: tmut(pool, &[sp.pool_size, sp.c, sp.w - 1], dt, dev),
@@ -369,8 +426,22 @@ fn run_conv(env: &Env, arena: &mut Arena, sp: &ConvSpec) -> Result<Vec<Vec<f32>>
     let mut opts = CausalConv1dOpts::default();
     opts.use_initial_state = sp.use_initial_state;
     opts.silu = sp.silu;
+    opts.max_seq_len_bound = sp.bound;
     env.exec.causal_conv1d(&ragged, &data, state, &opts)?;
-    Ok(vec![arena.download(s, out, t * sp.c, dt), arena.download(s, pool, pool_n, dt)])
+    let out_v = match parts {
+        None => arena.download(s, out, t * sp.c, dt),
+        Some([q, k, v]) => {
+            // Back to `[T, c]`: each row is its q, k and v columns in turn.
+            let (q, k, v) = (arena.download(s, q, t * cq, dt), arena.download(s, k, t * ck, dt), arena.download(s, v, t * cv, dt));
+            (0..t)
+                .flat_map(|r| {
+                    let (q, k, v) = (&q[r * cq..(r + 1) * cq], &k[r * ck..(r + 1) * ck], &v[r * cv..(r + 1) * cv]);
+                    q.iter().chain(k).chain(v).copied().collect::<Vec<_>>()
+                })
+                .collect()
+        }
+    };
+    Ok(vec![out_v, arena.download(s, pool, pool_n, dt)])
 }
 
 fn check_conv(label: &str, sp: &ConvSpec) {
@@ -437,4 +508,178 @@ fn conv_rejects_a_width_beyond_the_register_window() {
     let err = run_conv(&env, &mut arena, &ConvSpec::new(DType::F32, &[3], &[0], 9))
         .expect_err("width 9 must be rejected");
     assert!(matches!(err, KernelError::UnsupportedConfig { .. }), "{err:?}");
+}
+
+/// A padding sequence (slot `-1`) starts from zeros and keeps nothing, and the
+/// real sequences around it are unaffected. CPU and CUDA must agree on all of it.
+#[test]
+fn conv_padding_sequence_holds_no_state() {
+    for dtype in DTYPES {
+        check_conv("padding", &ConvSpec::new(dtype, &[1, 1, 1, 1], &[2, -1, 0, -1], 4));
+    }
+}
+
+/// A launch sized by a bound above the longest sequence computes the same as one
+/// sized by the longest: the extra blocks have nothing to do.
+#[test]
+fn conv_with_a_length_bound_matches_cpu() {
+    for dtype in DTYPES {
+        let mut sp = ConvSpec::new(dtype, &[5, 70, 0, 2], &[2, 0, 1, 3], 4);
+        sp.bound = Some(300);
+        check_conv("bound", &sp);
+    }
+}
+
+/// A bound below the longest sequence would drop tokens: refused by both backends.
+#[test]
+fn conv_rejects_a_bound_below_the_longest_sequence() {
+    let mut sp = ConvSpec::new(DTYPES[0], &[5, 70], &[1, 0], 4);
+    sp.bound = Some(69);
+    for backend in [Env::with(CpuBackend), Env::with(CudaBackend)] {
+        let env = backend.expect("backend");
+        let err = run_conv(&env, &mut Arena::new(&env.ctx), &sp).expect_err("a bound below the longest must be refused");
+        assert!(matches!(err, KernelError::InvalidArgument { .. }), "{err:?}");
+    }
+}
+
+/// Where `x` lies and where the result goes change nothing about the numbers: a conv
+/// that reads a `c`-wide window of a wider buffer and writes `q | k | v` apart returns
+/// exactly what the packed run does, on each backend and from both of them alike.
+#[test]
+fn conv_reads_a_strided_window_and_writes_split_outputs() {
+    for backend in [Env::with(CpuBackend), Env::with(CudaBackend)] {
+        let env = backend.expect("backend");
+        for dtype in DTYPES {
+            for (lens, slots) in [(vec![1, 1, 1], vec![4, 0, 2]), (vec![5, 1, 0, 2], vec![2, 0, 1, 3]), (vec![70, 3], vec![1, 0])] {
+                let plain = ConvSpec::new(dtype, &lens, &slots, 4);
+                let want = run_conv(&env, &mut Arena::new(&env.ctx), &plain).expect("packed run");
+                for (pad, split) in [(0, Some((64, 32))), (16, None), (16, Some((64, 32))), (8, Some((1, 1)))] {
+                    let mut sp = plain.clone();
+                    sp.x_pad = pad;
+                    sp.split = split;
+                    let got = run_conv(&env, &mut Arena::new(&env.ctx), &sp).expect("strided or split run");
+                    assert_eq!(got, want, "{dtype:?} lens {lens:?} pad {pad} split {split:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A window with a gap inside a row, or one whose rows overlap, is not a layout the conv
+/// reads: both backends say so instead of reading the wrong elements.
+#[test]
+fn conv_rejects_an_input_that_is_not_a_window_of_rows() {
+    for backend in [Env::with(CpuBackend), Env::with(CudaBackend)] {
+        let env = backend.expect("backend");
+        let mut arena = Arena::new(&env.ctx);
+        let (s, dev, dt) = (env.stream.as_ref(), env.device(), DType::F32);
+        let (t, c, w) = (3usize, 8usize, 4usize);
+        let x = arena.upload(s, &values(2 * t * c, 1, 1.0), dt).unwrap();
+        let weight = arena.upload(s, &values(c * w, 2, 1.0), dt).unwrap();
+        let out = arena.upload(s, &vec![0.0; t * c], dt).unwrap();
+        let pool = arena.upload(s, &vec![0.0; c * (w - 1)], dt).unwrap();
+        let cu = vec![0i32, t as i32];
+        let cu_dev = arena.upload_i32(s, &cu).unwrap();
+        let slots = vec![0i32];
+        let idx_dev = arena.upload_i32(s, &slots).unwrap();
+        for strides in [[2isize, 2], [4, 1]] {
+            let ragged = GatedDeltaRagged { cu_seqlens_host: &cu, cu_seqlens: cu_dev, num_sequences: 1, total_tokens: t as u32 };
+            let data = CausalConv1dData {
+                x: tview(x, 0, &[t, c], &strides, dt, dev), // a gap between columns, then rows that overlap
+                weight: tref(weight, &[c, w], dt, dev),
+                out: tmut(out, &[t, c], dt, dev).into(),
+            };
+            let state = CausalConv1dState {
+                pool: tmut(pool, &[1, c, w - 1], dt, dev),
+                state_indices: idx_dev,
+                state_indices_host: &slots,
+                pool_size: 1,
+            };
+            let err = env.exec.causal_conv1d(&ragged, &data, state, &CausalConv1dOpts::default()).expect_err("not a window of rows");
+            assert!(matches!(err, KernelError::UnsupportedConfig { .. }), "strides {strides:?}: {err:?}");
+        }
+    }
+}
+
+/// `rms_norm_gated` with its gate in the middle columns of a wider matrix, per-head rows
+/// and all, gives what it does with a packed copy of that gate.
+#[test]
+fn rms_norm_gated_reads_a_strided_gate() {
+    for backend in [Env::with(CpuBackend), Env::with(CudaBackend)] {
+        let env = backend.expect("backend");
+        for dtype in DTYPES {
+            for (t, heads, hidden, lead, trail) in [(3, 4, 128, 64, 32), (1, 2, 96, 8, 0), (5, 1, 100, 0, 12), (4, 32, 128, 8192, 0)] {
+                let mut arena = Arena::new(&env.ctx);
+                let (s, dev) = (env.stream.as_ref(), env.device());
+                let (width, wide) = (heads * hidden, lead + heads * hidden + trail);
+                let n = t * width;
+                let x = arena.upload(s, &values(n, 2, 4.0), dtype).unwrap();
+                let w = arena.upload(s, &values(hidden, 4, 2.0), dtype).unwrap();
+                let z = values(n, 3, 6.0);
+                let mut buf = vec![77.0f32; t * wide];
+                for r in 0..t {
+                    buf[r * wide + lead..r * wide + lead + width].copy_from_slice(&z[r * width..(r + 1) * width]);
+                }
+                let (zw, zp) = (arena.upload(s, &buf, dtype).unwrap(), arena.upload(s, &z, dtype).unwrap());
+                let dims = [t, heads, hidden];
+                let mut run = |gate: TensorRef<'_>| {
+                    let out = arena.upload(s, &vec![0.0; n], dtype).unwrap();
+                    env.exec
+                        .rms_norm_gated(tmut(out, &dims, dtype, dev), tref(x, &dims, dtype, dev), gate, tref(w, &[hidden], dtype, dev), 1e-6)
+                        .expect("rms_norm_gated");
+                    arena.download(s, out, n, dtype)
+                };
+                let want = run(tref(zp, &dims, dtype, dev));
+                let got = run(tview(zw, lead, &dims, &[wide as isize, hidden as isize, 1], dtype, dev));
+                assert_eq!(got, want, "{dtype:?} t{t} heads{heads} hidden{hidden} lead{lead}");
+            }
+        }
+    }
+}
+
+/// `gdn_gating` over `a` and `b` taken from the two halves of one `[T, 2·HV]` buffer (the
+/// fused `b|a` projection's output) gives what it does with packed copies of them.
+#[test]
+fn gdn_gating_reads_strided_a_and_b() {
+    for backend in [Env::with(CpuBackend), Env::with(CudaBackend)] {
+        let env = backend.expect("backend");
+        for dtype in DTYPES {
+            for (t, hv) in [(5, 32), (1, 4), (9, 48)] {
+                let mut arena = Arena::new(&env.ctx);
+                let (s, dev) = (env.stream.as_ref(), env.device());
+                let (b_vals, a_vals) = (values(t * hv, 5, 16.0), values(t * hv, 6, 16.0));
+                let mut ba = vec![0.0f32; t * 2 * hv];
+                for r in 0..t {
+                    ba[r * 2 * hv..r * 2 * hv + hv].copy_from_slice(&b_vals[r * hv..(r + 1) * hv]);
+                    ba[r * 2 * hv + hv..(r + 1) * 2 * hv].copy_from_slice(&a_vals[r * hv..(r + 1) * hv]);
+                }
+                let (fused, a_p, b_p) = (
+                    arena.upload(s, &ba, dtype).unwrap(),
+                    arena.upload(s, &a_vals, dtype).unwrap(),
+                    arena.upload(s, &b_vals, dtype).unwrap(),
+                );
+                let a_log = arena.upload(s, &values(hv, 7, 3.0), DType::F32).unwrap();
+                let dt_bias = arena.upload(s, &values(hv, 8, 3.0), DType::F32).unwrap();
+                let mut run = |a: TensorRef<'_>, b: TensorRef<'_>| {
+                    let g = arena.upload(s, &vec![0.0; t * hv], DType::F32).unwrap();
+                    let beta = arena.upload(s, &vec![0.0; t * hv], DType::F32).unwrap();
+                    env.exec
+                        .gdn_gating(&GdnGatingData {
+                            a,
+                            b,
+                            a_log: tref(a_log, &[hv], DType::F32, dev),
+                            dt_bias: tref(dt_bias, &[hv], DType::F32, dev),
+                            g: tmut(g, &[t, hv], DType::F32, dev),
+                            beta: tmut(beta, &[t, hv], DType::F32, dev),
+                        })
+                        .expect("gdn_gating");
+                    (arena.download(s, g, t * hv, DType::F32), arena.download(s, beta, t * hv, DType::F32))
+                };
+                let want = run(tref(a_p, &[t, hv], dtype, dev), tref(b_p, &[t, hv], dtype, dev));
+                let st = [(2 * hv) as isize, 1];
+                let got = run(tview(fused, hv, &[t, hv], &st, dtype, dev), tview(fused, 0, &[t, hv], &st, dtype, dev));
+                assert_eq!(got, want, "{dtype:?} {t}x{hv}");
+            }
+        }
+    }
 }

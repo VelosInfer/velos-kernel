@@ -18,7 +18,7 @@
 use hal_api::dtype::DType;
 use hal_api::element::Element;
 use hal_api::error::{KernelError, Result};
-use hal_api::ops::transform::TransformOps;
+use hal_api::ops::transform::{check_embedding, check_paged_kv_append, PagedKvAppend, TransformOps};
 use hal_api::shape::{Layout, Strides, MAX_RANK};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
@@ -185,6 +185,55 @@ impl TransformOps for CpuKernels {
             }
         }
         Ok(LaunchInfo::with_variant("scalar_cast"))
+    }
+
+    fn embedding(
+        &self,
+        out: TensorMut<'_>,
+        table: TensorRef<'_>,
+        ids: TensorRef<'_>,
+        vocab_start: u32,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        let d = check_embedding("embedding", self.device, &out, &table, &ids)?;
+        let (o, t, i) = (host_ptr(out.ptr), host_ptr(table.ptr) as *const u8, host_ptr(ids.ptr) as *const i32);
+        for tok in 0..d.tokens {
+            // SAFETY: the operands were validated as contiguous `[tokens, width]`,
+            // `[rows, width]` and `[tokens]` buffers, `out` disjoint from the
+            // others by contract.
+            unsafe {
+                let row = i64::from(i.add(tok).read_unaligned()) - i64::from(vocab_start);
+                let dst = o.add(tok * d.row_bytes);
+                if (0..d.rows as i64).contains(&row) {
+                    core::ptr::copy_nonoverlapping(t.add(row as usize * d.row_bytes), dst, d.row_bytes);
+                } else {
+                    core::ptr::write_bytes(dst, 0, d.row_bytes);
+                }
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar_embedding"))
+    }
+
+    fn paged_kv_append(&self, a: PagedKvAppend<'_>, _lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+        let (tokens, row) = check_paged_kv_append("paged_kv_append", self.device, &a)?;
+        let elem = a.k.desc.dtype.size_bytes();
+        let row_bytes = row * elem;
+        let slots = host_ptr(a.slots.ptr) as *const i32;
+        for (src, cache, strides) in [(&a.k, &a.k_cache, a.k_strides), (&a.v, &a.v_cache, a.v_strides)] {
+            let (src, cache) = (host_ptr(src.ptr) as *const u8, host_ptr(cache.ptr));
+            for t in 0..tokens {
+                // SAFETY: operands validated as contiguous `[tokens, ..]` rows and
+                // `[tokens, 2]` slots; the caller guarantees each (page, slot) lies
+                // inside the cache allocation and that rows do not overlap `src`.
+                unsafe {
+                    let page = slots.add(2 * t).read_unaligned() as i64;
+                    let slot = slots.add(2 * t + 1).read_unaligned() as i64;
+                    let dst = cache.offset(((page * strides[0] + slot * strides[1]) as isize) * elem as isize);
+                    core::ptr::copy_nonoverlapping(src.add(t * row_bytes), dst, row_bytes);
+                }
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar_paged_kv_append"))
     }
 }
 

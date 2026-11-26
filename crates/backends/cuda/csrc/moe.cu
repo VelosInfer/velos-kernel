@@ -80,6 +80,14 @@ int by_dtype(int dtype, F&& f) {
 
 constexpr int kMaxWarps = 32;
 
+// The expert slot `s` goes to, or -1 when it is dropped: an id outside
+// `[0, experts)` or a token whose `mask` entry (may be null) is negative.
+__device__ __forceinline__ int routed_expert(const int* __restrict__ ids, const int* __restrict__ mask,
+                                             int s, int k, int experts) {
+  const int e = ids[s];
+  return e >= 0 && e < experts && (mask == nullptr || mask[s / k] >= 0) ? e : -1;
+}
+
 // A stable counting sort in one block. Warp `w` owns a contiguous segment of the
 // slots and counts them per expert into `cur[w][e]`; the counts become cursors
 // (the expert's segment start plus the counts of the warps before `w`), and each
@@ -88,7 +96,7 @@ constexpr int kMaxWarps = 32;
 // are the exclusive scan of the counts rounded up to `align` (vLLM's
 // `moe_align_block_size` padding). All `rows` rows start as padding (`-1`) and
 // the slots claim theirs; out-of-range ids get slot row -1.
-__global__ void permute_kernel(const int* __restrict__ ids, int* __restrict__ offsets,
+__global__ void permute_kernel(const int* __restrict__ ids, const int* __restrict__ mask, int* __restrict__ offsets,
                                int* __restrict__ row_tokens, int* __restrict__ row_experts,
                                int* __restrict__ slot_rows, int slots, int k, int experts,
                                int align, int rows) {
@@ -107,8 +115,8 @@ __global__ void permute_kernel(const int* __restrict__ ids, int* __restrict__ of
   const int seg = (slots + warps - 1) / warps;
   const int lo = min(w * seg, slots), hi = min(lo + seg, slots);
   for (int s = lo + lane; s < hi; s += kLanes) {
-    const int e = ids[s];
-    if (e >= 0 && e < experts) atomicAdd(&cur[w * experts + e], 1);
+    const int e = routed_expert(ids, mask, s, k, experts);
+    if (e >= 0) atomicAdd(&cur[w * experts + e], 1);
   }
   __syncthreads();
   for (int e = tid; e < experts; e += blockDim.x) {
@@ -142,8 +150,8 @@ __global__ void permute_kernel(const int* __restrict__ ids, int* __restrict__ of
   const unsigned below = (1u << lane) - 1u;
   for (int s0 = lo; s0 < hi; s0 += kLanes) {
     const int s = s0 + lane;
-    const int e = s < hi ? ids[s] : -1;
-    const bool ok = e >= 0 && e < experts;
+    const int e = s < hi ? routed_expert(ids, mask, s, k, experts) : -1;
+    const bool ok = e >= 0;
     const unsigned peers = __match_any_sync(kFull, ok ? e : -1);
     if (ok) {
       const int row = cur[w * experts + e] + __popc(peers & below);
@@ -189,9 +197,10 @@ int permute_blocks(int slots, int experts) {
   return min((slots + kPermuteChunk - 1) / kPermuteChunk, kPermuteMaxBlocks);
 }
 
-__global__ void permute_count_kernel(const int* __restrict__ ids, int* __restrict__ hist,
-                                     int* __restrict__ row_tokens, int* __restrict__ row_experts,
-                                     int slots, int experts, int rows, int chunk) {
+__global__ void permute_count_kernel(const int* __restrict__ ids, const int* __restrict__ mask,
+                                     int* __restrict__ hist, int* __restrict__ row_tokens,
+                                     int* __restrict__ row_experts, int slots, int k, int experts,
+                                     int rows, int chunk) {
   extern __shared__ int mine[];  // [experts]
   const int tid = threadIdx.x;
   for (int e = tid; e < experts; e += blockDim.x) mine[e] = 0;
@@ -202,8 +211,8 @@ __global__ void permute_count_kernel(const int* __restrict__ ids, int* __restric
   __syncthreads();
   const int lo = min(blockIdx.x * chunk, slots), hi = min(lo + chunk, slots);
   for (int s = lo + tid; s < hi; s += blockDim.x) {
-    const int e = ids[s];
-    if (e >= 0 && e < experts) atomicAdd(&mine[e], 1);
+    const int e = routed_expert(ids, mask, s, k, experts);
+    if (e >= 0) atomicAdd(&mine[e], 1);
   }
   __syncthreads();
   for (int e = tid; e < experts; e += blockDim.x) hist[blockIdx.x * experts + e] = mine[e];
@@ -248,7 +257,8 @@ __global__ void permute_scan_kernel(int* __restrict__ hist, int* __restrict__ of
   }
 }
 
-__global__ void permute_fill_kernel(const int* __restrict__ ids, const int* __restrict__ cursors,
+__global__ void permute_fill_kernel(const int* __restrict__ ids, const int* __restrict__ mask,
+                                    const int* __restrict__ cursors,
                                     int* __restrict__ row_tokens, int* __restrict__ row_experts,
                                     int* __restrict__ slot_rows, int slots, int k, int experts,
                                     int chunk) {
@@ -261,8 +271,8 @@ __global__ void permute_fill_kernel(const int* __restrict__ ids, const int* __re
   const int seg = (hi - lo + warps - 1) / warps;
   const int wlo = min(lo + w * seg, hi), whi = min(wlo + seg, hi);
   for (int s = wlo + lane; s < whi; s += kLanes) {
-    const int e = ids[s];
-    if (e >= 0 && e < experts) atomicAdd(&cur[w * experts + e], 1);
+    const int e = routed_expert(ids, mask, s, k, experts);
+    if (e >= 0) atomicAdd(&cur[w * experts + e], 1);
   }
   __syncthreads();
   for (int e = tid; e < experts; e += blockDim.x) {
@@ -277,8 +287,8 @@ __global__ void permute_fill_kernel(const int* __restrict__ ids, const int* __re
   const unsigned below = (1u << lane) - 1u;
   for (int s0 = wlo; s0 < whi; s0 += kLanes) {
     const int s = s0 + lane;
-    const int e = s < whi ? ids[s] : -1;
-    const bool ok = e >= 0 && e < experts;
+    const int e = s < whi ? routed_expert(ids, mask, s, k, experts) : -1;
+    const bool ok = e >= 0;
     const unsigned peers = __match_any_sync(kFull, ok ? e : -1);
     if (ok) {
       const int row = cur[w * experts + e] + __popc(peers & below);
@@ -298,6 +308,93 @@ __global__ void permute_fill_kernel(const int* __restrict__ ids, const int* __re
 size_t permute_workspace_bytes(int slots, int experts) {
   return static_cast<size_t>(permute_blocks(slots, experts)) * experts * sizeof(int);
 }
+// ── fused small permutation + gather ────────────────────────────────────────
+//
+// A decode batch has a few dozen slots. The one-block sort above walks them in a
+// chain of dependent global-memory phases (about 5 us for 8 slots on an H20) and
+// the gather is a second launch behind it, which on the critical path of every
+// MoE layer costs more than the arithmetic it does. Up to `kFusedMaxSlots` slots
+// one block does both: ids and counts live in shared memory, a slot's row is its
+// expert's first row plus the number of earlier slots of that expert (the same
+// stable order as above, so the result is identical), and the gather copies from
+// the rows just assigned without leaving the block. Tight layout only
+// (`align == 1`, no padding between experts) and 16-byte rows. The limit is
+// where one block's gather stops beating the multi-block one it replaces: about
+// 3 us against 5.4 us for 8 rows (one token), level at 4 tokens' 32 rows, behind
+// from 64 rows on.
+
+constexpr int kFusedMaxSlots = 32;
+constexpr int kFusedMaxRows = 32;
+constexpr int kFusedMaxExperts = 1024;
+constexpr int kFusedThreads = 256;
+
+__global__ void __launch_bounds__(kFusedThreads)
+    permute_gather_small_kernel(const int* __restrict__ ids, const int* __restrict__ mask,
+                                int* __restrict__ offsets,
+                                int* __restrict__ row_tokens, int* __restrict__ row_experts,
+                                int* __restrict__ slot_rows, const uint4* __restrict__ x,
+                                uint4* __restrict__ out, int slots, int k, int experts, int rows,
+                                int tokens, int width) {
+  extern __shared__ int smem[];
+  int* cnt = smem;                      // [experts]: counts, then each expert's first row
+  int* part = cnt + experts;            // [kMaxWarps] scan scratch
+  int* sid = part + kMaxWarps;          // [slots]: the slot's expert, -1 when dropped
+  int* rtok = sid + kFusedMaxSlots;     // [rows]: the row's token, -1 for padding
+  const int tid = threadIdx.x;
+  for (int e = tid; e < experts; e += blockDim.x) cnt[e] = 0;
+  for (int r = tid; r < rows; r += blockDim.x) {
+    rtok[r] = -1;
+    row_tokens[r] = -1;
+    if (row_experts) row_experts[r] = -1;
+  }
+  for (int s = tid; s < slots; s += blockDim.x) {
+    sid[s] = routed_expert(ids, mask, s, k, experts);
+  }
+  __syncthreads();
+  for (int s = tid; s < slots; s += blockDim.x) {
+    if (sid[s] >= 0) atomicAdd(&cnt[sid[s]], 1);
+  }
+  __syncthreads();
+  // First row of each expert: the exclusive scan of the counts, each thread
+  // owning a run of experts (as in `permute_kernel`).
+  const int per = (experts + blockDim.x - 1) / blockDim.x;
+  const int e0 = min(tid * per, experts), e1 = min(e0 + per, experts);
+  int sum = 0;
+  for (int e = e0; e < e1; ++e) sum += cnt[e];
+  int at = block_exclusive_scan(sum, part);
+  for (int e = e0; e < e1; ++e) {
+    const int c = cnt[e];
+    cnt[e] = offsets[e] = at;
+    at += c;
+  }
+  if (tid == blockDim.x - 1) offsets[experts] = at;
+  __syncthreads();
+  for (int s = tid; s < slots; s += blockDim.x) {
+    const int e = sid[s];
+    int row = -1;
+    if (e >= 0) {
+      int before = 0;
+      for (int j = 0; j < s; ++j) before += sid[j] == e;
+      row = cnt[e] + before;
+      rtok[row] = s / k;
+      row_tokens[row] = s / k;
+      if (row_experts) row_experts[row] = e;
+    }
+    slot_rows[s] = row;
+  }
+  __syncthreads();
+  // One column of 16-byte chunks per thread, walking the rows: the loads of eight
+  // rows are issued before their stores, so their latencies overlap.
+  for (int c = tid; c < width; c += blockDim.x) {
+#pragma unroll 8
+    for (int r = 0; r < rows; ++r) {
+      const int t = rtok[r];
+      out[static_cast<size_t>(r) * width + c] =
+          t >= 0 && t < tokens ? x[static_cast<size_t>(t) * width + c] : make_uint4(0, 0, 0, 0);
+    }
+  }
+}
+
 // ── activation gather ───────────────────────────────────────────────────────
 
 constexpr int kGatherWarps = 8;  // rows per block
@@ -358,8 +455,8 @@ template <typename T>
 __global__ void __launch_bounds__(kUnpermuteThreads, 8)
 unpermute_kernel(const T* __restrict__ y, const float* __restrict__ w,
                                  const int* __restrict__ slot_rows, const T* __restrict__ shared,
-                                 const T* __restrict__ gate, T* __restrict__ out, int k, int hidden,
-                                 int rows, int vec) {
+                                 const T* __restrict__ gate, const T* __restrict__ residual,
+                                 T* __restrict__ out, int k, int hidden, int rows, int vec) {
   constexpr int N = 16 / sizeof(T);
   __shared__ int row[kMaxTopk];
   __shared__ float wt[kMaxTopk];
@@ -407,6 +504,11 @@ unpermute_kernel(const T* __restrict__ y, const float* __restrict__ w,
       Vec<T, N> o;
 #pragma unroll
       for (int i = 0; i < N; ++i) o.v[i] = finish<T>(acc[i], shared, base + c * N + i, gated, g);
+      if (residual) {
+        const Vec<T, N> r = *reinterpret_cast<const Vec<T, N>*>(residual + base + c * N);
+#pragma unroll
+        for (int i = 0; i < N; ++i) o.v[i] = Conv<T>::from(Conv<T>::to(r.v[i]) + Conv<T>::to(o.v[i]));
+      }
       *reinterpret_cast<Vec<T, N>*>(out + base + c * N) = o;
     }
   } else {
@@ -415,7 +517,9 @@ unpermute_kernel(const T* __restrict__ y, const float* __restrict__ w,
       for (int j = 0; j < k; ++j) {
         if (row[j] >= 0) acc = fmaf(wt[j], Conv<T>::to(y[static_cast<size_t>(row[j]) * hidden + h]), acc);
       }
-      out[base + h] = finish<T>(acc, shared, base + h, gated, g);
+      T v = finish<T>(acc, shared, base + h, gated, g);
+      if (residual) v = Conv<T>::from(Conv<T>::to(residual[base + h]) + Conv<T>::to(v));
+      out[base + h] = v;
     }
   }
 }
@@ -428,14 +532,16 @@ unpermute_kernel(const T* __restrict__ y, const float* __restrict__ w,
 // against the `hal_api::ops::moe` contract; what is left to check here is what
 // only the kernels know: their size limits.
 
-// `row_experts` may be null. `rows` (>= the layout's capacity) bounds every row
+// `row_experts` and `token_mask` may be null; a negative `token_mask[t]` drops
+// all of token `t`'s slots. `rows` (>= the layout's capacity) bounds every row
 // index the sort can produce. `workspace` holds at least
 // `velos_moe_permute_workspace_size` bytes.
 extern "C" size_t velos_moe_permute_workspace_size(int tokens, int k, int experts) {
   return permute_workspace_bytes(tokens * k, experts);
 }
 
-extern "C" int velos_moe_permute(const int* ids, int* offsets, int* row_tokens, int* row_experts,
+extern "C" int velos_moe_permute(const int* ids, const int* token_mask, int* offsets, int* row_tokens,
+                                 int* row_experts,
                                  int* slot_rows, int tokens, int k, int experts, int align, int rows,
                                  void* workspace, size_t workspace_bytes, void* stream) {
   const int slots = tokens * k;
@@ -446,20 +552,20 @@ extern "C" int velos_moe_permute(const int* ids, int* offsets, int* row_tokens, 
     int* hist = static_cast<int*>(workspace);
     const int chunk = (slots + blocks - 1) / blocks;
     const size_t mine = static_cast<size_t>(experts) * sizeof(int);
-    permute_count_kernel<<<blocks, kPermuteThreads, mine, s>>>(ids, hist, row_tokens, row_experts,
-                                                               slots, experts, rows, chunk);
+    permute_count_kernel<<<blocks, kPermuteThreads, mine, s>>>(
+        ids, token_mask, hist, row_tokens, row_experts, slots, k, experts, rows, chunk);
     permute_scan_kernel<<<1, kPermuteThreads, mine + kLanes * sizeof(int), s>>>(hist, offsets, blocks,
                                                                                 experts, align);
     permute_fill_kernel<<<blocks, kPermuteThreads, (kPermuteThreads / kLanes) * mine, s>>>(
-        ids, hist, row_tokens, row_experts, slot_rows, slots, k, experts, chunk);
+        ids, token_mask, hist, row_tokens, row_experts, slot_rows, slots, k, experts, chunk);
     return static_cast<int>(cudaGetLastError());
   }
   const int warps = permute_warps(slots, experts);
   if (warps == 0) return kErrUnsupported;
   const size_t smem = (static_cast<size_t>(warps) * experts + experts + kMaxWarps) * sizeof(int);
   // Runs even for an empty batch: the offsets are still written (all zero).
-  permute_kernel<<<1, warps * kLanes, smem, s>>>(ids, offsets, row_tokens, row_experts, slot_rows,
-                                                 slots, k, experts, align, rows);
+  permute_kernel<<<1, warps * kLanes, smem, s>>>(ids, token_mask, offsets, row_tokens, row_experts,
+                                                 slot_rows, slots, k, experts, align, rows);
   return static_cast<int>(cudaGetLastError());
 }
 
@@ -482,10 +588,33 @@ extern "C" int velos_moe_gather(const void* x, const int* row_tokens, void* out,
   return static_cast<int>(cudaGetLastError());
 }
 
-// `shared` / `gate` may be null. `vec` selects the 16-byte path (aligned rows,
+// The permutation and the gather of a small batch in one launch (see
+// `permute_gather_small_kernel`): the same outputs as `velos_moe_permute` with
+// `align == 1` followed by `velos_moe_gather`. `x` and `out` are 16-byte aligned
+// and `row_bytes` a multiple of 16, decided by the caller; `row_experts` may be
+// null. `kErrUnsupported` past the sizes the block holds.
+extern "C" int velos_moe_permute_gather_small(const int* ids, const int* token_mask, int* offsets,
+                                              int* row_tokens, int* row_experts, int* slot_rows, const void* x,
+                                              void* out, int tokens, int k, int experts, int rows,
+                                              size_t row_bytes, void* stream) {
+  const int slots = tokens * k;
+  if (slots < 1 || slots > kFusedMaxSlots || experts < 1 || experts > kFusedMaxExperts ||
+      rows < slots || rows > kFusedMaxRows || row_bytes == 0 || row_bytes % sizeof(uint4) != 0) {
+    return kErrUnsupported;
+  }
+  const size_t smem = (static_cast<size_t>(experts) + kMaxWarps + kFusedMaxSlots + kFusedMaxRows) * sizeof(int);
+  permute_gather_small_kernel<<<1, kFusedThreads, smem, static_cast<cudaStream_t>(stream)>>>(
+      ids, token_mask, offsets, row_tokens, row_experts, slot_rows, static_cast<const uint4*>(x),
+      static_cast<uint4*>(out), slots, k, experts, rows, tokens,
+      static_cast<int>(row_bytes / sizeof(uint4)));
+  return static_cast<int>(cudaGetLastError());
+}
+
+// `shared` / `gate` / `residual` may be null. `vec` selects the 16-byte path (aligned rows,
 // `hidden` a multiple of 16 bytes), decided by the caller.
 extern "C" int velos_moe_unpermute(const void* expert_out, const float* weights, const int* slot_rows,
-                                   const void* shared, const void* gate, void* out, int tokens, int k,
+                                   const void* shared, const void* gate, const void* residual, void* out,
+                                   int tokens, int k,
                                    int hidden, int rows, int vec, int dtype, void* stream) {
   if (k < 1 || k > kMaxTopk) return kErrUnsupported;
   if (tokens == 0 || hidden == 0) return 0;
@@ -493,7 +622,8 @@ extern "C" int velos_moe_unpermute(const void* expert_out, const float* weights,
     using T = std::remove_pointer_t<decltype(tag)>;
     unpermute_kernel<T><<<static_cast<unsigned>(tokens), kUnpermuteThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const T*>(expert_out), weights, slot_rows, static_cast<const T*>(shared),
-        static_cast<const T*>(gate), static_cast<T*>(out), k, hidden, rows, vec);
+        static_cast<const T*>(gate), static_cast<const T*>(residual), static_cast<T*>(out), k, hidden,
+        rows, vec);
     return static_cast<int>(cudaGetLastError());
   });
 }

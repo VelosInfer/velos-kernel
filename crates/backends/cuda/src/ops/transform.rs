@@ -149,4 +149,56 @@ impl TransformOps for CudaKernels {
             })
         }
     }
+
+    fn embedding(
+        &self,
+        out: TensorMut<'_>,
+        table: TensorRef<'_>,
+        ids: TensorRef<'_>,
+        vocab_start: u32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "embedding";
+        #[cfg(feature = "velos_kernels")]
+        {
+            let d = hal_api::ops::transform::check_embedding(OP, self.device, &out, &table, &ids)?;
+            let stream = raw_stream(OP, lc)?;
+            crate::ffi::velos_kernels::embedding_gather(
+                OP, out.ptr, table.ptr, ids.ptr, d.rows, d.row_bytes, d.tokens, vocab_start,
+                table.desc.dtype, stream,
+            )?;
+            Ok(LaunchInfo::with_variant("velos_embedding"))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (out, table, ids, vocab_start, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
+
+    fn paged_kv_append(
+        &self,
+        append: hal_api::ops::transform::PagedKvAppend<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "paged_kv_append";
+        #[cfg(feature = "velos_kernels")]
+        {
+            let (tokens, row) = hal_api::ops::transform::check_paged_kv_append(OP, self.device, &append)?;
+            let stream = raw_stream(OP, lc)?;
+            crate::ffi::velos_kernels::paged_kv_append(OP, &append, tokens, row, stream)?;
+            Ok(LaunchInfo::with_variant("velos_paged_kv_append"))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (append, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
 }

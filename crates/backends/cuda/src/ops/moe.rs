@@ -98,11 +98,21 @@ impl MoeOps for CudaKernels {
             let stream = raw_stream(OP, lc)?;
             let p = MoePermutePtrs {
                 ids: data.ids.ptr,
+                token_mask: data.token_mask.as_ref().map(|m| m.ptr),
                 offsets: data.expert_offsets.ptr,
                 row_tokens: data.row_tokens.ptr,
                 row_experts: data.row_experts.as_ref().map(|r| r.ptr),
                 slot_rows: data.slot_rows.ptr,
             };
+            // A small batch with 16-byte rows (a decode step) sorts and gathers in one launch.
+            if let (Some((out, x)), Some(hidden)) = (&data.gather, d.hidden) {
+                let row_bytes = hidden * x.desc.dtype.size_bytes();
+                let vec = row_bytes % 16 == 0 && aligned16(out.ptr) && aligned16(x.ptr);
+                if vec && ffi::permute_gather_small_fits(d.tokens * d.k, d.experts, d.rows, data.layout.align) {
+                    ffi::moe_permute_gather_small(OP, &p, (out.ptr, x.ptr), (d.tokens, d.k, d.experts, d.rows), row_bytes, stream)?;
+                    return Ok(LaunchInfo::with_variant("velos_moe_permute_gather_fused"));
+                }
+            }
             ffi::moe_permute(OP, &p, (d.tokens, d.k, d.experts, d.rows), data.layout.align, (lc.workspace.ptr, lc.workspace.size), stream)?;
             if let (Some((out, x)), Some(hidden)) = (&data.gather, d.hidden) {
                 let row_bytes = hidden * x.desc.dtype.size_bytes();
@@ -131,10 +141,11 @@ impl MoeOps for CudaKernels {
                 slot_rows: data.slot_rows.ptr,
                 shared: data.shared.map(|s| s.ptr),
                 gate: data.shared_gate.map(|g| g.ptr),
+                residual: data.residual.map(|r| r.ptr),
             };
             // 16-byte rows: `hidden` a whole number of vectors, every row base aligned.
             let vec = (dims.2 * dtype.size_bytes()) % 16 == 0
-                && [p.out, p.expert_out].into_iter().chain(p.shared).all(aligned16);
+                && [p.out, p.expert_out].into_iter().chain(p.shared).chain(p.residual).all(aligned16);
             let stream = raw_stream(OP, lc)?;
             ffi::moe_unpermute(OP, &p, dims, vec, dtype, stream)?;
             Ok(LaunchInfo::with_variant(if vec { "velos_moe_unpermute_vec16" } else { "velos_moe_unpermute_scalar" }))

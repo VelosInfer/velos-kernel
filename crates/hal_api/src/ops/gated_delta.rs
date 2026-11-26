@@ -137,6 +137,14 @@ pub struct GatedDeltaRagged<'a> {
     pub total_tokens: u32,
 }
 
+/// The slot index of a **padding** row: it names no state slab. A row carrying it
+/// reads and writes no state: a decode row's output is zeros, a convolution or
+/// prefill sequence starts from zeros and keeps nothing (a prefill sequence's
+/// output is unspecified). A caller that pads a batch to a fixed size (a CUDA
+/// graph's bucket) aims its padding rows here, instead of reserving a state slab
+/// per padding row.
+pub const PAD_STATE_SLOT: i32 = -1;
+
 /// The recurrent-state pool and the per-sequence / per-row slot indices into
 /// it, shared by prefill and decode.
 ///
@@ -150,7 +158,7 @@ pub struct GatedDeltaState<'a> {
     /// [`GatedDeltaPrefillOpts::use_initial_state`]) and written in place.
     pub pool: TensorMut<'a>,
     /// `[num_sequences]` (prefill) or `[batch]` (decode) slot indices, device
-    /// buffer of `i32`.
+    /// buffer of `i32`. A decode row may be [`PAD_STATE_SLOT`].
     pub state_indices: DevicePtr,
     /// Host copy of the same slot indices; a host-scanning backend indexes the
     /// pool through it.
@@ -190,6 +198,15 @@ pub struct GatedDeltaPrefillOpts {
     /// (chunked-prefill continuation) instead of from zero. When `false` the
     /// prior slot contents are ignored and overwritten.
     pub use_initial_state: bool,
+    /// An upper bound on the length of any sequence, which the launch is sized
+    /// for instead of the batch's actual longest. A backend that sizes its grid
+    /// by the longest sequence otherwise bakes that host-side maximum into the
+    /// launch, so a launch recorded in a graph goes stale when the lengths change.
+    /// With a bound that depends only on the batch's shape (for example
+    /// `total_tokens`), the same launch serves every split of those tokens into
+    /// sequences. Must be at least the longest sequence, or the call is rejected.
+    /// `None` sizes for the actual longest.
+    pub max_seq_len_bound: Option<u32>,
 }
 
 /// Device operands for one [`GatedDeltaOps::gated_delta_decode`] call, one token
@@ -210,9 +227,12 @@ pub struct GatedDeltaDecodeData<'a> {
     pub v: TensorRef<'a>,
     /// Output `[batch, HV, V]`, same dtype as `q`.
     pub out: TensorMut<'a>,
-    /// Raw decay projection `a`, `[batch, HV]`, `f32` or `q`'s dtype.
+    /// Raw decay projection `a`, `[batch, HV]`, `f32` or `q`'s dtype. May be a
+    /// row-strided window ([`TensorDesc::row_stride`](crate::tensor::TensorDesc::row_stride)),
+    /// such as the `a` columns of a fused `b|a` projection.
     pub a: TensorRef<'a>,
-    /// Raw write-strength projection `b`, `[batch, HV]`, same dtype as `a`.
+    /// Raw write-strength projection `b`, `[batch, HV]`, same dtype as `a`; may be
+    /// row-strided, with a stride of its own.
     pub b: TensorRef<'a>,
     /// Per-head log-decay parameter `A_log`, `[HV]`, `f32`.
     pub a_log: TensorRef<'a>,
@@ -227,14 +247,52 @@ pub struct GatedDeltaDecodeData<'a> {
 /// the special case of one token per sequence. `x`, `weight`, `out` and the
 /// state pool share one floating dtype.
 pub struct CausalConv1dData<'a> {
-    /// Input `[T, C]` — the packed `q|k|v` projection.
+    /// Input `[T, C]` — the packed `q|k|v` projection. May be a *row-strided*
+    /// window of a wider matrix ([`TensorDesc::row_stride`](crate::tensor::TensorDesc::row_stride)):
+    /// the `q|k|v` columns of a fused projection's output need no repack.
     pub x: TensorRef<'a>,
     /// Depthwise filter `[C, W]` (the checkpoint's `[C, 1, W]` with the unit
     /// axis dropped); tap `W − 1` multiplies the current token.
     pub weight: TensorRef<'a>,
-    /// Output `[T, C]`. Must not overlap `x`: the window reads earlier rows of
-    /// `x` after their output rows would have been written.
-    pub out: TensorMut<'a>,
+    /// Where the `[T, C]` result goes. Must not overlap `x`: the window reads
+    /// earlier rows of `x` after their output rows would have been written.
+    pub out: CausalConv1dOut<'a>,
+}
+
+/// The destination of one [`GatedDeltaOps::causal_conv1d`] result.
+pub enum CausalConv1dOut<'a> {
+    /// One contiguous `[T, C]` tensor.
+    Packed(TensorMut<'a>),
+    /// The `C` channels cut, in order, into three tensors that are each
+    /// contiguous: `q` `[T, C_q]`, `k` `[T, C_k]` and `v` `[T, C_v]`, with
+    /// `C_q + C_k + C_v = C`. A gated-delta layer splits the convolved `q|k|v`
+    /// into its three operands anyway; writing them apart from the start leaves no
+    /// repack of a strided slice between this op and the scan.
+    Split {
+        /// The first `C_q` channels, `[T, C_q]`.
+        q: TensorMut<'a>,
+        /// The next `C_k` channels, `[T, C_k]`.
+        k: TensorMut<'a>,
+        /// The remaining `C_v` channels, `[T, C_v]`.
+        v: TensorMut<'a>,
+    },
+}
+
+impl<'a> From<TensorMut<'a>> for CausalConv1dOut<'a> {
+    fn from(out: TensorMut<'a>) -> Self {
+        Self::Packed(out)
+    }
+}
+
+impl CausalConv1dOut<'_> {
+    /// The destination tensors' descriptors with the names they go by in
+    /// diagnostics and traces: `out`, or `out_q` / `out_k` / `out_v`.
+    pub fn parts(&self) -> Vec<(&'static str, &TensorMut<'_>)> {
+        match self {
+            Self::Packed(out) => vec![("out", out)],
+            Self::Split { q, k, v } => vec![("out_q", q), ("out_k", k), ("out_v", v)],
+        }
+    }
 }
 
 /// The rolling convolution-state pool and the per-sequence slot indices into
@@ -248,7 +306,8 @@ pub struct CausalConv1dData<'a> {
 pub struct CausalConv1dState<'a> {
     /// State pool `[pool_size, C, W − 1]`, read and written in place.
     pub pool: TensorMut<'a>,
-    /// `[num_sequences]` slot indices, device buffer of `i32`.
+    /// `[num_sequences]` slot indices, device buffer of `i32`. A sequence may be
+    /// [`PAD_STATE_SLOT`]: it starts from zeros and keeps nothing.
     pub state_indices: DevicePtr,
     /// Host copy of the same slot indices.
     pub state_indices_host: &'a [i32],
@@ -266,13 +325,18 @@ pub struct CausalConv1dOpts {
     pub use_initial_state: bool,
     /// Apply SiLU to the convolution output, as the gated-delta layer does.
     pub silu: bool,
+    /// An upper bound on any sequence's length, with the meaning and the rules of
+    /// [`GatedDeltaPrefillOpts::max_seq_len_bound`].
+    pub max_seq_len_bound: Option<u32>,
 }
 
 /// Device operands for one [`GatedDeltaOps::gdn_gating`] call.
 pub struct GdnGatingData<'a> {
-    /// Raw decay projection `a`, `[T, HV]`, floating dtype.
+    /// Raw decay projection `a`, `[T, HV]`, floating dtype. May be a row-strided
+    /// window ([`TensorDesc::row_stride`](crate::tensor::TensorDesc::row_stride)).
     pub a: TensorRef<'a>,
-    /// Raw write-strength projection `b`, `[T, HV]`, same dtype as `a`.
+    /// Raw write-strength projection `b`, `[T, HV]`, same dtype as `a`; may be
+    /// row-strided, with a stride of its own.
     pub b: TensorRef<'a>,
     /// Per-head log-decay parameter `A_log`, `[HV]`, `f32`.
     pub a_log: TensorRef<'a>,

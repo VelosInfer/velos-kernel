@@ -280,6 +280,76 @@ cudaError_t launch_cast(const void* src, void* out, size_t n, cudaStream_t strea
   return cudaGetLastError();
 }
 
+// Embedding row gather: `out[t, :] = table[ids[t] - vocab_start, :]`, and zeros
+// for a token whose id falls outside this table's slice `[vocab_start,
+// vocab_start + rows)` (a tensor-parallel rank owns only a slice of the
+// vocabulary; the engine sums the ranks' outputs afterwards). The ids are read on
+// the device, so one launch recorded in a CUDA graph serves every step. Moves
+// bytes only, so any element type works; `Vec` is the widest unit the row
+// length and both addresses are aligned to.
+template <typename Vec>
+__global__ void EmbeddingGatherKernel(const Vec* __restrict__ table, const int32_t* __restrict__ ids,
+                                      Vec* __restrict__ out, int64_t rows, int64_t row_vecs,
+                                      int64_t vocab_start) {
+  const int64_t t = blockIdx.x;
+  const int64_t id = static_cast<int64_t>(ids[t]) - vocab_start;
+  const bool valid = id >= 0 && id < rows;
+  const Vec* src = table + (valid ? id : 0) * row_vecs;
+  Vec* dst = out + t * row_vecs;
+  for (int64_t i = threadIdx.x; i < row_vecs; i += blockDim.x) {
+    dst[i] = valid ? src[i] : Vec();
+  }
+}
+
+template <typename Vec>
+cudaError_t launch_embedding_gather(const void* table, const int32_t* ids, void* out, int64_t rows,
+                                    int64_t row_bytes, int64_t tokens, int64_t vocab_start,
+                                    cudaStream_t stream) {
+  const int64_t row_vecs = row_bytes / static_cast<int64_t>(sizeof(Vec));
+  int block = 32;
+  while (block < 256 && block < row_vecs) block *= 2;
+  EmbeddingGatherKernel<Vec><<<static_cast<unsigned>(tokens), block, 0, stream>>>(
+      static_cast<const Vec*>(table), ids, static_cast<Vec*>(out), rows, row_vecs, vocab_start);
+  return cudaGetLastError();
+}
+
+// Paged KV append: token `t`'s key and value rows go to `(page, slot) =
+// slots[t]` of the two caches. The slots are read on the device, so one launch
+// recorded in a CUDA graph serves every step. Block `(t, 0)` copies the key row
+// and `(t, 1)` the value row. Strides are in `Vec` units; the launcher picks the
+// widest `Vec` that the row length, every base address and every stride allow.
+template <typename Vec>
+__global__ void PagedKvAppendKernel(const Vec* __restrict__ k, const Vec* __restrict__ v,
+                                    const int32_t* __restrict__ slots, Vec* k_cache, Vec* v_cache,
+                                    int64_t row_vecs, int64_t k_page, int64_t k_slot,
+                                    int64_t v_page, int64_t v_slot) {
+  const int64_t t = blockIdx.x;
+  const bool is_v = blockIdx.y == 1;
+  const int64_t page = slots[2 * t];
+  const int64_t slot = slots[2 * t + 1];
+  const Vec* src = (is_v ? v : k) + t * row_vecs;
+  Vec* dst = (is_v ? v_cache : k_cache) + page * (is_v ? v_page : k_page) +
+             slot * (is_v ? v_slot : k_slot);
+  for (int64_t i = threadIdx.x; i < row_vecs; i += blockDim.x) dst[i] = src[i];
+}
+
+template <typename Vec>
+cudaError_t launch_paged_kv_append(const void* k, const void* v, const int32_t* slots,
+                                   void* k_cache, void* v_cache, int64_t tokens,
+                                   int64_t row_bytes, const int64_t* k_strides_bytes,
+                                   const int64_t* v_strides_bytes, cudaStream_t stream) {
+  constexpr int64_t kVec = sizeof(Vec);
+  const int64_t row_vecs = row_bytes / kVec;
+  int block = 32;
+  while (block < 256 && block < row_vecs) block *= 2;
+  dim3 grid(static_cast<unsigned>(tokens), 2);
+  PagedKvAppendKernel<Vec><<<grid, block, 0, stream>>>(
+      static_cast<const Vec*>(k), static_cast<const Vec*>(v), slots, static_cast<Vec*>(k_cache),
+      static_cast<Vec*>(v_cache), row_vecs, k_strides_bytes[0] / kVec, k_strides_bytes[1] / kVec,
+      v_strides_bytes[0] / kVec, v_strides_bytes[1] / kVec);
+  return cudaGetLastError();
+}
+
 // Dynamic activation quantizer: FP8 e4m3 block-scale pack (the numerical twin of
 // the CPU reference `quantize`). One thread per `rows × cols` block-tile of the
 // `[m, k]` row-major `src`: reduce the tile's max-abs, write `scale = amax / 448`
@@ -472,6 +542,56 @@ int velos_cast(const void* src, void* out, size_t n, int src_dtype, int dst_dtyp
   VELOS_CAST_CASE(2, nv_bfloat16, 2, nv_bfloat16)
 #undef VELOS_CAST_CASE
   return -3;
+}
+
+// `table` is `[rows, row_bytes]` bytes, `ids` `[tokens]` int32, `out`
+// `[tokens, row_bytes]` bytes, all on the device. Returns a cudaError_t as int.
+int velos_embedding_gather(const void* table, const int32_t* ids, void* out, int64_t rows,
+                           int64_t row_bytes, int64_t tokens, int64_t vocab_start, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  if (tokens == 0 || row_bytes == 0) return 0;
+  const auto aligned = [&](size_t a) {
+    return row_bytes % a == 0 && reinterpret_cast<uintptr_t>(table) % a == 0 &&
+           reinterpret_cast<uintptr_t>(out) % a == 0;
+  };
+  if (aligned(16)) {
+    return static_cast<int>(
+        launch_embedding_gather<uint4>(table, ids, out, rows, row_bytes, tokens, vocab_start, s));
+  }
+  if (aligned(4)) {
+    return static_cast<int>(
+        launch_embedding_gather<uint32_t>(table, ids, out, rows, row_bytes, tokens, vocab_start, s));
+  }
+  return static_cast<int>(
+      launch_embedding_gather<uint8_t>(table, ids, out, rows, row_bytes, tokens, vocab_start, s));
+}
+
+// `k`/`v` are `[tokens, row_bytes]` bytes, `slots` `[tokens, 2]` int32 (page, slot);
+// the caches are addressed at page 0 with per-page / per-slot byte strides.
+// Returns a cudaError_t as int.
+int velos_paged_kv_append(const void* k, const void* v, const int32_t* slots, void* k_cache,
+                          void* v_cache, int64_t tokens, int64_t row_bytes,
+                          int64_t k_page_bytes, int64_t k_slot_bytes, int64_t v_page_bytes,
+                          int64_t v_slot_bytes, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  if (tokens == 0 || row_bytes == 0) return 0;
+  const int64_t ks[2] = {k_page_bytes, k_slot_bytes};
+  const int64_t vs[2] = {v_page_bytes, v_slot_bytes};
+  const auto aligned = [&](int64_t a) {
+    const auto at = [&](const void* p) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
+    return row_bytes % a == 0 && at(k) && at(v) && at(k_cache) && at(v_cache) &&
+           ks[0] % a == 0 && ks[1] % a == 0 && vs[0] % a == 0 && vs[1] % a == 0;
+  };
+  if (aligned(16)) {
+    return static_cast<int>(
+        launch_paged_kv_append<uint4>(k, v, slots, k_cache, v_cache, tokens, row_bytes, ks, vs, s));
+  }
+  if (aligned(4)) {
+    return static_cast<int>(launch_paged_kv_append<uint32_t>(k, v, slots, k_cache, v_cache, tokens,
+                                                             row_bytes, ks, vs, s));
+  }
+  return static_cast<int>(
+      launch_paged_kv_append<uint8_t>(k, v, slots, k_cache, v_cache, tokens, row_bytes, ks, vs, s));
 }
 
 // Dynamic activation quantizer: pack `src[m,k]` (`dtype` 0=f32,1=f16,2=bf16) into

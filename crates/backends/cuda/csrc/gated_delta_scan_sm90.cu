@@ -11,6 +11,8 @@
 
 #include <cstdint>
 
+#include "common.cuh"
+
 #include <cute/tensor.hpp>
 #include <cutlass/arch/barrier.h>
 #include <cutlass/numeric_types.h>
@@ -100,7 +102,11 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
   const int t1 = cu_seqlens[seq + 1];
   const int qh = h / (hv / nq);
   const int kh = h / (hv / nk);
-  float* const slab = pool + ((size_t)state_indices[seq] * hv + h) * kV * kK + (size_t)vb * kVS * kK;
+  // A negative slot is a padding sequence: it scans from zeros and keeps nothing.
+  const int slot = state_indices[seq];
+  const bool has_state = slot >= 0;
+  float* const slab =
+      has_state ? pool + ((size_t)slot * hv + h) * kV * kK + (size_t)vb * kVS * kK : nullptr;
 
   Mma1 mma1;
   Mma2 mma2;
@@ -115,7 +121,7 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
   CUTE_UNROLL
   for (int i = 0; i < size(tSrS); ++i) {
     const auto rc = tRc(i);
-    tSrS(i) = use_initial_state ? slab[get<0>(rc) * kK + get<1>(rc)] : 0.0f;
+    tSrS(i) = (use_initial_state && has_state) ? slab[get<0>(rc) * kK + get<1>(rc)] : 0.0f;
   }
 
   auto issue_stage = [&](int c, int n, int buf) {
@@ -268,7 +274,7 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
   CUTE_UNROLL
   for (int i = 0; i < size(tSrS); ++i) {
     const auto rc = tRc(i);
-    slab[get<0>(rc) * kK + get<1>(rc)] = tSrS(i);
+    if (has_state) slab[get<0>(rc) * kK + get<1>(rc)] = tSrS(i);
   }
 }
 
@@ -282,8 +288,8 @@ extern "C" int velos_gdn_scan_sm90(const void* q, const void* k, const float* be
   using namespace gdn_sm90;
   using bf16 = cutlass::bfloat16_t;
   const size_t smem = kSmemBytes + 1024;
-  static const cudaError_t attr = cudaFuncSetAttribute(
-      gdn_sm90::gdn_scan_sm90_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+  static PerDeviceSmem scan_smem;
+  const cudaError_t attr = scan_smem.ensure(gdn_sm90::gdn_scan_sm90_kernel, (int)smem);
   if (attr != cudaSuccess) return (int)attr;
   const dim3 grid((unsigned)((int64_t)num_sequences * hv * (kV / kVS)));
   gdn_sm90::gdn_scan_sm90_kernel<<<grid, kThreads, smem, (cudaStream_t)stream>>>(

@@ -421,6 +421,8 @@ struct PrefillSpec {
     slots: Vec<i32>,
     pool_size: u32,
     use_initial_state: bool,
+    /// Sizes the launch by this instead of the longest sequence.
+    max_seq_len_bound: Option<u32>,
     /// Storage dtype of `q`/`k`/`v`/`out`; gates and pool are f32 by contract.
     dtype: DType,
     q: Vec<f32>,
@@ -459,6 +461,7 @@ impl PrefillSpec {
             slots,
             pool_size,
             use_initial_state: false,
+            max_seq_len_bound: None,
             dtype: DType::F32,
             q: (0..t * nq * kd).map(|i| sample(i)).collect(),
             k: (0..t * nk * kd).map(|i| sample(i + 2_003)).collect(),
@@ -641,6 +644,7 @@ fn run_prefill_at(
     // `Default` plus a field assignment rather than a struct literal.
     let mut opts = GatedDeltaPrefillOpts::default();
     opts.use_initial_state = spec.use_initial_state;
+    opts.max_seq_len_bound = spec.max_seq_len_bound;
 
     let ws_bytes = env.exec.gated_delta_prefill_workspace_size(&spec.shape, dtype, t);
     let ws_ptr = arena.alloc(ws_bytes, MemoryKind::Device)?;
@@ -675,6 +679,10 @@ struct DecodeSpec {
     dt_bias: Vec<f32>,
     pool_init: Vec<f32>,
     perturb: Perturb,
+    /// `b` and `a` come from the two halves of one `[batch, 2·HV]` buffer, as the output
+    /// of a fused `b|a` projection, instead of from two packed ones: the op is given
+    /// row-strided windows. The values are the same.
+    fused_gates: bool,
 }
 
 impl DecodeSpec {
@@ -707,6 +715,7 @@ impl DecodeSpec {
                 .map(|i| 0.25 * sample(i + 709))
                 .collect(),
             perturb: Perturb::default(),
+            fused_gates: false,
         }
     }
 
@@ -745,6 +754,27 @@ struct DecodeOut {
     info: LaunchInfo,
 }
 
+/// A `[batch, hv]` gate view starting `offset` elements into `ptr`: packed, or a window of
+/// rows `row_stride` elements apart.
+fn gate_view<'a>(
+    ptr: DevicePtr,
+    offset: usize,
+    row_stride: Option<usize>,
+    batch: usize,
+    hv: usize,
+    dtype: DType,
+    device: DeviceId,
+) -> TensorRef<'a> {
+    let mut t = tref(ptr, &[batch, hv], dtype, device);
+    if let Some(stride) = row_stride {
+        let mut strides = [0isize; MAX_RANK];
+        strides[..2].copy_from_slice(&[stride as isize, 1]);
+        t.desc.layout = Layout::Strided(Strides { rank: 2, strides });
+    }
+    t.ptr.byte_offset += offset * dtype_bytes(dtype);
+    t
+}
+
 fn run_decode(env: &Env, arena: &mut Arena, spec: &DecodeSpec) -> Result<DecodeOut> {
     let pool = arena.upload(&*env.stream, &spec.pool_init, DType::F32)?;
     run_decode_at(env, arena, spec, pool)
@@ -768,8 +798,20 @@ fn run_decode_at(
     let k = arena.upload(stream, &spec.k, dtype)?;
     let v = arena.upload(stream, &spec.v, spec.perturb.v_dtype.unwrap_or(dtype))?;
     let out = arena.device_zeros(stream, batch * hv * vd, dtype)?;
-    let a = arena.upload(stream, &spec.a, spec.perturb.a_dtype.unwrap_or(DType::F32))?;
-    let b = arena.upload(stream, &spec.b, spec.perturb.b_dtype.unwrap_or(DType::F32))?;
+    let (a_dt, b_dt) = (spec.perturb.a_dtype.unwrap_or(DType::F32), spec.perturb.b_dtype.unwrap_or(DType::F32));
+    // `b` then `a` side by side in each row of one buffer (fused), or two packed buffers.
+    let (a, b, ab_stride, a_off, b_off) = if spec.fused_gates {
+        assert_eq!(a_dt, b_dt, "a fused projection has one dtype");
+        let mut ba = vec![0.0f32; batch * 2 * hv];
+        for r in 0..batch {
+            ba[r * 2 * hv..r * 2 * hv + hv].copy_from_slice(&spec.b[r * hv..(r + 1) * hv]);
+            ba[r * 2 * hv + hv..(r + 1) * 2 * hv].copy_from_slice(&spec.a[r * hv..(r + 1) * hv]);
+        }
+        let fused = arena.upload(stream, &ba, a_dt)?;
+        (fused, fused, Some(2 * hv), hv, 0)
+    } else {
+        (arena.upload(stream, &spec.a, a_dt)?, arena.upload(stream, &spec.b, b_dt)?, None, 0, 0)
+    };
     let a_log = arena.upload(
         stream,
         &spec.a_log,
@@ -813,18 +855,8 @@ fn run_decode_at(
             device,
         ),
         out: tmut(out, &[batch, hv, vd], dtype, device),
-        a: tref(
-            a,
-            &[batch, hv],
-            spec.perturb.a_dtype.unwrap_or(DType::F32),
-            device,
-        ),
-        b: tref(
-            b,
-            &[batch, hv],
-            spec.perturb.b_dtype.unwrap_or(DType::F32),
-            device,
-        ),
+        a: gate_view(a, a_off, ab_stride, batch, hv, a_dt, device),
+        b: gate_view(b, b_off, ab_stride, batch, hv, b_dt, device),
         a_log: tref(
             a_log,
             &[hv],
@@ -982,6 +1014,36 @@ fn prefill_two_ragged_sequences() -> Result<()> {
     Ok(())
 }
 
+/// A padding sequence (slot `-1`) scans from zeros and keeps nothing: the slabs of
+/// the slots no sequence names stay untouched, and the real sequences' slabs are
+/// updated.
+#[test]
+fn prefill_padding_sequence_keeps_no_state() -> Result<()> {
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
+    let mut spec = PrefillSpec::new(GQA, vec![0, 2, 5, 7], vec![1, hal_api::PAD_STATE_SLOT, 0], 3);
+    spec.use_initial_state = true;
+    let with = run_prefill(&cpu, &mut arena, &spec)?;
+    let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
+    assert_eq!(&with.pool[2 * slab..], &spec.pool_init[2 * slab..], "slot 2 is not named");
+    assert_ne!(&with.pool[..slab], &spec.pool_init[..slab], "slot 0 updated");
+    Ok(())
+}
+
+/// A length bound below the longest sequence would drop tokens, so it is refused.
+#[test]
+fn prefill_rejects_a_bound_below_the_longest_sequence() -> Result<()> {
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
+    let mut spec = PrefillSpec::new(GQA, vec![0, 2, 7], vec![1, 0], 3);
+    spec.max_seq_len_bound = Some(4); // the longest is 5
+    let err = prefill_err(&cpu, &mut arena, &spec);
+    assert!(matches!(err, KernelError::InvalidArgument { .. }), "{err:?}");
+    spec.max_seq_len_bound = Some(5);
+    run_prefill(&cpu, &mut arena, &spec)?; // exactly the longest is fine
+    Ok(())
+}
+
 /// A chunked scan and a single scan must produce the same outputs and state.
 #[test]
 fn prefill_chunked_continuation() -> Result<()> {
@@ -1017,6 +1079,30 @@ fn decode_updates_state_in_place() -> Result<()> {
     let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
     assert_ne!(&want.pool[..3 * slab], &spec.pool_init[..3 * slab]);
     assert_eq!(&want.pool[3 * slab..], &spec.pool_init[3 * slab..]);
+    #[cfg(feature = "velos_kernels")]
+    cuda_equivalence::compare_decode_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
+    Ok(())
+}
+
+/// A padding row (slot `-1`) holds no state: it writes zeros, reads and updates
+/// nothing, and the rows around it behave as without it. This is how a CUDA
+/// graph's bucket is padded without reserving a state slab per padding row.
+#[test]
+fn decode_padding_row_holds_no_state() -> Result<()> {
+    let cpu = Env::new()?;
+    let mut arena = Arena::new(&cpu.ctx);
+    let spec = DecodeSpec::new(GVA, vec![2, hal_api::PAD_STATE_SLOT, 0, hal_api::PAD_STATE_SLOT], 4);
+    let want = run_decode(&cpu, &mut arena, &spec)?;
+    let row = spec.hv() * spec.shape.head_v_dim as usize;
+    for j in [1, 3] {
+        assert!(want.out[j * row..(j + 1) * row].iter().all(|&x| x == 0.0), "padding row {j} writes zeros");
+    }
+    assert!(want.out[..row].iter().any(|&x| x != 0.0), "real rows produce output");
+    let slab = row * spec.shape.head_k_dim as usize;
+    assert_eq!(&want.pool[slab..2 * slab], &spec.pool_init[slab..2 * slab], "slot 1 is not named, so untouched");
+    assert_eq!(&want.pool[3 * slab..], &spec.pool_init[3 * slab..], "slot 3 is not named, so untouched");
+    assert_ne!(&want.pool[2 * slab..3 * slab], &spec.pool_init[2 * slab..3 * slab], "slot 2 updated");
+    assert_ne!(&want.pool[..slab], &spec.pool_init[..slab], "slot 0 updated");
     #[cfg(feature = "velos_kernels")]
     cuda_equivalence::compare_decode_to_cpu(&spec, &want, TOL_F32, TOL_F32)?;
     Ok(())
@@ -1106,6 +1192,37 @@ fn decode_accepts_activation_dtype_gates() -> Result<()> {
                 if expected == dtype && actual == other),
             "{dtype:?} gates as {other:?}: {err:?}"
         );
+    }
+    Ok(())
+}
+
+/// The raw gates may be windows of one wider `b|a` buffer: the same output and state as
+/// with packed gates, in f32 and in the activation dtype, on both backends.
+#[test]
+fn decode_reads_gates_from_a_fused_projection() -> Result<()> {
+    let cpu = Env::new()?;
+    for dtype in [DType::F32, DType::F16, DType::Bf16] {
+        let mut arena = Arena::new(&cpu.ctx);
+        let mut spec = DecodeSpec::new(GVA, vec![1, 0, 2], 3).rounded(dtype);
+        if dtype != DType::F32 {
+            round_all(dtype, &mut spec.a);
+            round_all(dtype, &mut spec.b);
+            spec.perturb.a_dtype = Some(dtype);
+            spec.perturb.b_dtype = Some(dtype);
+        }
+        let want = run_decode(&cpu, &mut arena, &spec)?;
+        let mut fused = spec.clone();
+        fused.fused_gates = true;
+        let got = run_decode(&cpu, &mut arena, &fused)?;
+        assert_close("cpu fused vs packed gates output", &got.out, &want.out, 0.0);
+        assert_close("cpu fused vs packed gates state", &got.pool, &want.pool, 0.0);
+        #[cfg(feature = "velos_kernels")]
+        {
+            let cuda = cuda_equivalence::compare_decode_to_cpu(&fused, &want, tol_of(dtype), tol_of(dtype))?;
+            let plain = cuda_equivalence::compare_decode_to_cpu(&spec, &want, tol_of(dtype), tol_of(dtype))?;
+            assert_close("cuda fused vs packed gates output", &cuda.out, &plain.out, 0.0);
+            assert_close("cuda fused vs packed gates state", &cuda.pool, &plain.pool, 0.0);
+        }
     }
     Ok(())
 }
@@ -1435,8 +1552,8 @@ fn rejects_bad_state_indices() -> Result<()> {
     let env = Env::new()?;
     let mut arena = Arena::new(&env.ctx);
 
-    // Negative slot.
-    let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![-1, 0], 2);
+    // A negative slot other than the padding marker.
+    let spec = PrefillSpec::new(GQA, vec![0, 2, 5], vec![-2, 0], 2);
     let err = prefill_err(&env, &mut arena, &spec);
     assert!(
         matches!(err, KernelError::InvalidArgument { ref detail, .. } if detail.contains("out of range")),
@@ -1732,6 +1849,35 @@ mod cuda_equivalence {
                 assert_eq!(got.info.variant, Some("chunked_bf16"));
             }
         }
+    }
+
+    /// Sized by a bound instead of the longest sequence, and with a padding
+    /// sequence among the real ones: the same result as the CPU, which sizes
+    /// nothing by the bound.
+    #[test]
+    fn prefill_with_a_bound_and_a_padding_sequence_matches_cpu() {
+        let mut spec = wide_spec(WIDE_GVA, vec![0, 33, 64, 150], vec![2, hal_api::PAD_STATE_SLOT, 0], 4);
+        spec.use_initial_state = true;
+        spec.max_seq_len_bound = Some(150);
+        let cpu = Env::new().expect("cpu backend");
+        let mut arena = Arena::new(&cpu.ctx);
+        let want = run_prefill(&cpu, &mut arena, &spec).expect("cpu prefill");
+        let slab = spec.hv() * spec.shape.head_v_dim as usize * spec.shape.head_k_dim as usize;
+        assert_eq!(&want.pool[slab..2 * slab], &spec.pool_init[slab..2 * slab], "slot 1 is not named");
+        let got = compare_prefill_to_cpu(&spec, &want, 2e-2, 2e-2).expect("cuda prefill");
+        assert_eq!(&got.pool[slab..2 * slab], &spec.pool_init[slab..2 * slab], "cuda leaves slot 1 alone");
+        assert_eq!(&got.pool[3 * slab..], &spec.pool_init[3 * slab..], "cuda leaves slot 3 alone");
+    }
+
+    /// The accelerator refuses a bound below the longest sequence just as the CPU does.
+    #[test]
+    fn prefill_rejects_a_bound_below_the_longest_sequence_on_cuda() {
+        let env = Env::with(CudaBackend).expect("cuda backend");
+        let mut arena = Arena::new(&env.ctx);
+        let mut spec = wide_spec(WIDE_GVA, vec![0, 33, 150], vec![1, 0], 2);
+        spec.max_seq_len_bound = Some(100); // the longest is 117
+        let err = prefill_err(&env, &mut arena, &spec);
+        assert!(matches!(err, KernelError::InvalidArgument { .. }), "{err:?}");
     }
 
     /// A scan seeded from the slot's existing state: a prompt split over two

@@ -81,9 +81,11 @@ fn export_rejects_what_cuda_rejects() -> Result<()> {
     let mut shifted = alloc;
     shifted.ptr.byte_offset = 8;
     assert!(is_invalid_argument(ipc(&ctx).export(&shifted), "ipc_export"));
-    // A `Device` allocation that did not come from this backend's allocator.
+    // A `Device` allocation that did not come from this backend's allocator. The
+    // address must be one no live block can have: a neighbour of `alloc` may be
+    // another test's block, which these tests make concurrently.
     let mut forged = alloc;
-    forged.ptr.base += 4096;
+    forged.ptr.base = 1;
     assert!(is_invalid_argument(ipc(&ctx).export(&forged), "ipc_export"));
 
     // SAFETY: nothing was exported successfully, so nothing is mapped.

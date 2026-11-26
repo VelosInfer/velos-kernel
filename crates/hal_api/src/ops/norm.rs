@@ -107,7 +107,10 @@ pub trait NormOps {
     /// # Operands
     ///
     /// - `input`: `[..., hidden]`, floating dtype;
-    /// - `gate`: same shape and dtype as `input`;
+    /// - `gate`: same shape and dtype as `input`. May be a *row-strided* window
+    ///   ([`TensorDesc::row_stride`](crate::tensor::TensorDesc::row_stride): the
+    ///   rows along the first axis a fixed stride apart, everything inside a row
+    ///   packed), such as the `z` columns of a fused projection's output;
     /// - `weight`: `[hidden]`, same dtype as `input`;
     /// - `out`: same shape and dtype as `input`. May alias `input` exactly;
     ///   partial overlap (with `input` or `gate`) is undefined behaviour.

@@ -289,8 +289,8 @@ extern "C" int velos_gated_delta_prefill_chunked(
   // An empty batch needs no scratch, and its pointer may be anything.
   if (lay.total > 0 && reinterpret_cast<uintptr_t>(scratch) % 16 != 0) return kErrChunkUnsupported;
   if (num_sequences <= 0) return 0;
-  static const cudaError_t attr_prep = cudaFuncSetAttribute(
-      gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPrepSmemBytes);
+  static PerDeviceSmem prep_smem;
+  const cudaError_t attr_prep = prep_smem.ensure(gdn_chunk_prep_kernel, (int)kPrepSmemBytes);
   if (attr_prep != cudaSuccess) return (int)attr_prep;
 
   unsigned char* const base = static_cast<unsigned char*>(scratch);

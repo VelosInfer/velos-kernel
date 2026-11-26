@@ -10,7 +10,7 @@ use crate::{
 
 // Stack-only descriptor collection: tracing must not allocate on the hot path.
 struct Operands {
-    items: [Operand; 10],
+    items: [Operand; 12],
     len: usize,
 }
 impl Operands {
@@ -19,7 +19,7 @@ impl Operands {
             items: [Operand {
                 name: "input",
                 desc: input,
-            }; 10],
+            }; 12],
             len: 1,
         };
         this.push(Operand {
@@ -64,7 +64,9 @@ fn transform(operands: &mut Operands, t: &SamplingTransform<'_>) {
     }
 }
 impl Executor {
-    /// Queries scratch requirements; no launch or allocation.
+    /// Queries workspace requirements; no launch or allocation. The matrices a
+    /// combined kernel passes between its stages are operands
+    /// ([`SamplingTemps`]), not workspace.
     pub fn sampling_workspace_size(
         &self,
         op: SamplingOp,
@@ -88,6 +90,14 @@ impl Executor {
             });
         }
         filter(&mut operands, &args.filter);
+        for (name, temp) in [("temp0", &args.temps.first), ("temp1", &args.temps.second)] {
+            if let Some(t) = temp {
+                operands.push(Operand {
+                    name,
+                    desc: t.desc,
+                });
+            }
+        }
         parameter(&mut operands, "seed", args.rng.seed);
         parameter(&mut operands, "offset", args.rng.offset);
         self.intercept(op.name(), operands.as_slice(), || {

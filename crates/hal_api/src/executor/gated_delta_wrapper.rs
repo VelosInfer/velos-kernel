@@ -102,12 +102,12 @@ impl Executor {
         state: CausalConv1dState<'_>,
         opts: &CausalConv1dOpts,
     ) -> Result<LaunchInfo> {
-        let operands = [
+        let mut operands = vec![
             Operand { name: "x", desc: data.x.desc },
             Operand { name: "weight", desc: data.weight.desc },
-            Operand { name: "out", desc: data.out.desc },
-            Operand { name: "state", desc: state.pool.desc },
         ];
+        operands.extend(data.out.parts().into_iter().map(|(name, out)| Operand { name, desc: out.desc }));
+        operands.push(Operand { name: "state", desc: state.pool.desc });
         self.intercept("causal_conv1d", &operands, || {
             self.kernels()
                 .causal_conv1d(ragged, data, state, opts, &self.launch_ctx())

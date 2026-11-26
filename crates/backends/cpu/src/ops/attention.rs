@@ -373,6 +373,7 @@ mod tests {
             head_dim: HEAD_DIM as u32,
             page_size: PAGE_SIZE as u32,
             causal,
+            graph: None,
         };
         let kv_strides = [
             (PAGE_SIZE * nkv * HEAD_DIM) as i64,

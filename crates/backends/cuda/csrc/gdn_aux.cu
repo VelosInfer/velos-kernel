@@ -50,15 +50,18 @@ __global__ void l2_norm_kernel(const E* __restrict__ x, E* out, int64_t rows, in
   }
 }
 
+/// `gate` is a window of a wider matrix: row `r` is head `r % heads` of token
+/// `r / heads`, which starts `gate_stride` elements after the previous token's (a
+/// packed gate has `heads == 1`, `gate_stride == hidden`).
 template <typename E>
 __global__ void rms_norm_gated_kernel(const E* __restrict__ x, const E* __restrict__ gate,
                                       const E* __restrict__ w, E* out, int64_t rows, int hidden,
-                                      float eps) {
+                                      int heads, int64_t gate_stride, float eps) {
   const int64_t row = (int64_t)blockIdx.x * kWarpsPerBlock + threadIdx.x / kLanes;
   if (row >= rows) return;
   const int lane = threadIdx.x % kLanes;
   const E* xr = x + row * hidden;
-  const E* gr = gate + row * hidden;
+  const E* gr = gate + (row / heads) * gate_stride + (row % heads) * (int64_t)hidden;
   E* orow = out + row * hidden;
 
   float sum_sq = 0.0f;
@@ -79,14 +82,15 @@ template <typename E>
 __global__ void gdn_gating_kernel(const E* __restrict__ a, const E* __restrict__ b,
                                   const float* __restrict__ a_log,
                                   const float* __restrict__ dt_bias, float* g, float* beta,
-                                  int64_t total, int hv) {
+                                  int64_t total, int hv, int64_t a_stride, int64_t b_stride) {
   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= total) return;
   const int h = (int)(i % hv);
-  const float x = Conv<E>::to(a[i]) + dt_bias[h];
+  const int64_t t = i / hv;
+  const float x = Conv<E>::to(a[t * a_stride + h]) + dt_bias[h];
   const float softplus = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
   g[i] = expf(-expf(a_log[h]) * softplus);
-  beta[i] = 1.0f / (1.0f + expf(-Conv<E>::to(b[i])));
+  beta[i] = 1.0f / (1.0f + expf(-Conv<E>::to(b[t * b_stride + h])));
 }
 
 /// Widest causal-conv kernel the per-thread window holds in registers.
@@ -105,18 +109,29 @@ constexpr int kConvTile = 64;
 /// zeros) instead of waiting for the previous tile. Tap `W - 1` takes the current
 /// token, as in the oracle.
 ///
+/// `x` rows are `x_stride` elements apart (a window of a wider matrix), and the
+/// output is cut into three tensors by channel: `[0, cq)` to `out_q`, `[cq, cq + ck)` to
+/// `out_k`, the rest to `out_v`, each contiguous `[T, its width]`. A packed output is
+/// `out_q` alone with `cq == channels`.
+///
 /// The first tile of a sequence also writes the new state: it is the only tile
 /// that reads the slot, so every read and write of a slot is by one thread and
 /// needs no ordering against the other tiles. The state is the last `W - 1`
 /// inputs, taken from `x` directly (or from the old state when the sequence is
 /// shorter than that).
 template <typename E>
-__global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restrict__ weight,
-                                     E* __restrict__ out, E* pool, const int* __restrict__ cu,
+__global__ void causal_conv1d_kernel(const E* __restrict__ x, int64_t x_stride,
+                                     const E* __restrict__ weight, E* __restrict__ out_q,
+                                     E* __restrict__ out_k, E* __restrict__ out_v, int cq, int ck,
+                                     E* pool, const int* __restrict__ cu,
                                      const int* __restrict__ slots, int channels, int width,
                                      int use_initial, int silu) {
   const int c = blockIdx.x * kConvThreads + threadIdx.x;
   if (c >= channels) return;
+  // This channel's destination: its tensor, that tensor's width, and its column.
+  E* const out = c < cq ? out_q : c < cq + ck ? out_k : out_v;
+  const int64_t ow = c < cq ? cq : c < cq + ck ? ck : channels - cq - ck;
+  const int oc = c < cq ? c : c < cq + ck ? c - cq : c - cq - ck;
   const int seq = blockIdx.z;
   const int t0 = cu[seq];
   const int t1 = cu[seq + 1];
@@ -125,7 +140,11 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restric
   if (ts >= t1 && !first) return;
   const int te = min(ts + kConvTile, t1);
   const int wm1 = width - 1;
-  E* st = pool + ((int64_t)slots[seq] * channels + c) * wm1;
+  // A negative slot is a padding sequence: it starts from zeros and keeps nothing.
+  const int slot = slots[seq];
+  const bool has_state = slot >= 0;
+  use_initial = use_initial && has_state;
+  E* st = has_state ? pool + ((int64_t)slot * channels + c) * wm1 : nullptr;
   const E* wrow = weight + (int64_t)c * width;
 
   const float wcur = Conv<E>::to(wrow[wm1]);
@@ -138,7 +157,7 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restric
     if (j < wm1) {
       const int p = ts - wm1 + j;
       if (p >= t0) {
-        win[j] = Conv<E>::to(x[(int64_t)p * channels + c]);
+        win[j] = Conv<E>::to(x[(int64_t)p * x_stride + c]);
       } else if (use_initial) {
         win[j] = Conv<E>::to(st[p - t0 + wm1]);
       }
@@ -154,7 +173,7 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restric
       if (j < wm1) {
         const int p = t1 - wm1 + j;
         if (p >= t0) {
-          last[j] = Conv<E>::to(x[(int64_t)p * channels + c]);
+          last[j] = Conv<E>::to(x[(int64_t)p * x_stride + c]);
         } else if (use_initial) {
           last[j] = Conv<E>::to(st[p - t0 + wm1]);
         }
@@ -164,21 +183,21 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, const E* __restric
 
 #pragma unroll 4
   for (int t = ts; t < te; ++t) {
-    const float xv = Conv<E>::to(x[(int64_t)t * channels + c]);
+    const float xv = Conv<E>::to(x[(int64_t)t * x_stride + c]);
     float acc = wcur * xv;
 #pragma unroll
     for (int j = 0; j < kMaxConvWidth; ++j) {
       if (j < wm1) acc += tap[j] * win[j];
     }
     if (silu) acc = acc / (1.0f + expf(-acc));
-    out[(int64_t)t * channels + c] = Conv<E>::from(acc);
+    out[(int64_t)t * ow + oc] = Conv<E>::from(acc);
 #pragma unroll
     for (int j = 0; j < kMaxConvWidth; ++j) {
       if (j < wm1) win[j] = (j + 1 < wm1) ? win[j + 1] : xv;
     }
   }
 
-  if (first) {
+  if (first && has_state) {
 #pragma unroll
     for (int j = 0; j < kMaxConvWidth; ++j) {
       if (j < wm1) st[j] = Conv<E>::from(last[j]);
@@ -227,31 +246,34 @@ extern "C" int velos_l2_norm(const void* x, void* out, int64_t rows, int hidden,
 }
 
 extern "C" int velos_rms_norm_gated(const void* x, const void* gate, const void* weight, void* out,
-                                    int64_t rows, int hidden, float eps, int dtype, void* stream) {
+                                    int64_t rows, int hidden, int heads, int64_t gate_stride,
+                                    float eps, int dtype, void* stream) {
   if (rows == 0 || hidden == 0) return 0;
   return by_dtype(dtype, [&](auto* tag) {
     using E = std::remove_pointer_t<decltype(tag)>;
     rms_norm_gated_kernel<E>
         <<<blocks_for(rows, kWarpsPerBlock), kBlockThreads, 0, (cudaStream_t)stream>>>(
-            (const E*)x, (const E*)gate, (const E*)weight, (E*)out, rows, hidden, eps);
+            (const E*)x, (const E*)gate, (const E*)weight, (E*)out, rows, hidden, heads, gate_stride,
+            eps);
     return (int)cudaGetLastError();
   });
 }
 
-extern "C" int velos_gdn_gating(const void* a, const void* b, const float* a_log,
-                                const float* dt_bias, float* g, float* beta, int64_t rows, int hv,
-                                int dtype, void* stream) {
+extern "C" int velos_gdn_gating(const void* a, const void* b, int64_t a_stride, int64_t b_stride,
+                                const float* a_log, const float* dt_bias, float* g, float* beta,
+                                int64_t rows, int hv, int dtype, void* stream) {
   const int64_t total = rows * hv;
   if (total == 0) return 0;
   return by_dtype(dtype, [&](auto* tag) {
     using E = std::remove_pointer_t<decltype(tag)>;
     gdn_gating_kernel<E><<<blocks_for(total, 256), 256, 0, (cudaStream_t)stream>>>(
-        (const E*)a, (const E*)b, a_log, dt_bias, g, beta, total, hv);
+        (const E*)a, (const E*)b, a_log, dt_bias, g, beta, total, hv, a_stride, b_stride);
     return (int)cudaGetLastError();
   });
 }
 
-extern "C" int velos_causal_conv1d(const void* x, const void* weight, void* out, void* pool,
+extern "C" int velos_causal_conv1d(const void* x, int64_t x_stride, const void* weight, void* out_q,
+                                   void* out_k, void* out_v, int cq, int ck, void* pool,
                                    const int* cu_seqlens, const int* state_indices,
                                    int num_sequences, int max_seq_len, int channels, int width,
                                    int use_initial_state, int silu, int dtype, void* stream) {
@@ -263,8 +285,8 @@ extern "C" int velos_causal_conv1d(const void* x, const void* weight, void* out,
   return by_dtype(dtype, [&](auto* tag) {
     using E = std::remove_pointer_t<decltype(tag)>;
     causal_conv1d_kernel<E><<<grid, kConvThreads, 0, (cudaStream_t)stream>>>(
-        (const E*)x, (const E*)weight, (E*)out, (E*)pool, cu_seqlens, state_indices, channels,
-        width, use_initial_state, silu);
+        (const E*)x, x_stride, (const E*)weight, (E*)out_q, (E*)out_k, (E*)out_v, cq, ck,
+        (E*)pool, cu_seqlens, state_indices, channels, width, use_initial_state, silu);
     return (int)cudaGetLastError();
   });
 }

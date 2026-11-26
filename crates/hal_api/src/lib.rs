@@ -85,10 +85,11 @@ pub use crate::memory::{
     MemoryKind, PhysicalBlock, VirtualMemory, VirtualRange, Workspace,
 };
 pub use crate::ops::attention::{
-    AttentionOps, AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape,
+    AttentionOps, AttentionPrepared, KvLayout, PagedGraphMode, PagedPrefillData, PagedPrefillShape,
     PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedRagged, ShapeFingerprint,
 };
 pub use crate::ops::gated_delta::{
+    PAD_STATE_SLOT,
     GatedDeltaDecodeData, GatedDeltaOps, GatedDeltaPrefillData, GatedDeltaPrefillOpts,
     GatedDeltaRagged, GatedDeltaShape, GatedDeltaState,
 };
@@ -97,7 +98,7 @@ pub use crate::ops::elementwise::ElementwiseOps;
 pub use crate::ops::matmul::{GroupedForm, MatmulOps};
 pub use crate::ops::norm::NormOps;
 pub use crate::ops::quant::QuantOps;
-pub use crate::ops::transform::TransformOps;
+pub use crate::ops::transform::{PagedKvAppend, TransformOps};
 pub use crate::quant::{
     PackFormat, QuantGranularity, QuantScheme, QuantSchemeSupport, QuantizedTensorMut,
     QuantizedTensorRef, ScaleLayout,

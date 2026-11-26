@@ -20,6 +20,9 @@ struct Params {
     min_p: *mut f32,
     seed: *mut u64,
     offset: *mut u64,
+    // The caller's intermediate matrices of the combined kernels (`SamplingTemps`).
+    tmp0: *mut f32,
+    tmp1: *mut f32,
     temperature_value: f32,
     top_k_value: i32,
     top_p_value: f32,
@@ -70,6 +73,8 @@ impl Params {
             min_p: core::ptr::null_mut(),
             seed: core::ptr::null_mut(),
             offset: core::ptr::null_mut(),
+            tmp0: core::ptr::null_mut(),
+            tmp1: core::ptr::null_mut(),
             temperature_value: 1.0,
             top_k_value: vocab as i32,
             top_p_value: 1.0,
@@ -156,6 +161,13 @@ pub(crate) fn sample(
     p.valid = addr(a.valid.ptr);
     if let Some(t) = a.indices {
         p.indices = addr(t.ptr);
+    }
+    // Validated against the kernel's need (`check::sample`): present exactly when used.
+    if let Some(t) = &a.temps.first {
+        p.tmp0 = addr(t.ptr);
+    }
+    if let Some(t) = &a.temps.second {
+        p.tmp1 = addr(t.ptr);
     }
     p.deterministic = a.deterministic as i32;
     (p.seed, p.seed_value) = param(a.rng.seed);

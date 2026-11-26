@@ -69,6 +69,36 @@ pub enum KvLayout {
     Hnd,
 }
 
+/// How a batch is planned so that a CUDA-graph launch of it stays valid when it
+/// is re-planned for the next step.
+///
+/// An ordinary plan is tuned to the batch in front of it: how many CTAs to
+/// launch and how to cut each request's KV depends on the actual lengths, so a
+/// launch captured against one plan is wrong once the lengths move. With a
+/// graph mode the plan depends only on the batch *shape*: batch size, total
+/// query rows, head counts, page size and [`uniform_q_len`](Self::uniform_q_len).
+/// The per-step work assignment is still recomputed by
+/// [`AttentionOps::prepare_paged_prefill`], but it lands in the same workspace
+/// at the same addresses and the kernel reads it at run time, so the captured
+/// launch picks it up. Re-prepare outside the capture, before each replay.
+///
+/// What the caller must hold fixed between captures and replays: `batch_size`,
+/// `total_qo_rows` and the workspace buffers. Rows that pad a batch up to a
+/// bucket size must be real requests as far as the scheduler is concerned (a
+/// page table pointing at a scratch page), since the plan counts them.
+///
+/// The cost is that split-KV is always planned for, which adds a merge step and
+/// sizes the float workspace for the worst case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagedGraphMode {
+    /// Every request has exactly this many query rows in every plan replayed
+    /// through the graph (decode: `1`), which lets the scheduler size its tiles
+    /// for that instead of for a ragged worst case. `0` means requests may
+    /// differ, and tiles are sized for the batch's longest possible request.
+    /// A plan whose `qo_indptr` disagrees with a non-zero value is rejected.
+    pub uniform_q_len: u32,
+}
+
 /// The static shape of one paged-prefill batch — everything the scheduler needs
 /// to partition work, none of the device pointers.
 ///
@@ -92,6 +122,10 @@ pub struct PagedPrefillShape {
     pub page_size: u32,
     /// Causal masking. `false` attends bidirectionally within each request.
     pub causal: bool,
+    /// Plan so a captured launch survives re-planning, or `None` for the
+    /// ordinary plan. See [`PagedGraphMode`]. Backends without a scheduler
+    /// ignore it.
+    pub graph: Option<PagedGraphMode>,
 }
 
 /// A cheap, `Copy` summary of a batch's ragged structure, used to catch a
