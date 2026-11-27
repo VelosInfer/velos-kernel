@@ -85,7 +85,7 @@ pub use crate::memory::{
     MemoryKind, PhysicalBlock, VirtualMemory, VirtualRange, Workspace,
 };
 pub use crate::ops::attention::{
-    AttentionOps, AttentionPrepared, KvLayout, PagedGraphMode, PagedPrefillData, PagedPrefillShape,
+    AttentionOps, AttentionPrepared, KvLayout, PagedGraphMode, PagedPrefillData, PagedPrefillLimits, PagedPrefillShape,
     PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedRagged, ShapeFingerprint,
 };
 pub use crate::ops::gated_delta::{

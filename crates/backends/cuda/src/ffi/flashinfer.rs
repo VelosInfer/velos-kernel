@@ -18,7 +18,7 @@ use cudarc::driver::sys;
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::attention::{
-    AttentionPrepared, KvLayout, PagedPrefillData, PagedPrefillShape, PagedAttnWorkspace,
+    AttentionPrepared, KvLayout, PagedGraphMode, PagedPrefillData, PagedPrefillLimits, PagedPrefillShape, PagedAttnWorkspace,
     PagedAttnWorkspaceSizes, PagedRagged, ShapeFingerprint,
 };
 use hal_api::tensor::DevicePtr;
@@ -358,6 +358,62 @@ pub(crate) fn workspace_size(
         // copies one into the other).
         host_int_bytes: int_ws,
     })
+}
+
+/// Query-row counts of the single-request graph-stable plans that bound the float
+/// scratch: they span the scheduler's tile choices (16, 64 or 128 packed rows per
+/// tile), and a graph-stable plan of a small batch reserves the most split-KV
+/// scratch any plan can, so the largest of them bounds all.
+const FLOAT_BOUND_ROWS: [u32; 3] = [32, 64, 128];
+
+/// Slack on the int bound for the rounding of each region the real plans make and
+/// the synthetic batch below does not.
+const INT_BOUND_SLACK: usize = 64 << 10;
+
+/// Scratch enough for every batch within `limits` (see
+/// [`AttentionOps::paged_prefill_workspace_bound`]), asked of FlashInfer's
+/// graph-stable planning, whose sizes depend on the batch shape alone and never on
+/// its lengths.
+///
+/// - **Float** (split-KV partials). An ordinary plan splits only when the batch has
+///   too few tiles to fill the device, and then holds at most as many work items
+///   as the device has CTA slots. A graph-stable plan of a small batch reserves
+///   exactly that many, always split, so the largest of a few small ones is the
+///   bound. (Sizing a graph-stable plan at the limits instead would reserve
+///   scratch for a split that a batch that large never makes.)
+/// - **Int** (work-assignment arrays). They grow with the number of tiles, so
+///   the bound is the graph-stable plan at the limits' rows and requests, for the
+///   FA2 share, plus the Hopper share's arrays for the same batch (a batch may
+///   put its requests in either, so each is sized for all of them).
+pub(crate) fn workspace_bound(op: &'static str, l: &PagedPrefillLimits) -> Result<PagedAttnWorkspaceSizes> {
+    let pages = |tokens: u32| tokens.max(1).div_ceil(l.page_size.max(1)) as i32;
+    let shape = |rows: u32, batch: u32| PagedPrefillShape {
+        total_qo_rows: rows,
+        batch_size: batch,
+        num_qo_heads: l.num_qo_heads,
+        num_kv_heads: l.num_kv_heads,
+        head_dim: l.head_dim,
+        page_size: l.page_size,
+        causal: true,
+        graph: Some(PagedGraphMode { uniform_q_len: 0 }),
+    };
+    let (mut float, mut fa2_int) = (0usize, 0usize);
+    for rows in FLOAT_BOUND_ROWS {
+        let kv_pages = pages(l.max_context.max(rows));
+        let (int, f, _) = share_sizes(op, &shape(rows, 1), &[0, rows as i32], &[0, kv_pages], 1)?;
+        (float, fa2_int) = (float.max(f), fa2_int.max(int));
+    }
+    // The limits' batch: one request takes the rows the others leave.
+    let batch = l.max_batch_size.clamp(1, l.max_qo_rows.max(1));
+    let rows = l.max_qo_rows.max(batch);
+    let qo: Vec<i32> = std::iter::once(0).chain((0..batch).map(|i| (rows - (batch - 1) + i) as i32)).collect();
+    let kvp: Vec<i32> = (0..=batch as i32).map(|i| i * pages(l.max_context)).collect();
+    let (int, _, _) = share_sizes(op, &shape(rows, batch), &qo, &kvp, batch as usize)?;
+    fa2_int = fa2_int.max(int);
+    let mut hopper_int = 0usize;
+    check_ffi(op, unsafe { flashinfer_sm90_workspace_size(qo.as_ptr(), batch, rows, l.num_qo_heads, l.head_dim, &mut hopper_int) })?;
+    let int_ws = fa2_int.next_multiple_of(REGION_ALIGN) + hopper_int + INT_BOUND_SLACK;
+    Ok(PagedAttnWorkspaceSizes { device_int_bytes: int_ws, device_float_bytes: float, host_int_bytes: int_ws })
 }
 
 /// Runs the host scheduler of each share into its region of `ws` and returns the

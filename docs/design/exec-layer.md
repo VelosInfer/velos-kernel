@@ -349,6 +349,10 @@ pub trait AttentionPrepared: Send + Sync {
 pub trait AttentionOps {
     fn prepare_paged_prefill_workspace_size(&self, shape: &PagedPrefillShape,
         ragged: &PagedRagged) -> Result<PagedAttnWorkspaceSizes>;   // 无 plan 后端返回全 0
+    // 只看形状上限、不看长度：任意不超过 limits 的 batch 的 scratch 上界（见 PagedPrefillLimits）。
+    // 调度器的 scratch 对 batch 大小不单调（最大的 batch 反而不切 KV），所以上界由后端给，
+    // 调用方不再自己枚举形状。无 plan 后端返回全 0。
+    fn paged_prefill_workspace_bound(&self, limits: &PagedPrefillLimits) -> Result<PagedAttnWorkspaceSizes>;
     fn prepare_paged_prefill(&self, shape: &PagedPrefillShape, ragged: &PagedRagged,
                              ws: PagedAttnWorkspace,
                              lc: &LaunchCtx) -> Result<(Box<dyn AttentionPrepared>, LaunchInfo)>;

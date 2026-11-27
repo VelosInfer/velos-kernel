@@ -7,7 +7,7 @@ use super::Executor;
 use crate::error::Result;
 use crate::ops::attention::{
     AttentionPrepared, PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedPrefillData,
-    PagedPrefillShape, PagedRagged, ShapeFingerprint,
+    PagedPrefillLimits, PagedPrefillShape, PagedRagged, ShapeFingerprint,
 };
 use crate::stream::LaunchInfo;
 use crate::trace::Operand;
@@ -25,6 +25,14 @@ impl Executor {
     ) -> Result<PagedAttnWorkspaceSizes> {
         self.kernels()
             .prepare_paged_prefill_workspace_size(shape, ragged)
+    }
+
+    /// Forwards to
+    /// [`AttentionOps::paged_prefill_workspace_bound`](crate::ops::attention::AttentionOps::paged_prefill_workspace_bound).
+    ///
+    /// Pure host computation, like the size query.
+    pub fn paged_prefill_workspace_bound(&self, limits: &PagedPrefillLimits) -> Result<PagedAttnWorkspaceSizes> {
+        self.kernels().paged_prefill_workspace_bound(limits)
     }
 
     /// Prepares a reusable [`PreparedAttn`] handle for one batch shape.

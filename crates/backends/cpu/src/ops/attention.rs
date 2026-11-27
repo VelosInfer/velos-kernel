@@ -26,7 +26,7 @@ use hal_api::element::{bf16, f16, Element};
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::attention::{
     AttentionOps, AttentionPrepared, KvLayout, PagedAttnWorkspace, PagedAttnWorkspaceSizes,
-    PagedPrefillData, PagedPrefillShape, PagedRagged, ShapeFingerprint,
+    PagedPrefillData, PagedPrefillLimits, PagedPrefillShape, PagedRagged, ShapeFingerprint,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 
@@ -62,6 +62,10 @@ impl AttentionOps for CpuKernels {
             device_float_bytes: 0,
             host_int_bytes: 0,
         })
+    }
+
+    fn paged_prefill_workspace_bound(&self, _limits: &PagedPrefillLimits) -> Result<PagedAttnWorkspaceSizes> {
+        Ok(PagedAttnWorkspaceSizes { device_int_bytes: 0, device_float_bytes: 0, host_int_bytes: 0 })
     }
 
     fn prepare_paged_prefill(

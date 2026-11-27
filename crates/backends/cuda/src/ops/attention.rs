@@ -11,7 +11,7 @@
 
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::attention::{
-    AttentionOps, AttentionPrepared, PagedPrefillData, PagedPrefillShape, PagedAttnWorkspace,
+    AttentionOps, AttentionPrepared, PagedPrefillData, PagedPrefillLimits, PagedPrefillShape, PagedAttnWorkspace,
     PagedAttnWorkspaceSizes, PagedRagged,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
@@ -42,6 +42,22 @@ impl AttentionOps for CudaKernels {
         #[cfg(not(feature = "flashinfer"))]
         {
             let _ = (shape, ragged);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
+
+    fn paged_prefill_workspace_bound(&self, limits: &PagedPrefillLimits) -> Result<PagedAttnWorkspaceSizes> {
+        const OP: &str = "paged_prefill_workspace_bound";
+        #[cfg(feature = "flashinfer")]
+        {
+            crate::ffi::flashinfer::workspace_bound(OP, limits)
+        }
+        #[cfg(not(feature = "flashinfer"))]
+        {
+            let _ = limits;
             Err(KernelError::Unsupported {
                 op: OP,
                 backend: BACKEND_NAME,

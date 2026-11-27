@@ -128,6 +128,31 @@ pub struct PagedPrefillShape {
     pub graph: Option<PagedGraphMode>,
 }
 
+/// The bounds of every batch a plan's scratch must serve: what
+/// [`AttentionOps::paged_prefill_workspace_bound`] sizes it for.
+///
+/// Only the attention shape and the limits of a step; no lengths. The bound holds
+/// for any batch of at most [`max_batch_size`](Self::max_batch_size) requests and
+/// [`max_qo_rows`](Self::max_qo_rows) query rows in all, each holding at most
+/// [`max_context`](Self::max_context) tokens, planned in the ordinary mode.
+#[derive(Debug, Clone, Copy)]
+pub struct PagedPrefillLimits {
+    /// Most query rows across a batch.
+    pub max_qo_rows: u32,
+    /// Most requests in a batch.
+    pub max_batch_size: u32,
+    /// Most tokens (cached and new) one request holds.
+    pub max_context: u32,
+    /// Query/output attention heads.
+    pub num_qo_heads: u32,
+    /// Key/value heads.
+    pub num_kv_heads: u32,
+    /// Per-head dimension.
+    pub head_dim: u32,
+    /// Tokens per KV-cache page.
+    pub page_size: u32,
+}
+
 /// A cheap, `Copy` summary of a batch's ragged structure, used to catch a
 /// prepared handle applied to the wrong shape.
 ///
@@ -318,6 +343,18 @@ pub trait AttentionOps {
         shape: &PagedPrefillShape,
         ragged: &PagedRagged<'_>,
     ) -> Result<PagedAttnWorkspaceSizes>;
+
+    /// Reports scratch that is enough for **every** batch within `limits`, found
+    /// without enumerating batches: the size of the scratch an ordinary plan
+    /// needs depends on how the scheduler partitions the batch, which is not
+    /// monotonic in its size (the largest batch needs no split-KV scratch, a few
+    /// short requests over a long context need the most), so the maximum over
+    /// shapes cannot be read off the largest one. The backend, which knows its
+    /// scheduler, answers with a bound it can justify; a caller sizing a
+    /// persistent buffer once uses this instead of sweeping
+    /// [`Self::prepare_paged_prefill_workspace_size`]. Pure host computation. A
+    /// schedulerless backend reports all zeros.
+    fn paged_prefill_workspace_bound(&self, limits: &PagedPrefillLimits) -> Result<PagedAttnWorkspaceSizes>;
 
     /// Runs the scheduler for `shape` and returns a handle bound to `ws`, plus a
     /// [`LaunchInfo`] describing the plan (e.g. the scheduling variant chosen) —
