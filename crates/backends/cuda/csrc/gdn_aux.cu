@@ -32,6 +32,7 @@ constexpr int kBlockThreads = kWarpsPerBlock * kLanes;
 template <typename E>
 __global__ void l2_norm_kernel(const E* __restrict__ x, E* out, int64_t rows, int hidden, float eps,
                                float scale) {
+  pdl_wait();
   const int64_t row = (int64_t)blockIdx.x * kWarpsPerBlock + threadIdx.x / kLanes;
   if (row >= rows) return;  // uniform per warp, so the shuffles below stay converged
   const int lane = threadIdx.x % kLanes;
@@ -57,6 +58,7 @@ template <typename E>
 __global__ void rms_norm_gated_kernel(const E* __restrict__ x, const E* __restrict__ gate,
                                       const E* __restrict__ w, E* out, int64_t rows, int hidden,
                                       int heads, int64_t gate_stride, float eps) {
+  pdl_wait();
   const int64_t row = (int64_t)blockIdx.x * kWarpsPerBlock + threadIdx.x / kLanes;
   if (row >= rows) return;
   const int lane = threadIdx.x % kLanes;
@@ -126,6 +128,7 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, int64_t x_stride,
                                      E* pool, const int* __restrict__ cu,
                                      const int* __restrict__ slots, int channels, int width,
                                      int use_initial, int silu) {
+  pdl_wait();
   const int c = blockIdx.x * kConvThreads + threadIdx.x;
   if (c >= channels) return;
   // This channel's destination: its tensor, that tensor's width, and its column.

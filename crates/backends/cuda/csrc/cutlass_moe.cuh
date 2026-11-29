@@ -194,6 +194,7 @@ __global__ void __launch_bounds__(kArgsThreads)
   // The GEMM behind this kernel may start its prologue now; it executes
   // griddepcontrol.wait before reading anything written here.
   asm volatile("griddepcontrol.launch_dependents;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");  // as a dependent of the permutation
 #endif
   const int e = blockIdx.x * blockDim.x + threadIdx.x;
   if (e >= experts) return;
@@ -209,6 +210,69 @@ __global__ void __launch_bounds__(kArgsThreads)
   a_ptrs[e] = a + static_cast<int64_t>(lo) * k * kElemBytes;
   b_ptrs[e] = b + static_cast<int64_t>(e) * n * k * kElemBytes;
   d_ptrs[e] = out + static_cast<int64_t>(lo) * n * kElemBytes;
+}
+
+// The argument kernel for a batch with fewer rows than experts (a decode step:
+// 8 rows over 256 experts). At most `rows_cap` experts can own a row, so the GEMM
+// only needs `groups = rows_cap` problems, not one per expert. One block lists the
+// non-empty experts, in expert order, into the first slots and pads the rest with
+// empty (M = 0) problems. CUTLASS's group scheduler reads every group's problem
+// shape once per CTA, 32 groups per dependent global load, so 8 groups cost one
+// load where 256 cost eight. Same per-group values as `group_gemm_args_kernel`.
+template <bool kSwapAB, int kElemBytes>
+__global__ void __launch_bounds__(kArgsThreads)
+    group_gemm_args_compact_kernel(const int32_t* __restrict__ offsets, int experts, int groups,
+                                   int rows_cap, int n, int k, const char* a, const char* b,
+                                   char* out, int32_t* __restrict__ problem_sizes,
+                                   const char** __restrict__ a_ptrs,
+                                   const char** __restrict__ b_ptrs, char** __restrict__ d_ptrs,
+                                   int64_t* __restrict__ ab_strides,
+                                   int64_t* __restrict__ d_strides) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");  // as a dependent of the permutation
+#endif
+  constexpr int kWarps = kArgsThreads / 32;
+  __shared__ int warp_count[kWarps];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  auto write_group = [&](int g, int e, int lo, int m) {
+    int32_t* shape = problem_sizes + 3 * static_cast<int64_t>(g);
+    shape[0] = kSwapAB ? n : m;
+    shape[1] = kSwapAB ? m : n;
+    shape[2] = k;
+    ab_strides[g] = k;
+    d_strides[g] = n;
+    a_ptrs[g] = a + static_cast<int64_t>(lo) * k * kElemBytes;
+    b_ptrs[g] = b + static_cast<int64_t>(e) * n * k * kElemBytes;
+    d_ptrs[g] = out + static_cast<int64_t>(lo) * n * kElemBytes;
+  };
+  int listed = 0;  // non-empty experts placed so far; the same in every thread
+  for (int e0 = 0; e0 < experts; e0 += kArgsThreads) {
+    const int e = e0 + threadIdx.x;
+    int lo = 0, m = 0;
+    if (e < experts) {
+      lo = min(max(offsets[e], 0), rows_cap);
+      m = min(max(offsets[e + 1], lo), rows_cap) - lo;
+    }
+    const unsigned mask = __ballot_sync(0xffffffffu, m > 0);
+    if (lane == 0) warp_count[warp] = __popc(mask);
+    __syncthreads();
+    int before = 0, total = 0;
+#pragma unroll
+    for (int i = 0; i < kWarps; ++i) {
+      before += i < warp ? warp_count[i] : 0;
+      total += warp_count[i];
+    }
+    if (m > 0) {
+      // A malformed table can name more non-empty experts than rows_cap; the
+      // surplus is dropped rather than written past the arrays.
+      const int g = listed + before + __popc(mask & ((1u << lane) - 1u));
+      if (g < groups) write_group(g, e, lo, m);
+    }
+    listed += total;
+    __syncthreads();  // warp_count is rewritten by the next chunk
+  }
+  for (int g = listed + threadIdx.x; g < groups; g += kArgsThreads) write_group(g, 0, 0, 0);
 }
 
 // ── launch ───────────────────────────────────────────────────────────────────
@@ -308,15 +372,32 @@ int cutlass_group_gemm_caller(const GroupGemmCall& c, bool pdl = true) {
   char* ws = reinterpret_cast<char*>(base);
   void* cutlass_ws = ws + layout.bytes;
 
-  const unsigned blocks = static_cast<unsigned>((c.experts + kArgsThreads - 1) / kArgsThreads);
-  group_gemm_args_kernel<swap_ab, sizeof(ElementAB)><<<blocks, kArgsThreads, 0, c.stream>>>(
-      c.offsets, c.experts, c.rows_cap, c.n, c.k, static_cast<const char*>(c.a),
-      static_cast<const char*>(c.b), static_cast<char*>(c.out),
-      reinterpret_cast<int32_t*>(ws + layout.problem_sizes),
-      reinterpret_cast<const char**>(ws + layout.a_ptrs),
-      reinterpret_cast<const char**>(ws + layout.b_ptrs),
-      reinterpret_cast<char**>(ws + layout.d_ptrs), reinterpret_cast<int64_t*>(ws + layout.ab_strides),
-      reinterpret_cast<int64_t*>(ws + layout.d_strides));
+  // Fewer rows than experts (a decode step): at most `rows_cap` experts own a
+  // row, so only that many groups are listed (see group_gemm_args_compact_kernel).
+  const bool compact = c.rows_cap < c.experts;
+  const int groups = compact ? c.rows_cap : c.experts;
+  if (compact) {
+    group_gemm_args_compact_kernel<swap_ab, sizeof(ElementAB)><<<1, kArgsThreads, 0, c.stream>>>(
+        c.offsets, c.experts, groups, c.rows_cap, c.n, c.k, static_cast<const char*>(c.a),
+        static_cast<const char*>(c.b), static_cast<char*>(c.out),
+        reinterpret_cast<int32_t*>(ws + layout.problem_sizes),
+        reinterpret_cast<const char**>(ws + layout.a_ptrs),
+        reinterpret_cast<const char**>(ws + layout.b_ptrs),
+        reinterpret_cast<char**>(ws + layout.d_ptrs),
+        reinterpret_cast<int64_t*>(ws + layout.ab_strides),
+        reinterpret_cast<int64_t*>(ws + layout.d_strides));
+  } else {
+    const unsigned blocks = static_cast<unsigned>((c.experts + kArgsThreads - 1) / kArgsThreads);
+    group_gemm_args_kernel<swap_ab, sizeof(ElementAB)><<<blocks, kArgsThreads, 0, c.stream>>>(
+        c.offsets, c.experts, c.rows_cap, c.n, c.k, static_cast<const char*>(c.a),
+        static_cast<const char*>(c.b), static_cast<char*>(c.out),
+        reinterpret_cast<int32_t*>(ws + layout.problem_sizes),
+        reinterpret_cast<const char**>(ws + layout.a_ptrs),
+        reinterpret_cast<const char**>(ws + layout.b_ptrs),
+        reinterpret_cast<char**>(ws + layout.d_ptrs),
+        reinterpret_cast<int64_t*>(ws + layout.ab_strides),
+        reinterpret_cast<int64_t*>(ws + layout.d_strides));
+  }
   err = cudaGetLastError();
   if (err != cudaSuccess) return static_cast<int>(err);
 
@@ -346,7 +427,7 @@ int cutlass_group_gemm_caller(const GroupGemmCall& c, bool pdl = true) {
   const cutlass::KernelHardwareInfo hw_info{device, sm_count, clusters};
 
   typename GemmKernel::Arguments args{cutlass::gemm::GemmUniversalMode::kGrouped,
-                                      ProblemShape{c.experts, problem_sizes, nullptr},
+                                      ProblemShape{groups, problem_sizes, nullptr},
                                       mainloop_args, epilogue_args, hw_info};
   if (!GemmKernel::can_implement(args)) return kErrUnsupported;
   if (GemmKernel::initialize_workspace(args, cutlass_ws, c.stream) != cutlass::Status::kSuccess) {

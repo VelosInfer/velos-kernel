@@ -19,6 +19,9 @@ impl SamplingOps for CpuKernels {
     ) -> Result<LaunchInfo> {
         transform(self, args, lc)
     }
+    fn argmax(&self, args: ArgmaxArgs<'_>, _lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+        argmax(self, args)
+    }
 }
 
 use super::host_ptr;
@@ -271,4 +274,51 @@ fn sample(kernels: &CpuKernels, a: SamplingArgs<'_>, _lc: &LaunchCtx<'_>) -> Res
         }
     }
     Ok(LaunchInfo::with_variant("scalar_sampling_f32"))
+}
+
+/// The lowest index of the largest value of `row`, and that value; `(0, -inf)`
+/// when nothing exceeds `-inf`. NaN never compares greater, so it never wins.
+fn row_best<E: hal_api::element::Element>(row: &[E]) -> (usize, f32) {
+    let (mut index, mut max) = (0, f32::NEG_INFINITY);
+    for (j, v) in row.iter().enumerate() {
+        let v = v.to_f32();
+        if v > max {
+            (index, max) = (j, v);
+        }
+    }
+    (index, max)
+}
+
+fn argmax(kernels: &CpuKernels, a: ArgmaxArgs<'_>) -> Result<LaunchInfo> {
+    use hal_api::dtype::DType;
+    use hal_api::element::{bf16, f16};
+    let (rows, vocab, n) = check::argmax(kernels.device, &a)?;
+    let base = host_ptr(a.input.ptr);
+    for i in 0..n {
+        // SAFETY: validated I32 [n] indices and a live [rows, vocab] CPU matrix.
+        let src = match a.indices {
+            Some(t) => unsafe { *host_ptr(t.ptr).cast::<i32>().add(i) },
+            None => i as i32,
+        };
+        let (token, finite) = if src < 0 || src as usize >= rows {
+            (0, false)
+        } else {
+            let at = src as usize * vocab;
+            // SAFETY: `at + vocab <= rows * vocab` elements of the validated dtype.
+            let (index, max) = unsafe {
+                match a.input.desc.dtype {
+                    DType::F32 => row_best(std::slice::from_raw_parts(base.cast::<f32>().add(at), vocab)),
+                    DType::F16 => row_best(std::slice::from_raw_parts(base.cast::<f16>().add(at), vocab)),
+                    _ => row_best(std::slice::from_raw_parts(base.cast::<bf16>().add(at), vocab)),
+                }
+            };
+            (index, max.is_finite())
+        };
+        // SAFETY: validated I32 and Bool output vectors, i < n.
+        unsafe {
+            *host_ptr(a.out.ptr).cast::<i32>().add(i) = token as i32;
+            *host_ptr(a.valid.ptr).add(i) = u8::from(finite);
+        }
+    }
+    Ok(LaunchInfo::with_variant("scalar_argmax"))
 }

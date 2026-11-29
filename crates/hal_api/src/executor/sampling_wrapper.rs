@@ -110,6 +110,24 @@ impl Executor {
             )
         })
     }
+    /// Forwards to [`SamplingOps::argmax`], traced as `argmax`: the greedy choice,
+    /// which needs no workspace and reads the logits in their own dtype.
+    pub fn argmax(&self, args: ArgmaxArgs<'_>) -> Result<LaunchInfo> {
+        let mut operands = Operands::new(args.input.desc, args.out.desc);
+        operands.push(Operand {
+            name: "valid",
+            desc: args.valid.desc,
+        });
+        if let Some(t) = args.indices {
+            operands.push(Operand {
+                name: "indices",
+                desc: t.desc,
+            });
+        }
+        self.intercept("argmax", operands.as_slice(), || {
+            self.kernels().argmax(args, &self.launch_ctx())
+        })
+    }
     /// Forwards to [`SamplingOps::sampling_transform`], traced under the
     /// selected kernel's name.
     pub fn sampling_transform(

@@ -238,6 +238,21 @@ impl SamplingArgs<'_> {
     }
 }
 
+/// Operands for [`SamplingOps::argmax`], the greedy choice.
+pub struct ArgmaxArgs<'a> {
+    /// I32 `[samples]` token IDs: for each sample, the lowest index of the
+    /// largest value in its row (0 when the row has no value above `-inf`).
+    pub out: TensorMut<'a>,
+    /// Bool `[samples]` status: the row's maximum is finite. Clear for a row of
+    /// only `-inf`, one that peaks at `+inf`, and an index outside `[0, rows)`.
+    pub valid: TensorMut<'a>,
+    /// F32, F16 or Bf16 contiguous `[rows, vocab]` logits. NaN never wins.
+    pub input: TensorRef<'a>,
+    /// Optional I32 `[samples]` mapping output rows to input rows, as in
+    /// [`SamplingArgs::indices`]. Without it samples must equal rows.
+    pub indices: Option<TensorRef<'a>>,
+}
+
 /// Kernel identity: one per FlashInfer entry point, derived from the arguments
 /// by [`SamplingArgs::op`] / [`SamplingTransformArgs::op`]. Used for
 /// scratch-size queries, trace names and the CUDA shim's op id.
@@ -346,6 +361,12 @@ pub trait SamplingOps {
         args: SamplingTransformArgs<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+    /// Greedy choice: one token per output row, the index of its largest logit,
+    /// the lowest index among equal maxima. No randomness, scratch or workspace;
+    /// unlike [`sample`](Self::sample) it reads logits of any float dtype as they
+    /// are, so a greedy step needs no F32 copy of them. Launches are asynchronous
+    /// on `LaunchCtx::stream`; operand errors are reported synchronously.
+    fn argmax(&self, args: ArgmaxArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
 }
 
 // Shared metadata checks: no backend pointers are dereferenced here.
@@ -576,5 +597,57 @@ pub mod validation {
                 ..
             }
         )
+    }
+    /// Operand checks of [`SamplingOps::argmax`]; returns `(rows, vocab, samples)`.
+    pub fn argmax(device: DeviceId, a: &ArgmaxArgs<'_>) -> Result<(usize, usize, usize)> {
+        const OP: &str = "argmax";
+        let bad = |detail: &str| KernelError::InvalidArgument { op: OP, detail: detail.into() };
+        let on_device = |actual: DeviceId| {
+            if actual == device {
+                Ok(())
+            } else {
+                Err(KernelError::DeviceMismatch { op: OP, expected: device, actual })
+            }
+        };
+        let exact = |desc: &TensorDesc, actual: DeviceId, dtype: DType, n: usize| {
+            on_device(actual)?;
+            if desc.dtype != dtype {
+                return Err(KernelError::DTypeMismatch { op: OP, expected: dtype, actual: desc.dtype });
+            }
+            if !desc.is_contiguous() || desc.shape.rank != 1 || desc.shape.dims[0] != n {
+                return Err(bad("out, valid and indices must be contiguous [samples]"));
+            }
+            Ok(())
+        };
+        let input = &a.input;
+        on_device(input.device)?;
+        if !matches!(input.desc.dtype, DType::F32 | DType::F16 | DType::Bf16) {
+            return Err(KernelError::UnsupportedConfig {
+                op: OP,
+                detail: format!("logits must be F32, F16 or Bf16, got {:?}", input.desc.dtype),
+            });
+        }
+        if input.desc.shape.rank != 2 || !input.desc.is_contiguous() {
+            return Err(bad("input must be contiguous [rows, vocab]"));
+        }
+        let (rows, vocab) = (input.desc.shape.dims[0], input.desc.shape.dims[1]);
+        if rows == 0 || vocab == 0 || rows > i32::MAX as usize || vocab > i32::MAX as usize {
+            return Err(bad("rows and vocab must be positive i32 extents"));
+        }
+        if a.out.desc.shape.rank != 1 {
+            return Err(bad("out must have shape [samples]"));
+        }
+        let samples = a.out.desc.shape.dims[0];
+        if samples == 0 || samples > i32::MAX as usize {
+            return Err(bad("samples must be a positive i32 extent"));
+        }
+        exact(&a.out.desc, a.out.device, DType::I32, samples)?;
+        exact(&a.valid.desc, a.valid.device, DType::Bool, samples)?;
+        match a.indices {
+            Some(t) => exact(&t.desc, t.device, DType::I32, samples)?,
+            None if samples != rows => return Err(bad("without indices, samples must equal input rows")),
+            None => {}
+        }
+        Ok((rows, vocab, samples))
     }
 }

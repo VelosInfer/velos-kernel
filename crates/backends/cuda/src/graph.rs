@@ -93,6 +93,114 @@ impl OwnedGraph {
     }
 }
 
+/// Programmatic dependent launch for a captured graph.
+///
+/// A kernel that follows another on a stream normally starts when the first has
+/// finished and flushed. A *programmatic* edge lets the second launch as soon as
+/// the first's blocks have all exited (or called `griddepcontrol.launch_dependents`),
+/// so its launch and ramp-up overlap the first's tail; the second then calls
+/// `griddepcontrol.wait` (`pdl_wait()` in the kernels' sources) before reading what
+/// the first wrote. That makes the edge safe only for kernels that wait, so
+/// [`WAITING`] names those, and only edges *into* them from another kernel node are
+/// converted. Off unless `VELOS_PDL` is set to something other than `0`.
+mod pdl {
+    use std::collections::HashMap;
+    use std::ffi::{CStr, c_char};
+
+    use super::*;
+
+    /// Substrings of the (mangled) names of kernels whose first statement is
+    /// `pdl_wait()`.
+    const WAITING: &[&str] = &[
+        "AddVecKernel",
+        "SigmoidMulVecKernel",
+        "SiluMulVecKernel",
+        "MaterializeVecKernel",
+        "PagedKvAppendKernel",
+        "permute_gather_small_kernel",
+        "unpermute_kernel",
+        "group_gemm_args_kernel",
+        "group_gemm_args_compact_kernel",
+        "l2_norm_kernel",
+        "rms_norm_gated_kernel",
+        "causal_conv1d_kernel",
+        "gated_delta_decode_kernel",
+        "topkGating",
+        // FlashInfer's norm kernel executes `griddepcontrol.wait` itself, launched
+        // programmatically or not.
+        "RMSNormKernel",
+    ];
+
+    pub(super) fn enabled() -> bool {
+        std::env::var_os("VELOS_PDL").is_some_and(|v| v != "0")
+    }
+
+    /// The kernel's name, or `None` for a node that is not a kernel node.
+    fn kernel_name(node: sys::CUgraphNode) -> Option<String> {
+        // SAFETY: plain out-parameters; a non-kernel node makes the call fail.
+        unsafe {
+            let mut p: sys::CUDA_KERNEL_NODE_PARAMS = std::mem::zeroed();
+            if sys::cuGraphKernelNodeGetParams_v2(node, &mut p) != sys::CUresult::CUDA_SUCCESS {
+                return None;
+            }
+            let mut name: *const c_char = std::ptr::null();
+            let status = if !p.func.is_null() {
+                sys::cuFuncGetName(&mut name, p.func)
+            } else if !p.kern.is_null() {
+                sys::cuKernelGetName(&mut name, p.kern)
+            } else {
+                return Some(String::new());
+            };
+            if status != sys::CUresult::CUDA_SUCCESS || name.is_null() {
+                return Some(String::new());
+            }
+            Some(CStr::from_ptr(name).to_string_lossy().into_owned())
+        }
+    }
+
+    /// Turns every ordinary kernel -> waiting-kernel edge of `graph` into a
+    /// programmatic one. Returns `(edges, converted)`.
+    pub(super) fn convert(op: &'static str, graph: sys::CUgraph) -> Result<(usize, usize)> {
+        let mut n = 0usize;
+        check(op, unsafe { sys::cuGraphGetEdges_v2(graph, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut n) })?;
+        if n == 0 {
+            return Ok((0, 0));
+        }
+        let none = sys::CUgraphEdgeData_st { from_port: 0, to_port: 0, type_: 0, reserved: [0; 5] };
+        let (mut from, mut to, mut data) = (vec![std::ptr::null_mut(); n], vec![std::ptr::null_mut(); n], vec![none; n]);
+        check(op, unsafe { sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), data.as_mut_ptr(), &mut n) })?;
+        let mut names: HashMap<usize, Option<String>> = HashMap::new();
+        let mut name_of = |node: sys::CUgraphNode| names.entry(node as usize).or_insert_with(|| kernel_name(node)).clone();
+        let (mut f, mut t) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            if data[i].type_ != 0 {
+                continue;
+            }
+            let waits = name_of(to[i]).is_some_and(|s| WAITING.iter().any(|w| s.contains(w)));
+            if waits && name_of(from[i]).is_some() {
+                f.push(from[i]);
+                t.push(to[i]);
+            }
+        }
+        if f.is_empty() {
+            return Ok((n, 0));
+        }
+        let old = vec![none; f.len()];
+        let new = vec![
+            sys::CUgraphEdgeData_st {
+                from_port: sys::CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC as u8,
+                to_port: 0,
+                type_: sys::CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8,
+                reserved: [0; 5],
+            };
+            f.len()
+        ];
+        check(op, unsafe { sys::cuGraphRemoveDependencies_v2(graph, f.as_ptr(), t.as_ptr(), old.as_ptr(), f.len()) })?;
+        check(op, unsafe { sys::cuGraphAddDependencies_v2(graph, f.as_ptr(), t.as_ptr(), new.as_ptr(), f.len()) })?;
+        Ok((n, f.len()))
+    }
+}
+
 /// The context's graph-capture entry point.
 pub(crate) struct CudaGraphCapture {
     device: DeviceId,
@@ -148,6 +256,10 @@ impl GraphCapture for CudaGraphCapture {
         // stream) also leaves capture mode here and reports the cause.
         check(OP, unsafe { sys::cuStreamEndCapture(s.raw(), &mut raw) })?;
         let graph = OwnedGraph(raw);
+        if pdl::enabled() {
+            let (edges, converted) = pdl::convert(OP, graph.0)?;
+            eprintln!("[velos] PDL: {converted} of {edges} graph edges are programmatic");
+        }
         let node_count = graph.node_count(OP)?;
         let mut exec: sys::CUgraphExec = std::ptr::null_mut();
         check(OP, unsafe {

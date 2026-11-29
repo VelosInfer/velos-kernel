@@ -335,6 +335,7 @@ __global__ void __launch_bounds__(kFusedThreads)
                                 int* __restrict__ slot_rows, const uint4* __restrict__ x,
                                 uint4* __restrict__ out, int slots, int k, int experts, int rows,
                                 int tokens, int width) {
+  pdl_wait();
   extern __shared__ int smem[];
   int* cnt = smem;                      // [experts]: counts, then each expert's first row
   int* part = cnt + experts;            // [kMaxWarps] scan scratch
@@ -425,6 +426,8 @@ __global__ void gather_kernel(const V* __restrict__ x, const int* __restrict__ r
 // (197 MB of expert rows read): 237 us with 256 threads and 91 registers, 75 us
 // with this.
 constexpr int kUnpermuteThreads = 128;
+/// Batches up to this many tokens take the decode variant (`kSmall`).
+constexpr int kUnpermuteSmallTokens = 64;
 
 template <typename T, int N>
 struct alignas(16) Vec {
@@ -447,16 +450,32 @@ __device__ __forceinline__ T finish(float routed, const T* shared, size_t at, bo
   return Conv<T>::from(round_to<T>(routed) + s);
 }
 
+/// `finish` for a shared-expert value that is already loaded.
+template <typename T>
+__device__ __forceinline__ T finish_loaded(float routed, bool has_shared, T shared, bool gated, float g) {
+  if (!has_shared) return Conv<T>::from(routed);
+  float s = Conv<T>::to(shared);
+  if (gated) s = round_to<T>(g * s);
+  return Conv<T>::from(round_to<T>(routed) + s);
+}
+
 // One block per token: `r = Σⱼ w[j]·y[row[j]]` over `hidden`, fused
 // multiply-adds in f32 over `j` in order (vLLM's `finalizeMoeRoutingKernel`),
 // then `finish`. `vec` (16-byte aligned rows, `hidden` a multiple of the vector)
 // moves 16 bytes per thread per row.
-template <typename T>
-__global__ void __launch_bounds__(kUnpermuteThreads, 8)
+//
+// `kSmall` is the decode variant, launched with a second grid dimension that
+// splits `hidden` over blocks so each thread owns one vector: the shared-expert
+// and residual vectors, which do not depend on the routing, are loaded before
+// the expert rows, and the register cap that keeps many row loads in flight at
+// prefill sizes is relaxed. Same arithmetic, same roundings.
+template <typename T, bool kSmall>
+__global__ void __launch_bounds__(kUnpermuteThreads, kSmall ? 2 : 8)
 unpermute_kernel(const T* __restrict__ y, const float* __restrict__ w,
                                  const int* __restrict__ slot_rows, const T* __restrict__ shared,
                                  const T* __restrict__ gate, const T* __restrict__ residual,
                                  T* __restrict__ out, int k, int hidden, int rows, int vec) {
+  pdl_wait();
   constexpr int N = 16 / sizeof(T);
   __shared__ int row[kMaxTopk];
   __shared__ float wt[kMaxTopk];
@@ -478,7 +497,12 @@ unpermute_kernel(const T* __restrict__ y, const float* __restrict__ w,
   const bool gated = gate != nullptr;
   if (vec) {
     constexpr int kBatch = 8;  // expert rows in flight per thread
-    for (int c = threadIdx.x; c < hidden / N; c += blockDim.x) {
+    for (int c = blockIdx.y * blockDim.x + threadIdx.x; c < hidden / N; c += gridDim.y * blockDim.x) {
+      Vec<T, N> sh{}, res{};
+      if constexpr (kSmall) {
+        if (shared) sh = *reinterpret_cast<const Vec<T, N>*>(shared + base + c * N);
+        if (residual) res = *reinterpret_cast<const Vec<T, N>*>(residual + base + c * N);
+      }
       float acc[N];
 #pragma unroll
       for (int i = 0; i < N; ++i) acc[i] = 0.f;
@@ -503,9 +527,16 @@ unpermute_kernel(const T* __restrict__ y, const float* __restrict__ w,
       }
       Vec<T, N> o;
 #pragma unroll
-      for (int i = 0; i < N; ++i) o.v[i] = finish<T>(acc[i], shared, base + c * N + i, gated, g);
+      for (int i = 0; i < N; ++i) {
+        if constexpr (kSmall) {
+          o.v[i] = finish_loaded<T>(acc[i], shared != nullptr, sh.v[i], gated, g);
+        } else {
+          o.v[i] = finish<T>(acc[i], shared, base + c * N + i, gated, g);
+        }
+      }
       if (residual) {
-        const Vec<T, N> r = *reinterpret_cast<const Vec<T, N>*>(residual + base + c * N);
+        Vec<T, N> r = res;
+        if constexpr (!kSmall) r = *reinterpret_cast<const Vec<T, N>*>(residual + base + c * N);
 #pragma unroll
         for (int i = 0; i < N; ++i) o.v[i] = Conv<T>::from(Conv<T>::to(r.v[i]) + Conv<T>::to(o.v[i]));
       }
@@ -620,10 +651,21 @@ extern "C" int velos_moe_unpermute(const void* expert_out, const float* weights,
   if (tokens == 0 || hidden == 0) return 0;
   return by_dtype(dtype, [&](auto* tag) {
     using T = std::remove_pointer_t<decltype(tag)>;
-    unpermute_kernel<T><<<static_cast<unsigned>(tokens), kUnpermuteThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const T*>(expert_out), weights, slot_rows, static_cast<const T*>(shared),
-        static_cast<const T*>(gate), static_cast<const T*>(residual), static_cast<T*>(out), k, hidden,
-        rows, vec);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (vec && tokens <= kUnpermuteSmallTokens) {
+      // Decode-sized batch: one vector per thread, `hidden` split over blocks.
+      constexpr int N = 16 / sizeof(T);
+      const unsigned splits = static_cast<unsigned>((hidden / N + kUnpermuteThreads - 1) / kUnpermuteThreads);
+      unpermute_kernel<T, true><<<dim3(static_cast<unsigned>(tokens), splits), kUnpermuteThreads, 0, s>>>(
+          static_cast<const T*>(expert_out), weights, slot_rows, static_cast<const T*>(shared),
+          static_cast<const T*>(gate), static_cast<const T*>(residual), static_cast<T*>(out), k, hidden,
+          rows, vec);
+    } else {
+      unpermute_kernel<T, false><<<static_cast<unsigned>(tokens), kUnpermuteThreads, 0, s>>>(
+          static_cast<const T*>(expert_out), weights, slot_rows, static_cast<const T*>(shared),
+          static_cast<const T*>(gate), static_cast<const T*>(residual), static_cast<T*>(out), k, hidden,
+          rows, vec);
+    }
     return static_cast<int>(cudaGetLastError());
   });
 }

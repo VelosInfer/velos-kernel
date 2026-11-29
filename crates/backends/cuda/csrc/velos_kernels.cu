@@ -21,6 +21,18 @@
 
 namespace {
 
+// Waits until the kernel this one follows through a programmatic dependency (a
+// graph edge of that type) has completed and its writes are visible; does nothing
+// when the kernel is launched the ordinary way. The first statement of every kernel
+// here that reads what an earlier kernel wrote.
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Once this kernel's inputs are in, let the kernel behind it start launching.
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
 // Element <-> f32, one overload set per storage type, so the kernels below
 // compute in f32 regardless of dtype.
 __device__ __forceinline__ float to_f32(float x) { return x; }
@@ -40,6 +52,7 @@ struct alignas(16) Vec {
 template <typename T, int N>
 __global__ void AddVecKernel(const Vec<T, N>* __restrict__ a, const Vec<T, N>* __restrict__ b,
                              Vec<T, N>* __restrict__ out, size_t nvec) {
+  pdl_wait();
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nvec;
        i += size_t(gridDim.x) * blockDim.x) {
     Vec<T, N> va = a[i], vb = b[i], vo;
@@ -83,6 +96,7 @@ template <typename T, int N>
 __global__ void SigmoidMulVecKernel(const Vec<T, N>* __restrict__ gate,
                                     const Vec<T, N>* __restrict__ x,
                                     Vec<T, N>* __restrict__ out, size_t nvec) {
+  pdl_wait();
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nvec;
        i += size_t(gridDim.x) * blockDim.x) {
     Vec<T, N> vg = gate[i], vx = x[i], vo;
@@ -132,6 +146,7 @@ cudaError_t launch_sigmoid_mul(const T* gate, const T* x, T* out, size_t n, cuda
 template <typename T, int N>
 __global__ void SiluMulVecKernel(const T* __restrict__ x, T* __restrict__ out, size_t rows,
                                  size_t d) {
+  pdl_wait();
   const size_t dvec = d / N, nvec = rows * dvec;
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nvec;
        i += size_t(gridDim.x) * blockDim.x) {
@@ -216,6 +231,7 @@ template <typename T>
 __global__ void MaterializeVecKernel(const T* __restrict__ src, T* __restrict__ out,
                                      MaterializeParams p, unsigned inner_vecs, unsigned vec,
                                      size_t total_vecs) {
+  pdl_wait();
   const unsigned inner = inner_vecs * vec;
   for (size_t vi = blockIdx.x * size_t(blockDim.x) + threadIdx.x; vi < total_vecs;
        vi += size_t(gridDim.x) * blockDim.x) {
@@ -323,6 +339,7 @@ __global__ void PagedKvAppendKernel(const Vec* __restrict__ k, const Vec* __rest
                                     const int32_t* __restrict__ slots, Vec* k_cache, Vec* v_cache,
                                     int64_t row_vecs, int64_t k_page, int64_t k_slot,
                                     int64_t v_page, int64_t v_slot) {
+  pdl_wait();
   const int64_t t = blockIdx.x;
   const bool is_v = blockIdx.y == 1;
   const int64_t page = slots[2 * t];
@@ -417,6 +434,95 @@ cudaError_t launch_quantize_fp8(const T* src, __nv_fp8_storage_t* packed, float*
   if (grid > 65535) grid = 65535;  // grid-stride loop covers the overflow
   QuantizeFp8Kernel<T><<<static_cast<unsigned>(grid), kBlock, 0, stream>>>(
       src, packed, scales, m, k, rows, cols, kblocks, scale_layout, aligned_nblocks, ntiles);
+  return cudaGetLastError();
+}
+
+// ── row argmax ──────────────────────────────────────────────────────────────
+//
+// Greedy token choice. One block per sample scans its `[vocab]` row once (16-byte
+// loads when the row allows) and keeps, per thread, the largest value with the
+// lowest index among equals; the block then reduces those pairs the same way, so
+// the result is the lowest index of the row's maximum. Values compare in f32, NaN
+// never wins, and nothing above `-inf` leaves index 0.
+
+constexpr int kArgmaxThreads = 1024;
+constexpr int kArgmaxNone = 0x7fffffff;  // "no element above -inf yet"
+
+__device__ __forceinline__ bool arg_better(float v, int i, float bv, int bi) {
+  return v > bv || (v == bv && i < bi);
+}
+
+template <typename T, int N>
+__global__ void __launch_bounds__(kArgmaxThreads)
+    ArgmaxKernel(const T* __restrict__ x, const int32_t* __restrict__ row_index,
+                 int32_t* __restrict__ out, uint8_t* __restrict__ valid, int rows, int vocab) {
+  __shared__ float warp_v[kArgmaxThreads / 32];
+  __shared__ int warp_i[kArgmaxThreads / 32];
+  const int sample = blockIdx.x;
+  const int row = row_index ? row_index[sample] : sample;
+  if (row < 0 || row >= rows) {  // outside the matrix: read nothing
+    if (threadIdx.x == 0) {
+      out[sample] = 0;
+      valid[sample] = 0;
+    }
+    return;
+  }
+  const T* p = x + static_cast<size_t>(row) * vocab;
+  float bv = -INFINITY;
+  int bi = kArgmaxNone;
+  if constexpr (N > 1) {
+    const Vec<T, N>* pv = reinterpret_cast<const Vec<T, N>*>(p);
+#pragma unroll 4
+    for (int c = threadIdx.x; c < vocab / N; c += blockDim.x) {
+      const Vec<T, N> v = pv[c];
+#pragma unroll
+      for (int j = 0; j < N; ++j) {
+        const float f = to_f32(v.data[j]);
+        if (f > bv) bv = f, bi = c * N + j;
+      }
+    }
+  } else {
+    for (int c = threadIdx.x; c < vocab; c += blockDim.x) {
+      const float f = to_f32(p[c]);
+      if (f > bv) bv = f, bi = c;
+    }
+  }
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (arg_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+  }
+  if (lane == 0) warp_v[warp] = bv, warp_i[warp] = bi;
+  __syncthreads();
+  if (warp == 0) {
+    const int warps = blockDim.x >> 5;
+    bv = lane < warps ? warp_v[lane] : -INFINITY;
+    bi = lane < warps ? warp_i[lane] : kArgmaxNone;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+      if (arg_better(ov, oi, bv, bi)) bv = ov, bi = oi;
+    }
+    if (lane == 0) {
+      out[sample] = bi == kArgmaxNone ? 0 : bi;
+      valid[sample] = isfinite(bv) ? 1 : 0;
+    }
+  }
+}
+
+template <typename T>
+cudaError_t launch_argmax(const T* x, const int32_t* row_index, int32_t* out, uint8_t* valid,
+                          int rows, int vocab, int samples, cudaStream_t stream) {
+  constexpr int kVec = 16 / sizeof(T);
+  const bool vec = vocab % kVec == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0;
+  if (vec) {
+    ArgmaxKernel<T, kVec><<<samples, kArgmaxThreads, 0, stream>>>(x, row_index, out, valid, rows, vocab);
+  } else {
+    ArgmaxKernel<T, 1><<<samples, kArgmaxThreads, 0, stream>>>(x, row_index, out, valid, rows, vocab);
+  }
   return cudaGetLastError();
 }
 
@@ -618,6 +724,32 @@ int velos_quantize_fp8(const void* src, void* packed_out, void* scale_out, int m
     case 2:
       return static_cast<int>(launch_quantize_fp8<nv_bfloat16>(
           static_cast<const nv_bfloat16*>(src), packed, scales, m, k, block_rows, block_cols, scale_layout, s));
+    default:
+      return -3;
+  }
+}
+
+// Row argmax over the contiguous `[rows, vocab]` matrix `x` of `dtype`
+// (0=f32,1=f16,2=bf16): for each of `samples` outputs, `row_index[i]` (or `i`
+// when `row_index` is null) names the row, `out[i]` is the lowest index of that
+// row's largest value (0 if nothing exceeds -inf) and `valid[i]` says that value
+// is finite. A row index outside `[0, rows)` writes 0 / invalid and reads nothing.
+// Returns a cudaError_t as int; -3 for an unsupported dtype.
+int velos_argmax(const void* x, const int32_t* row_index, int32_t* out, uint8_t* valid, int rows,
+                 int vocab, int samples, int dtype, void* stream) {
+  cudaStream_t s = static_cast<cudaStream_t>(stream);
+  if (samples <= 0 || vocab <= 0) return 0;
+  switch (dtype) {
+    case 0:
+      return static_cast<int>(launch_argmax<float>(static_cast<const float*>(x), row_index, out,
+                                                   valid, rows, vocab, samples, s));
+    case 1:
+      return static_cast<int>(launch_argmax<__half>(static_cast<const __half*>(x), row_index, out,
+                                                    valid, rows, vocab, samples, s));
+    case 2:
+      return static_cast<int>(launch_argmax<nv_bfloat16>(static_cast<const nv_bfloat16*>(x),
+                                                         row_index, out, valid, rows, vocab,
+                                                         samples, s));
     default:
       return -3;
   }

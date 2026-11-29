@@ -153,6 +153,7 @@ __global__ void gated_delta_decode_kernel(const E* __restrict__ q, const E* __re
                                           float* __restrict__ pool,
                                           const int* __restrict__ state_indices, int hv, int nq,
                                           int nk, int nv, int kd, int vd, int vblocks) {
+  pdl_wait();
   const int lane = threadIdx.x % kLanes;
   const int warp = threadIdx.x / kLanes;
 

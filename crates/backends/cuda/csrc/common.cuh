@@ -42,6 +42,18 @@ struct Conv<__nv_bfloat16> {
 /// lanes touch consecutive addresses.
 constexpr int kLanes = 32;
 
+/// Waits until the kernel this one follows through a programmatic dependency (a
+/// graph edge of that type) has completed and its writes are visible; does nothing
+/// when the kernel is launched the ordinary way. The first statement of every kernel
+/// that reads what an earlier kernel wrote.
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Once this kernel's inputs are in, let the kernel behind it start launching.
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
 /// Sums `v` across the warp's lanes, leaving the total in every lane.
 ///
 /// A butterfly (`xor` shuffle) rather than a tree into lane 0: callers here want

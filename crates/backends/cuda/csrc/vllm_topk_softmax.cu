@@ -323,6 +323,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
         int* source_rows, const int k, const int start_expert, const int end_expert, const bool renormalize,
         const float* bias, const double routed_scaling_factor, const bool* is_padding)
 {
+    pdl_wait(); // velos: programmatic dependent launch, see common.cuh
     static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
                       std::is_same_v<InputType, __half>,
                   "InputType must be float, __nv_bfloat16, or __half");

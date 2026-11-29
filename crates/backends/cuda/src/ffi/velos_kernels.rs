@@ -19,6 +19,18 @@ use hal_api::quant::ScaleLayout;
 use hal_api::tensor::DevicePtr;
 
 unsafe extern "C" {
+    fn velos_argmax(
+        x: *const c_void,
+        row_index: *const i32,
+        out: *mut i32,
+        valid: *mut u8,
+        rows: i32,
+        vocab: i32,
+        samples: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     fn velos_elementwise_add(
         a: *const c_void,
         b: *const c_void,
@@ -320,6 +332,38 @@ pub(crate) fn materialize(
             strides.as_ptr(),
             dims.len() as i32,
             n,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_ffi(op, dtype, status)
+}
+
+/// Enqueues the greedy row argmax over the `[rows, vocab]` matrix `input`: for
+/// each of `samples` outputs, the lowest index of the largest value of row
+/// `indices[i]` (row `i` without `indices`) into `out`, and whether that value is
+/// finite into `valid`. f32/f16/bf16 logits, read as they are.
+pub(crate) fn argmax(
+    op: &'static str,
+    (out, valid): (DevicePtr, DevicePtr),
+    input: DevicePtr,
+    indices: Option<DevicePtr>,
+    (rows, vocab, samples): (usize, usize, usize),
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_ffi(op, dtype, -3);
+    };
+    let status = unsafe {
+        velos_argmax(
+            addr(input) as *const c_void,
+            indices.map_or(core::ptr::null(), |t| addr(t) as *const i32),
+            addr(out) as *mut i32,
+            addr(valid) as *mut u8,
+            rows as i32,
+            vocab as i32,
+            samples as i32,
             code,
             stream as *mut c_void,
         )

@@ -31,6 +31,28 @@ impl SamplingOps for CudaKernels {
     ) -> Result<LaunchInfo> {
         transform(self, args, lc)
     }
+    fn argmax(&self, args: ArgmaxArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+        argmax(self, args, lc)
+    }
+}
+
+/// The greedy row argmax, `csrc/velos_kernels.cu`: our own kernel, not FlashInfer's.
+#[cfg(feature = "velos_kernels")]
+fn argmax(kernels: &CudaKernels, a: ArgmaxArgs<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+    const OP: &str = "argmax";
+    let dims = check::argmax(kernels.device, &a)?;
+    let stream = super::raw_stream(OP, lc)?;
+    let indices = a.indices.map(|t| t.ptr);
+    crate::ffi::velos_kernels::argmax(OP, (a.out.ptr, a.valid.ptr), a.input.ptr, indices, dims, a.input.desc.dtype, stream)?;
+    Ok(LaunchInfo::with_variant("velos_argmax"))
+}
+#[cfg(not(feature = "velos_kernels"))]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn argmax(_kernels: &CudaKernels, _a: ArgmaxArgs<'_>, _lc: &LaunchCtx<'_>) -> Result<LaunchInfo> {
+    Err(hal_api::KernelError::Unsupported {
+        op: "argmax",
+        backend: crate::BACKEND_NAME,
+    })
 }
 
 #[cfg(feature = "flashinfer")]
