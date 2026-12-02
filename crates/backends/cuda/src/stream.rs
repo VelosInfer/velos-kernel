@@ -14,9 +14,10 @@
 
 use std::any::Any;
 use std::ffi::{c_int, c_uint, c_void};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use cudarc::driver::{DriverError, sys};
+use cudarc::driver::{DriverError, result, sys};
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
 use hal_api::stream::{Event, Stream, StreamPriority};
@@ -240,6 +241,7 @@ pub(crate) struct CudaStreamHandle {
     device: DeviceId,
     priority: StreamPriority,
     raw: sys::CUstream,
+    max_pitch: OnceLock<std::result::Result<i32, DriverError>>,
     /// Keeps whatever the stream was carved out of alive: the primary context
     /// for a whole-device stream, the green context for a partitioned one —
     /// destroying either while its streams still exist is undefined. Opaque on
@@ -264,6 +266,7 @@ impl CudaStreamHandle {
             device,
             priority,
             raw,
+            max_pitch: OnceLock::new(),
             _owner: owner,
         }
     }
@@ -420,6 +423,41 @@ impl Stream for CudaStreamHandle {
         }
         check("stream.copy_d2d", unsafe {
             sys::cuMemcpyDtoDAsync_v2(addr(dst), addr(src), len, self.raw)
+        })
+    }
+
+    fn memset_d8(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        check("stream.memset_d8", unsafe {
+            sys::cuMemsetD8Async(addr(dst), value, len, self.raw)
+        })
+    }
+
+    fn memset_d8_2d(&self, dst: DevicePtr, pitch: usize, value: u8, width: usize, height: usize) -> Result<()> {
+        const OP: &str = "stream.memset_d8_2d";
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if width > pitch {
+            return Err(KernelError::InvalidArgument { op: OP, detail: "width exceeds pitch".into() });
+        }
+        let max_pitch = (*self.max_pitch.get_or_init(|| {
+            let dev = result::device::get(self.device.index as i32)?;
+            unsafe { result::device::get_attribute(dev, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_PITCH) }
+        })).map_err(|e| map_driver(OP, e))?;
+        // A large VMM reservation can space adjacent layers farther apart
+        // than the device supports for a single pitched operation.
+        if pitch > max_pitch as usize {
+            for row in 0..height {
+                let target = DevicePtr { byte_offset: dst.byte_offset + row * pitch, ..dst };
+                self.memset_d8(target, value, width)?;
+            }
+            return Ok(());
+        }
+        check(OP, unsafe {
+            sys::cuMemsetD2D8Async(addr(dst), pitch, value, width, height, self.raw)
         })
     }
 

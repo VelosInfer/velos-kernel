@@ -94,6 +94,29 @@ impl Stream for CpuStream {
     fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
         copy(dst, src, len)
     }
+    fn memset_d8(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()> {
+        if len != 0 {
+            // SAFETY: the caller supplies a writable range in CPU device memory.
+            unsafe { std::ptr::write_bytes((dst.base + dst.byte_offset as u64) as *mut u8, value, len) };
+        }
+        Ok(())
+    }
+    fn memset_d8_2d(&self, dst: DevicePtr, pitch: usize, value: u8, width: usize, height: usize) -> Result<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if width > pitch {
+            return Err(KernelError::InvalidArgument {
+                op: "stream.memset_d8_2d", detail: "width exceeds pitch".into(),
+            });
+        }
+        for row in 0..height {
+            let mut target = dst;
+            target.byte_offset += row * pitch;
+            self.memset_d8(target, value, width)?;
+        }
+        Ok(())
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }

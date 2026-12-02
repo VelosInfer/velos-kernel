@@ -128,6 +128,20 @@ pub trait Stream: Send + Sync {
     /// engine snapshot a buffer that is about to be overwritten in place
     /// (a rolling KV ring) without a round trip through the host.
     fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()>;
+
+    /// Enqueues an asynchronous byte fill over a device range.
+    ///
+    /// The operation is stream ordered like the copy methods. `dst` must
+    /// address at least `len` bytes on this stream's device.
+    fn memset_d8(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()>;
+
+    /// Enqueues an asynchronous two-dimensional byte fill.
+    ///
+    /// `width` bytes are filled in each of `height` rows, with `pitch` bytes
+    /// between row starts. For a nonempty rectangle, `pitch >= width`.
+    /// Each row must address writable device memory. Gaps may be unmapped.
+    /// An empty rectangle enqueues no work.
+    fn memset_d8_2d(&self, dst: DevicePtr, pitch: usize, value: u8, width: usize, height: usize) -> Result<()>;
     /// Escape hatch for backend-specific downcasting, e.g. to hand a raw
     /// `cudaStream_t` to a vendor library the kernel layer does not wrap.
     fn as_any(&self) -> &dyn Any;
