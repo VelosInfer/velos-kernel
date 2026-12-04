@@ -134,6 +134,7 @@ gdn_chunk_prep_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
                       float* __restrict__ u_out, bf16* __restrict__ a_out,
                       float* __restrict__ cum_out, const int* __restrict__ cu_seqlens, int hv,
                       int nq, int nk, int nv) {
+  pdl_wait();
   extern __shared__ __align__(128) unsigned char smem[];
   bf16* const Ks = reinterpret_cast<bf16*>(smem + kPrepOffKs);
   bf16* const Qs = reinterpret_cast<bf16*>(smem + kPrepOffQs);

@@ -100,6 +100,7 @@ __global__ void permute_kernel(const int* __restrict__ ids, const int* __restric
                                int* __restrict__ row_tokens, int* __restrict__ row_experts,
                                int* __restrict__ slot_rows, int slots, int k, int experts,
                                int align, int rows) {
+  pdl_wait();
   extern __shared__ int smem[];
   const int warps = blockDim.x / kLanes;
   int* cur = smem;                     // [warps][experts]
@@ -201,6 +202,7 @@ __global__ void permute_count_kernel(const int* __restrict__ ids, const int* __r
                                      int* __restrict__ hist, int* __restrict__ row_tokens,
                                      int* __restrict__ row_experts, int slots, int k, int experts,
                                      int rows, int chunk) {
+  pdl_wait();
   extern __shared__ int mine[];  // [experts]
   const int tid = threadIdx.x;
   for (int e = tid; e < experts; e += blockDim.x) mine[e] = 0;
@@ -222,6 +224,7 @@ __global__ void permute_count_kernel(const int* __restrict__ ids, const int* __r
 // `e` goes.
 __global__ void permute_scan_kernel(int* __restrict__ hist, int* __restrict__ offsets, int blocks,
                                     int experts, int align) {
+  pdl_wait();
   extern __shared__ int smem[];
   int* base = smem;             // [experts]: totals, then segment starts
   int* part = base + experts;   // [kLanes] scan scratch
@@ -262,6 +265,7 @@ __global__ void permute_fill_kernel(const int* __restrict__ ids, const int* __re
                                     int* __restrict__ row_tokens, int* __restrict__ row_experts,
                                     int* __restrict__ slot_rows, int slots, int k, int experts,
                                     int chunk) {
+  pdl_wait();
   extern __shared__ int cur[];  // [warps][experts]
   const int warps = blockDim.x / kLanes;
   const int tid = threadIdx.x, lane = tid % kLanes, w = tid / kLanes;
@@ -405,6 +409,7 @@ constexpr int kGatherWarps = 8;  // rows per block
 template <typename V>
 __global__ void gather_kernel(const V* __restrict__ x, const int* __restrict__ row_tokens,
                               V* __restrict__ out, int rows, int tokens, int width) {
+  pdl_wait();
   const int r = blockIdx.x * kGatherWarps + threadIdx.x / kLanes;
   const int lane = threadIdx.x % kLanes;
   if (r >= rows) return;

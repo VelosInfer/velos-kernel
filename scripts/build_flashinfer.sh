@@ -6,7 +6,7 @@
 #   * artifact up to date -> skip entirely and reuse
 #
 # "Up to date" = the cached stamp matches (flashinfer commit, cutlass commit,
-# arch, cuda version, and a hash of the shim source itself). Bump the submodule,
+# arch, cuda version, and a hash of the shim and PDL-patched headers). Bump the submodule,
 # change arch, change CUDA, or edit the .cu shim and it recompiles; otherwise it
 # is a no-op. Hashing the shim matters because adding a symbol to it (e.g. the
 # norm/add wrappers alongside the attention one) changes neither submodule SHA,
@@ -51,6 +51,14 @@ if [ ! -d "$CUT_DIR/include/cutlass" ]; then
   git -C "$REPO_ROOT" submodule update --init third_party/cutlass
 fi
 
+# The Graph whitelist relies on these dependency waits. Apply the Velos patch
+# on a fresh submodule too, and keep unrelated local FlashInfer edits intact.
+PDL_PATCH="$REPO_ROOT/scripts/patches/flashinfer_pdl.patch"
+if ! git -C "$FI_DIR" apply --reverse --check "$PDL_PATCH" >/dev/null 2>&1; then
+  git -C "$FI_DIR" apply --check "$PDL_PATCH"
+  git -C "$FI_DIR" apply "$PDL_PATCH"
+fi
+
 # 1b. Locate a CCCL that provides cuda::fast_mod_div.
 #     FlashInfer v0.6.18's fastdiv.cuh wraps cuda::fast_mod_div (<cuda/cmath>),
 #     which ships in a CCCL newer than the one bundled with the CUDA 13.0
@@ -85,7 +93,13 @@ echo ">> using CCCL at $CCCL_ROOT"
 FI_SHA="$(git -C "$FI_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUT_SHA="$(git -C "$CUT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)"
-SRC_HASH="$(cat "$CSRC" "$CSRC_SM90" "$CRATE_DIR/csrc/launch_lock.h" | sha1sum | cut -c1-12)"
+PDL_HEADERS=(
+  "$FI_DIR/include/flashinfer/pos_enc.cuh"
+  "$FI_DIR/include/flashinfer/attention/prefill.cuh"
+  "$FI_DIR/include/flashinfer/attention/hopper/prefill_sm90.cuh"
+  "$FI_DIR/include/flashinfer/attention/cascade.cuh"
+)
+SRC_HASH="$(cat "$CSRC" "$CSRC_SM90" "$CRATE_DIR/csrc/launch_lock.h" "${PDL_HEADERS[@]}" | sha1sum | cut -c1-12)"
 WANT="flashinfer=$FI_SHA cutlass=$CUT_SHA arch=$ARCH cuda=$CUDA_VER src=$SRC_HASH"
 
 # 3. Skip if the cached artifact already matches.
@@ -100,6 +114,11 @@ echo ">> building flashinfer FFI wrapper"
 echo "   $WANT"
 mkdir -p "$OUT_DIR"
 
+# A failed rebuild must remove the archive whose kernels may lack the PDL waits.
+OBJ="$OUT_DIR/flashinfer_ffi.o"
+OBJ_SM90="$OUT_DIR/flashinfer_sm90_ffi.o"
+trap 'rm -f "$LIB" "$STAMP" "$OBJ" "$OBJ_SM90"' ERR
+
 # 4. Compile the wrapper against FlashInfer's (header-only) kernel templates.
 #    Only the instantiations our wrapper names are compiled, so this is far
 #    smaller than a full FlashInfer AOT build.
@@ -112,7 +131,6 @@ INCLUDES=(
   -I "$CUT_DIR/tools/util/include"
 )
 
-OBJ="$OUT_DIR/flashinfer_ffi.o"
 nvcc -std=c++17 -O3 \
   -gencode "arch=compute_${SM},code=sm_${SM}" \
   --expt-relaxed-constexpr --expt-extended-lambda \
@@ -121,7 +139,6 @@ nvcc -std=c++17 -O3 \
   -c "$CSRC" -o "$OBJ"
 
 # The Hopper unit needs the arch-specific sm_90a target (WGMMA / TMA).
-OBJ_SM90="$OUT_DIR/flashinfer_sm90_ffi.o"
 nvcc -std=c++17 -O3 \
   -gencode "arch=compute_${SM}a,code=sm_${SM}a" \
   --expt-relaxed-constexpr --expt-extended-lambda \

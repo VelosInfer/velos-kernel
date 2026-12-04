@@ -85,6 +85,7 @@ __global__ void gdn_gating_kernel(const E* __restrict__ a, const E* __restrict__
                                   const float* __restrict__ a_log,
                                   const float* __restrict__ dt_bias, float* g, float* beta,
                                   int64_t total, int hv, int64_t a_stride, int64_t b_stride) {
+  pdl_wait();
   const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= total) return;
   const int h = (int)(i % hv);

@@ -87,6 +87,7 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
                      const float* __restrict__ cum_scr, const int* __restrict__ cu_seqlens,
                      const int* __restrict__ state_indices, int hv, int nq, int nk,
                      int use_initial_state) {
+  pdl_wait();
   extern __shared__ char smem_raw[];
   char* const smem = reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   bf16* const sO = reinterpret_cast<bf16*>(smem + kOffO);

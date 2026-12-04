@@ -1,0 +1,97 @@
+diff --git a/include/flashinfer/attention/cascade.cuh b/include/flashinfer/attention/cascade.cuh
+index 09f00f6..69107fe 100644
+--- a/include/flashinfer/attention/cascade.cuh
++++ b/include/flashinfer/attention/cascade.cuh
+@@ -369,6 +369,11 @@ __global__ void PersistentVariableLengthMergeStatesKernel(
+     DTypeIn* __restrict__ V, float* __restrict__ S, IdType* indptr, DTypeO* __restrict__ v_merged,
+     float* __restrict__ s_merged, uint32_t max_seq_len, uint32_t* __restrict__ seq_len_ptr,
+     uint32_t num_heads) {
++#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
++  // seq_len_ptr is device metadata and must be read after the dependency wait.
++  asm volatile("griddepcontrol.launch_dependents;");
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
+   uint32_t tx = threadIdx.x, ty = threadIdx.y;
+   uint32_t cta_id = blockIdx.x;
+   uint32_t num_ctas = gridDim.x;
+diff --git a/include/flashinfer/attention/hopper/prefill_sm90.cuh b/include/flashinfer/attention/hopper/prefill_sm90.cuh
+index f1e441a..7bc45e7 100644
+--- a/include/flashinfer/attention/hopper/prefill_sm90.cuh
++++ b/include/flashinfer/attention/hopper/prefill_sm90.cuh
+@@ -50,6 +50,11 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
+                              typename CollectiveEpilogue::Params const epilogue_params,
+                              CUTE_GRID_CONSTANT
+                              typename TileScheduler::Params const scheduler_params) {
++#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
++  // Protect scheduler and tensor reads when Velos uses programmatic Graph edges.
++  asm volatile("griddepcontrol.launch_dependents;");
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
+   using DTypeQ = typename Ktraits::DTypeQ;
+   using DTypeKV = typename Ktraits::DTypeKV;
+   using DTypeO = typename Ktraits::DTypeO;
+diff --git a/include/flashinfer/attention/prefill.cuh b/include/flashinfer/attention/prefill.cuh
+index 8e7f554..5c216c1 100644
+--- a/include/flashinfer/attention/prefill.cuh
++++ b/include/flashinfer/attention/prefill.cuh
+@@ -4122,6 +4122,12 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
+ template <typename KTraits, typename Params>
+ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithPagedKVCacheKernel(
+     const __grid_constant__ Params params) {
++#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
++  // The device body reads scheduler metadata before its existing Q/K/V wait.
++  // Velos converts incoming Graph edges, so protect those metadata reads too.
++  asm volatile("griddepcontrol.launch_dependents;");
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
+   extern __shared__ uint8_t smem[];
+   auto& smem_storage = reinterpret_cast<typename KTraits::SharedStoragePaged&>(smem);
+   BatchPrefillWithPagedKVCacheDevice<KTraits>(params, smem_storage);
+diff --git a/include/flashinfer/pos_enc.cuh b/include/flashinfer/pos_enc.cuh
+index 614a34a..e29d37e 100644
+--- a/include/flashinfer/pos_enc.cuh
++++ b/include/flashinfer/pos_enc.cuh
+@@ -582,6 +582,9 @@ __global__ void BatchQKApplyRotaryPosIdsHeadParallelismKernel(
+     size_t q_stride_h, size_t k_stride_n, size_t k_stride_h, size_t q_rope_stride_n,
+     size_t q_rope_stride_h, size_t k_rope_stride_n, size_t k_rope_stride_h, float smooth_a,
+     float smooth_b, float rope_rcp_scale, float rope_rcp_theta) {
++#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
++  asm volatile("griddepcontrol.launch_dependents;");
++#endif
+   // NOTE: q and q_rope may be the same ptr, so do k and k_rope
+   uint32_t bx = blockIdx.x, tx = threadIdx.x, ty = threadIdx.y;
+   uint32_t by = blockIdx.y;
+@@ -603,6 +606,11 @@ __global__ void BatchQKApplyRotaryPosIdsHeadParallelismKernel(
+     }
+   }
+
++#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
++  // Frequency calculation can overlap the producer; positions and Q/K need its writes.
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
++
+   vec_t<float, vec_size> cos, sin;
+
+   if (bx * bdy + ty < nnz) {
+@@ -653,6 +661,9 @@ __global__ void BatchQKApplyRotaryPosIdsKernel(
+     size_t q_stride_h, size_t k_stride_n, size_t k_stride_h, size_t q_rope_stride_n,
+     size_t q_rope_stride_h, size_t k_rope_stride_n, size_t k_rope_stride_h, float smooth_a,
+     float smooth_b, float rope_rcp_scale, float rope_rcp_theta) {
++#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
++  asm volatile("griddepcontrol.launch_dependents;");
++#endif
+   // NOTE: q and q_rope may be the same ptr, so do k and k_rope
+   uint32_t bx = blockIdx.x, tx = threadIdx.x, ty = threadIdx.y;
+   const uint32_t bdy = blockDim.y;
+@@ -673,6 +684,11 @@ __global__ void BatchQKApplyRotaryPosIdsKernel(
+     }
+   }
+
++#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
++  // Frequency calculation can overlap the producer; positions and Q/K need its writes.
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
++
+   vec_t<float, vec_size> cos, sin;
+
+   if (bx * bdy + ty < nnz) {

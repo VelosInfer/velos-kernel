@@ -140,6 +140,7 @@ template <int TPB, typename InputType>
 __launch_bounds__(TPB) __global__
     void moeSoftmax(const InputType* input, const bool* finished, float* output, const int num_cols)
 {
+    pdl_wait();
     using BlockReduce = cub::BlockReduce<float, TPB>;
     __shared__ typename BlockReduce::TempStorage tmpStorage;
 
@@ -216,7 +217,7 @@ __launch_bounds__(TPB) __global__ void moeTopK(
     const double routed_scaling_factor,
     const bool* is_padding)
 {
-
+    pdl_wait();
     using cub_kvp = cub::KeyValuePair<int, float>;
     using BlockReduce = cub::BlockReduce<cub_kvp, TPB>;
     __shared__ typename BlockReduce::TempStorage tmpStorage;

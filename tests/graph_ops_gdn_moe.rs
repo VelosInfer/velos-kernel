@@ -249,10 +249,9 @@ fn tight_offsets(ids: &[i32], experts: usize) -> Vec<i32> {
 /// `moe_permute` (with its activation gather), optionally followed by
 /// `moe_unpermute` over the gathered rows as stand-in expert outputs.
 #[cfg(feature = "velos_kernels")]
-fn permute_case(name: &str, with_unpermute: bool) {
+fn permute_case(name: &str, with_unpermute: bool, tokens: usize, layout: MoeLayout) {
     let Some(dev) = Dev::open(0) else { return };
-    let (tokens, k, experts, hidden) = (8usize, 8usize, 256usize, 512usize);
-    let layout = MoeLayout::TIGHT;
+    let (k, experts, hidden) = (8usize, 256usize, 512usize);
     let rows = layout.capacity(tokens * k, experts);
     let ids_host = route_ids(tokens * k, experts, 5);
 
@@ -317,13 +316,25 @@ fn permute_case(name: &str, with_unpermute: bool) {
 #[cfg(feature = "velos_kernels")]
 #[test]
 fn moe_permute() {
-    permute_case("moe_permute", false);
+    permute_case("moe_permute", false, 8, MoeLayout::TIGHT);
 }
 
 #[cfg(feature = "velos_kernels")]
 #[test]
 fn moe_permute_then_unpermute() {
-    permute_case("moe_permute_then_unpermute", true);
+    permute_case("moe_permute_then_unpermute", true, 8, MoeLayout::TIGHT);
+}
+
+#[cfg(feature = "velos_kernels")]
+#[test]
+fn moe_aligned_permute_then_unpermute() {
+    permute_case("moe_aligned_permute_then_unpermute", true, 32, MoeLayout { align: 16 });
+}
+
+#[cfg(feature = "velos_kernels")]
+#[test]
+fn moe_multiblock_permute_then_unpermute() {
+    permute_case("moe_multiblock_permute_then_unpermute", true, 513, MoeLayout::TIGHT);
 }
 
 /// CUTLASS bf16 grouped GEMM over tight expert offsets, a 64-row decode shape.

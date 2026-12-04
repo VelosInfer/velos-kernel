@@ -102,37 +102,71 @@ impl OwnedGraph {
 /// `griddepcontrol.wait` (`pdl_wait()` in the kernels' sources) before reading what
 /// the first wrote. That makes the edge safe only for kernels that wait, so
 /// [`WAITING`] names those, and only edges *into* them from another kernel node are
-/// converted. Off unless `VELOS_PDL` is set to something other than `0`.
+/// converted. Enabled by default on SM90 and newer; `VELOS_PDL=0` disables
+/// graph-edge conversion.
 mod pdl {
     use std::collections::HashMap;
     use std::ffi::{CStr, c_char};
 
     use super::*;
 
-    /// Substrings of the (mangled) names of kernels whose first statement is
-    /// `pdl_wait()`.
+    /// Substrings of the (mangled) names of kernels that wait before reading
+    /// predecessor outputs. Keep this list in sync with the native kernels and
+    /// the patched FlashInfer entry points.
     const WAITING: &[&str] = &[
         "AddVecKernel",
+        "AddScalarKernel",
         "SigmoidMulVecKernel",
+        "SigmoidMulScalarKernel",
         "SiluMulVecKernel",
+        "SiluMulScalarKernel",
         "MaterializeVecKernel",
+        "MaterializeKernel",
+        "CastKernel",
+        "EmbeddingGatherKernel",
+        "QuantizeFp8Kernel",
+        "ArgmaxKernel",
         "PagedKvAppendKernel",
+        "permute_kernel",
+        "permute_count_kernel",
+        "permute_scan_kernel",
+        "permute_fill_kernel",
         "permute_gather_small_kernel",
+        "gather_kernel",
         "unpermute_kernel",
         "group_gemm_args_kernel",
         "group_gemm_args_compact_kernel",
         "l2_norm_kernel",
         "rms_norm_gated_kernel",
+        "gdn_gating_kernel",
         "causal_conv1d_kernel",
         "gated_delta_decode_kernel",
+        "gdn_chunk_prep_kernel",
+        "gdn_scan_sm90_kernel",
         "topkGating",
+        "moeSoftmax",
+        "moeTopK",
+        "BatchQKApplyRotaryPosIdsKernel",
+        "BatchQKApplyRotaryPosIdsHeadParallelismKernel",
+        "BatchPrefillWithPagedKVCacheKernel",
+        // Length prefix avoids matching FA2's SinglePrefillWithKVCacheKernel.
+        "24PrefillWithKVCacheKernel",
+        "PersistentVariableLengthMergeStatesKernel",
         // FlashInfer's norm kernel executes `griddepcontrol.wait` itself, launched
         // programmatically or not.
         "RMSNormKernel",
     ];
 
-    pub(super) fn enabled() -> bool {
-        std::env::var_os("VELOS_PDL").is_some_and(|v| v != "0")
+    pub(super) fn enabled(op: &'static str, ctx: &CudaContext) -> Result<bool> {
+        if std::env::var_os("VELOS_PDL").is_some_and(|v| v == "0") {
+            return Ok(false);
+        }
+        // The native waits compile to no-ops before Hopper, so those devices
+        // must retain ordinary completion dependencies.
+        let major = ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(|e| map_driver(op, e))?;
+        Ok(major >= 9)
     }
 
     /// The kernel's name, or `None` for a node that is not a kernel node.
@@ -256,7 +290,7 @@ impl GraphCapture for CudaGraphCapture {
         // stream) also leaves capture mode here and reports the cause.
         check(OP, unsafe { sys::cuStreamEndCapture(s.raw(), &mut raw) })?;
         let graph = OwnedGraph(raw);
-        if pdl::enabled() {
+        if pdl::enabled(OP, &self.ctx)? {
             let (edges, converted) = pdl::convert(OP, graph.0)?;
             eprintln!("[velos] PDL: {converted} of {edges} graph edges are programmatic");
         }

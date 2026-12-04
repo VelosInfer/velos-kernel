@@ -48,9 +48,9 @@ constexpr int kLanes = 32;
 /// that reads what an earlier kernel wrote.
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-  // Once this kernel's inputs are in, let the kernel behind it start launching.
+  // Let dependents launch their independent prologues while this grid waits.
   asm volatile("griddepcontrol.launch_dependents;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 

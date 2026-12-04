@@ -27,9 +27,9 @@ namespace {
 // here that reads what an earlier kernel wrote.
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-  // Once this kernel's inputs are in, let the kernel behind it start launching.
+  // Let dependents launch their independent prologues while this grid waits.
   asm volatile("griddepcontrol.launch_dependents;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 
@@ -65,6 +65,7 @@ __global__ void AddVecKernel(const Vec<T, N>* __restrict__ a, const Vec<T, N>* _
 template <typename T>
 __global__ void AddScalarKernel(const T* __restrict__ a, const T* __restrict__ b,
                                 T* __restrict__ out, size_t off, size_t n) {
+  pdl_wait();
   for (size_t i = off + blockIdx.x * blockDim.x + threadIdx.x; i < n;
        i += size_t(gridDim.x) * blockDim.x) {
     from_f32(to_f32(a[i]) + to_f32(b[i]), &out[i]);
@@ -113,6 +114,7 @@ __global__ void SigmoidMulVecKernel(const Vec<T, N>* __restrict__ gate,
 template <typename T>
 __global__ void SigmoidMulScalarKernel(const T* __restrict__ gate, const T* __restrict__ x,
                                        T* __restrict__ out, size_t off, size_t n) {
+  pdl_wait();
   for (size_t i = off + blockIdx.x * blockDim.x + threadIdx.x; i < n;
        i += size_t(gridDim.x) * blockDim.x) {
     float g = to_f32(gate[i]);
@@ -166,6 +168,7 @@ __global__ void SiluMulVecKernel(const T* __restrict__ x, T* __restrict__ out, s
 template <typename T>
 __global__ void SiluMulScalarKernel(const T* __restrict__ x, T* __restrict__ out, size_t rows,
                                     size_t d) {
+  pdl_wait();
   const size_t n = rows * d;
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
        i += size_t(gridDim.x) * blockDim.x) {
@@ -208,6 +211,7 @@ struct MaterializeParams {
 template <typename T>
 __global__ void MaterializeKernel(const T* __restrict__ src, T* __restrict__ out,
                                   MaterializeParams p, size_t n) {
+  pdl_wait();
   for (size_t o = blockIdx.x * blockDim.x + threadIdx.x; o < n;
        o += size_t(gridDim.x) * blockDim.x) {
     size_t rem = o;
@@ -279,6 +283,7 @@ cudaError_t launch_materialize(const T* src, T* out, const MaterializeParams& p,
 // exact, narrowing rounds to nearest even (the `from_f32` conversions).
 template <typename S, typename D>
 __global__ void CastKernel(const S* __restrict__ src, D* __restrict__ out, size_t n) {
+  pdl_wait();
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
        i += size_t(gridDim.x) * blockDim.x) {
     from_f32(to_f32(src[i]), &out[i]);
@@ -307,6 +312,7 @@ template <typename Vec>
 __global__ void EmbeddingGatherKernel(const Vec* __restrict__ table, const int32_t* __restrict__ ids,
                                       Vec* __restrict__ out, int64_t rows, int64_t row_vecs,
                                       int64_t vocab_start) {
+  pdl_wait();
   const int64_t t = blockIdx.x;
   const int64_t id = static_cast<int64_t>(ids[t]) - vocab_start;
   const bool valid = id >= 0 && id < rows;
@@ -382,6 +388,7 @@ template <typename T>
 __global__ void QuantizeFp8Kernel(const T* __restrict__ src, __nv_fp8_storage_t* __restrict__ packed,
                                   float* __restrict__ scales, int m, int k, int rows, int cols,
                                   int kblocks, int scale_layout, int aligned_nblocks, size_t ntiles) {
+  pdl_wait();
   for (size_t tile = blockIdx.x * blockDim.x + threadIdx.x; tile < ntiles;
        tile += size_t(gridDim.x) * blockDim.x) {
     int br = static_cast<int>(tile / static_cast<size_t>(kblocks));
@@ -456,6 +463,7 @@ template <typename T, int N>
 __global__ void __launch_bounds__(kArgmaxThreads)
     ArgmaxKernel(const T* __restrict__ x, const int32_t* __restrict__ row_index,
                  int32_t* __restrict__ out, uint8_t* __restrict__ valid, int rows, int vocab) {
+  pdl_wait();
   __shared__ float warp_v[kArgmaxThreads / 32];
   __shared__ int warp_i[kArgmaxThreads / 32];
   const int sample = blockIdx.x;

@@ -207,6 +207,55 @@ fn cast_and_materialize_are_capturable() {
     expect_capturable("cast + materialize", check_capturable(&d, "cast+materialize", &outs, &body, Some(&change)));
 }
 
+/// Ragged shapes select scalar tails and strided repacking. Every downstream
+/// operator consumes a GPU-written intermediate, exercising programmatic edges.
+#[cfg(feature = "velos_kernels")]
+#[test]
+fn ragged_operator_chain_matches_eager() {
+    use hal_api::ops::sampling::ArgmaxArgs;
+
+    let Some(d) = dev0() else { return };
+    let (rows, cols, width) = (129usize, 257usize, 33usize);
+    let input = d.upload_f32(&data(rows * cols * 2, 101));
+    let wide = d.device_buf(rows * cols * 2 * BF16);
+    let silu = d.device_buf(rows * cols * BF16);
+    let added = d.device_buf(rows * cols * BF16);
+    let gated = d.device_buf(rows * cols * BF16);
+    let casted = d.device_buf(rows * cols * 4);
+    let packed = d.device_buf(rows * cols * 4);
+    let ids = d.device_buf(cols * 4);
+    let valid = d.device_buf(cols);
+    let table = d.upload_f32(&data(rows * width, 102));
+    let embedded = d.device_buf(cols * width * 4);
+    let mut strides = [0isize; hal_api::shape::MAX_RANK];
+    strides[..2].copy_from_slice(&[1, cols as isize]);
+    let mut transposed = d.tref(casted, DType::F32, &[cols, rows]);
+    transposed.desc.layout = Layout::Strided(Strides { rank: 2, strides });
+
+    let body = |e: &hal_api::Executor| {
+        e.cast(d.tmut(wide, DType::Bf16, &[rows, cols * 2]), d.tref(input, DType::F32, &[rows, cols * 2]))?;
+        e.silu_and_mul(d.tmut(silu, DType::Bf16, &[rows, cols]), d.tref(wide, DType::Bf16, &[rows, cols * 2]))?;
+        e.add(d.tmut(added, DType::Bf16, &[rows, cols]), d.tref(silu, DType::Bf16, &[rows, cols]), d.tref(silu, DType::Bf16, &[rows, cols]))?;
+        e.sigmoid_and_mul(d.tmut(gated, DType::Bf16, &[rows, cols]), d.tref(added, DType::Bf16, &[rows, cols]), d.tref(silu, DType::Bf16, &[rows, cols]))?;
+        e.cast(d.tmut(casted, DType::F32, &[rows, cols]), d.tref(gated, DType::Bf16, &[rows, cols]))?;
+        e.materialize(d.tmut(packed, DType::F32, &[cols, rows]), transposed)?;
+        e.argmax(ArgmaxArgs {
+            out: d.tmut(ids, DType::I32, &[cols]),
+            valid: d.tmut(valid, DType::Bool, &[cols]),
+            input: d.tref(packed, DType::F32, &[cols, rows]),
+            indices: None,
+        })?;
+        e.embedding(d.tmut(embedded, DType::F32, &[cols, width]), d.tref(table, DType::F32, &[rows, width]), d.tref(ids, DType::I32, &[cols]), 0)?;
+        Ok(())
+    };
+    let change = |d: &Dev| {
+        let bytes = data(rows * cols * 2, 103).iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        d.write(input, &bytes);
+    };
+    let outputs = [(packed, rows * cols * 4), (ids, cols * 4), (valid, cols), (embedded, cols * width * 4)];
+    expect_capturable("ragged operator chain", check_capturable(&d, "ragged chain", &outputs, &body, Some(&change)));
+}
+
 #[cfg(feature = "velos_kernels")]
 #[test]
 fn quantize_fp8_activation_is_capturable() {
