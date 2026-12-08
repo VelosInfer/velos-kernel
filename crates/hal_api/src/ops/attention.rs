@@ -87,8 +87,9 @@ pub enum KvLayout {
 /// bucket size must be real requests as far as the scheduler is concerned (a
 /// page table pointing at a scratch page), since the plan counts them.
 ///
-/// The cost is that split-KV is always planned for, which adds a merge step and
-/// sizes the float workspace for the worst case.
+/// A backend may select its kernel family from the fixed shape. FA2 plans
+/// reserve split-KV scratch and a merge step. Hopper plans use fixed-capacity
+/// persistent work lists without split-KV scratch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagedGraphMode {
     /// Every request has exactly this many query rows in every plan replayed

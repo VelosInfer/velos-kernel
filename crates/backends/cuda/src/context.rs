@@ -295,13 +295,14 @@ impl CudaCtx {
         // Read before `props` is moved into `Self`; native GDN grid sizing uses
         // the cached SM count.
         let compute_units = props.compute_units;
+        let hopper_graph = props.arch == "sm90";
 
         Ok(Self {
             device,
             caps: capabilities(vmem.is_some(), partitioning.is_some(), true),
             props,
             allocator: CudaAllocator::new(device, ctx.clone()),
-            kernels: CudaKernels::new(device, ctx.clone(), compute_units),
+            kernels: CudaKernels::new(device, ctx.clone(), compute_units, hopper_graph),
             default_stream,
             priorities,
             vmem,

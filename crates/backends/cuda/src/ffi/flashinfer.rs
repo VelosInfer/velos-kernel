@@ -57,12 +57,28 @@ fn hopper_cut(qo_indptr_host: &[i32], batch: usize, have_kv_tails: bool) -> usiz
 
 /// First request of the Hopper group for `shape`'s batch.
 ///
-/// A graph-stable plan never uses the Hopper kernel: whether a batch splits
-/// between the two kernels depends on its request lengths, and a captured launch
-/// cannot change which kernels it runs.
-fn split_point(shape: &PagedPrefillShape, qo_indptr_host: &[i32], have_kv_tails: bool) -> usize {
+/// Large single-request buckets include a second request for padding. Their
+/// whole batch uses Hopper, including the padding, so kernel selection depends
+/// only on the capture's fixed shape. Uniform and short graph shapes use FA2.
+fn hopper_graph(shape: &PagedPrefillShape, supported: bool) -> bool {
+    supported
+        && shape.graph.is_some_and(|mode| mode.uniform_q_len == 0)
+        && shape.batch_size == 2
+        && shape.total_qo_rows > 2 * HOPPER_MIN_QO_LEN as u32
+}
+
+fn split_point(
+    shape: &PagedPrefillShape,
+    qo_indptr_host: &[i32],
+    have_kv_tails: bool,
+    supported: bool,
+) -> usize {
     let batch = shape.batch_size as usize;
-    if shape.graph.is_some() { batch } else { hopper_cut(qo_indptr_host, batch, have_kv_tails) }
+    if shape.graph.is_some() {
+        if hopper_graph(shape, supported) { 0 } else { batch }
+    } else {
+        hopper_cut(qo_indptr_host, batch, have_kv_tails)
+    }
 }
 
 /// The FA2 scheduler's `(enable_cuda_graph, uniform_q_len)` for `shape`.
@@ -108,7 +124,33 @@ unsafe extern "C" {
         out_int_ws_bytes: *mut usize,
     ) -> i32;
 
+    fn flashinfer_sm90_graph_workspace_size(
+        total_num_rows: u32,
+        batch_size: u32,
+        num_qo_heads: u32,
+        head_dim: u32,
+        out_int_ws_bytes: *mut usize,
+    ) -> i32;
+
     fn flashinfer_sm90_plan(
+        int_ws: *mut c_void,
+        pinned_int_ws: *mut c_void,
+        int_ws_bytes: usize,
+        qo_indptr_h: *const i32,
+        kv_page_indptr_h: *const i32,
+        kv_len_h: *const i32,
+        total_num_rows: u32,
+        batch_size: u32,
+        num_qo_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        page_size: u32,
+        causal: i32,
+        stream: *mut c_void,
+        plan_info_out: *mut i64,
+    ) -> i32;
+
+    fn flashinfer_sm90_graph_plan(
         int_ws: *mut c_void,
         pinned_int_ws: *mut c_void,
         int_ws_bytes: usize,
@@ -241,6 +283,10 @@ fn check_ffi(op: &'static str, status: i32) -> Result<()> {
             op,
             detail: "num_qo_heads must be a positive multiple of num_kv_heads".into(),
         }),
+        -3 => Err(KernelError::InvalidArgument {
+            op,
+            detail: "invalid Hopper graph shape, metadata or workspace".into(),
+        }),
         -4 => Err(KernelError::UnsupportedConfig {
             op,
             detail: "the Hopper prefill kernel needs K and V caches with the same page and row strides".into(),
@@ -322,14 +368,24 @@ fn share_sizes(
     }
     if cut < batch {
         let status = unsafe {
-            flashinfer_sm90_workspace_size(
-                qo_indptr_host[cut..].as_ptr(),
-                (batch - cut) as u32,
-                (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32,
-                shape.num_qo_heads,
-                shape.head_dim,
-                &mut hopper_int,
-            )
+            if shape.graph.is_some() {
+                flashinfer_sm90_graph_workspace_size(
+                    shape.total_qo_rows,
+                    shape.batch_size,
+                    shape.num_qo_heads,
+                    shape.head_dim,
+                    &mut hopper_int,
+                )
+            } else {
+                flashinfer_sm90_workspace_size(
+                    qo_indptr_host[cut..].as_ptr(),
+                    (batch - cut) as u32,
+                    (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32,
+                    shape.num_qo_heads,
+                    shape.head_dim,
+                    &mut hopper_int,
+                )
+            }
         };
         check_ffi(op, status)?;
     }
@@ -345,10 +401,17 @@ pub(crate) fn workspace_size(
     qo_indptr_host: &[i32],
     kv_page_indptr_host: &[i32],
     have_kv_tails: bool,
+    hopper_supported: bool,
 ) -> Result<PagedAttnWorkspaceSizes> {
     check_indptr(op, "qo_indptr_host", qo_indptr_host, shape.batch_size)?;
     check_indptr(op, "kv_page_indptr_host", kv_page_indptr_host, shape.batch_size)?;
-    let cut = split_point(shape, qo_indptr_host, have_kv_tails);
+    if hopper_graph(shape, hopper_supported) && !have_kv_tails {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: "Hopper graph planning requires batch_size host KV tail lengths".into(),
+        });
+    }
+    let cut = split_point(shape, qo_indptr_host, have_kv_tails, hopper_supported);
     let (fa2_int, fa2_float, hopper_int) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
     let int_ws = fa2_int.next_multiple_of(REGION_ALIGN) + hopper_int;
     Ok(PagedAttnWorkspaceSizes {
@@ -411,7 +474,7 @@ pub(crate) fn workspace_bound(op: &'static str, l: &PagedPrefillLimits) -> Resul
     let (int, _, _) = share_sizes(op, &shape(rows, batch), &qo, &kvp, batch as usize)?;
     fa2_int = fa2_int.max(int);
     let mut hopper_int = 0usize;
-    check_ffi(op, unsafe { flashinfer_sm90_workspace_size(qo.as_ptr(), batch, rows, l.num_qo_heads, l.head_dim, &mut hopper_int) })?;
+    check_ffi(op, unsafe { flashinfer_sm90_graph_workspace_size(rows, batch, l.num_qo_heads, l.head_dim, &mut hopper_int) })?;
     let int_ws = fa2_int.next_multiple_of(REGION_ALIGN) + hopper_int + INT_BOUND_SLACK;
     Ok(PagedAttnWorkspaceSizes { device_int_bytes: int_ws, device_float_bytes: float, host_int_bytes: int_ws })
 }
@@ -426,10 +489,11 @@ pub(crate) fn plan(
     kv_last_page_len_host: &[i32],
     ws: PagedAttnWorkspace<'_>,
     stream: sys::CUstream,
+    hopper_supported: bool,
 ) -> Result<CudaPrefillPlan> {
     let batch = shape.batch_size as usize;
     let have_kv_tails = kv_last_page_len_host.len() == batch;
-    let sizes = workspace_size(op, shape, qo_indptr_host, kv_page_indptr_host, have_kv_tails)?;
+    let sizes = workspace_size(op, shape, qo_indptr_host, kv_page_indptr_host, have_kv_tails, hopper_supported)?;
     require_ws(op, ws.device_int.size, sizes.device_int_bytes)?;
     require_ws(op, ws.device_float.size, sizes.device_float_bytes)?;
     require_ws(op, ws.host_int.size, sizes.host_int_bytes)?;
@@ -444,7 +508,7 @@ pub(crate) fn plan(
         batch_size: shape.batch_size,
         num_pages,
     };
-    let cut = split_point(shape, qo_indptr_host, have_kv_tails);
+    let cut = split_point(shape, qo_indptr_host, have_kv_tails, hopper_supported);
     let (graph, uniform_q_len) = graph_args(shape);
     let (fa2_int, _, _) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
     let hopper_offset = fa2_int.next_multiple_of(REGION_ALIGN);
@@ -487,15 +551,21 @@ pub(crate) fn plan(
             })
             .collect();
         let mut plan_info = [0i64; PLAN_INFO_LEN];
+        let planner = if shape.graph.is_some() { flashinfer_sm90_graph_plan } else { flashinfer_sm90_plan };
+        let rows = if shape.graph.is_some() {
+            shape.total_qo_rows
+        } else {
+            (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32
+        };
         let status = unsafe {
-            flashinfer_sm90_plan(
+            planner(
                 (addr(ws.device_int.ptr) + hopper_offset as u64) as *mut c_void,
                 (addr(ws.host_int.ptr) + hopper_offset as u64) as *mut c_void,
                 ws.device_int.size - hopper_offset,
                 qo_indptr_host[cut..].as_ptr(),
                 kv_page_indptr_host[cut..].as_ptr(),
                 kv_len.as_ptr(),
-                (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32,
+                rows,
                 (batch - cut) as u32,
                 shape.num_qo_heads,
                 shape.num_kv_heads,
@@ -594,6 +664,41 @@ pub(crate) fn run(
         check_ffi(op, status)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod graph_selection_tests {
+    use super::*;
+
+    fn shape(rows: u32, uniform_q_len: u32) -> PagedPrefillShape {
+        PagedPrefillShape {
+            total_qo_rows: rows,
+            batch_size: 2,
+            num_qo_heads: 4,
+            num_kv_heads: 1,
+            head_dim: 256,
+            page_size: 16,
+            causal: true,
+            graph: Some(PagedGraphMode { uniform_q_len }),
+        }
+    }
+
+    #[test]
+    fn graph_family_is_fixed_across_query_and_padding_lengths() {
+        let batch = shape(257, 0);
+        for queries in [[0, 256, 257], [0, 129, 257], [0, 255, 257]] {
+            assert_eq!(split_point(&batch, &queries, true, true), 0);
+            assert_eq!(split_point(&batch, &queries, true, false), 2);
+        }
+        assert_eq!(split_point(&shape(129, 0), &[0, 128, 129], true, true), 2);
+        assert_eq!(split_point(&shape(2, 1), &[0, 1, 2], true, true), 2);
+    }
+
+    #[test]
+    fn hopper_graph_requires_host_kv_tail_metadata() {
+        let result = workspace_size("test", &shape(257, 0), &[0, 256, 257], &[0, 32, 33], false, true);
+        assert!(matches!(result, Err(KernelError::InvalidArgument { .. })));
+    }
 }
 
 

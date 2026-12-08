@@ -338,6 +338,9 @@ pub(crate) struct CudaKernels {
     /// SM count captured at context creation for native GDN grid sizing.
     #[allow(dead_code)]
     pub(crate) compute_units: u32,
+    /// The shipped Hopper attention kernel uses the architecture-specific SM90a target.
+    #[allow(dead_code)]
+    pub(crate) hopper_graph: bool,
 }
 
 impl CudaKernels {
@@ -346,14 +349,15 @@ impl CudaKernels {
         device: DeviceId,
         ctx: std::sync::Arc<cudarc::driver::CudaContext>,
         compute_units: u32,
+        hopper_graph: bool,
     ) -> Self {
-        Self { device, cublas: crate::ffi::cublas::Cublas::new(ctx), compute_units }
+        Self { device, cublas: crate::ffi::cublas::Cublas::new(ctx), compute_units, hopper_graph }
     }
 
     #[cfg(not(feature = "cuda"))]
     #[expect(dead_code, reason = "called by CudaCtx only under the `cuda` feature")]
     pub(crate) fn new(device: DeviceId) -> Self {
-        Self { device, compute_units: 0 }
+        Self { device, compute_units: 0, hopper_graph: false }
     }
 }
 

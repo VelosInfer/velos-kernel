@@ -37,6 +37,7 @@ impl AttentionOps for CudaKernels {
                 ragged.qo_indptr_host,
                 ragged.kv_page_indptr_host,
                 ragged.kv_last_page_len_host.len() == shape.batch_size as usize,
+                self.hopper_graph,
             )
         }
         #[cfg(not(feature = "flashinfer"))]
@@ -84,6 +85,7 @@ impl AttentionOps for CudaKernels {
                 ragged.kv_last_page_len_host,
                 ws,
                 stream,
+                self.hopper_graph,
             )?;
             Ok((Box::new(plan), LaunchInfo::default()))
         }
