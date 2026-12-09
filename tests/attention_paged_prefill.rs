@@ -206,7 +206,7 @@ fn execute(
     q: &[f32],
     k: &[f32],
     v: &[f32],
-) -> Result<Vec<f32>> {
+) -> Result<(Vec<f32>, Vec<f32>)> {
     let device = ctx.device();
     let total_rows = shape.total_qo_rows as usize;
     let num_pages = page_indices_host.len();
@@ -220,6 +220,9 @@ fn execute(
     let k_ptr = arena.upload_bf16(&*stream, k)?;
     let v_ptr = arena.upload_bf16(&*stream, v)?;
     let out_ptr = arena.device_bf16(out_elems)?;
+    let lse_elems = total_rows * sc.num_qo_heads;
+    let lse_bytes = lse_elems * size_of::<f32>();
+    let lse_ptr = arena.alloc(lse_bytes, MemoryKind::Device)?;
     let qo_indptr_ptr = arena.upload_i32(&*stream, qo_indptr_host)?;
     let page_indptr_ptr = arena.upload_i32(&*stream, page_indptr_host)?;
     let page_indices_ptr = arena.upload_i32(&*stream, page_indices_host)?;
@@ -263,7 +266,7 @@ fn execute(
         k_strides: kv_strides,
         v_strides: kv_strides,
         out: TensorMut { ptr: out_ptr, desc: desc(&[total_rows, sc.num_qo_heads, HEAD_DIM]), device, lifetime: PhantomData },
-        lse: None,
+        lse: Some(lse_ptr),
         sm_scale: 1.0f32 / (HEAD_DIM as f32).sqrt(),
     };
 
@@ -271,9 +274,13 @@ fn execute(
     exec.paged_prefill(shape, &ragged, &data, &prepared)?;
 
     let out_host = arena.pinned_bf16(out_elems)?;
+    let lse_host = arena.alloc(lse_bytes, MemoryKind::HostPinned)?;
     stream.copy_d2h(out_host, out_ptr, out_elems * size_of::<bf16>())?;
+    stream.copy_d2h(lse_host, lse_ptr, lse_bytes)?;
     stream.synchronize()?;
-    Ok(read_bf16(out_host, out_elems))
+    // SAFETY: lse_host is an aligned pinned allocation, and the copy has completed.
+    let lse = unsafe { std::slice::from_raw_parts(lse_host.base as *const f32, lse_elems) }.to_vec();
+    Ok((read_bf16(out_host, out_elems), lse))
 }
 
 /// Asserts `got` matches `want` within `tol` (absolute + relative), returning
@@ -351,7 +358,7 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
     let cpu = CpuBackend;
     let device = *cpu.devices()?.first().expect("cpu backend always has a device");
     let cpu_ctx = cpu.open(device)?;
-    let cpu_out = execute(
+    let (cpu_out, cpu_lse) = execute(
         &cpu_ctx, sc, &shape, &qo_indptr_host, &page_indptr_host, &page_indices_host,
         &last_page_len_host, &q, &k, &v,
     )?;
@@ -365,18 +372,23 @@ fn run_scenario(sc: &Scenario) -> Result<()> {
         let backend = CudaBackend;
         if let Some(&device) = backend.devices()?.first() {
             let cuda_ctx = backend.open(device)?;
-            let cuda_out = execute(
+            let (cuda_out, mut cuda_lse) = execute(
                 &cuda_ctx, sc, &shape, &qo_indptr_host, &page_indptr_host,
                 &page_indices_host, &last_page_len_host, &q, &k, &v,
             )?;
             let err = assert_close(&format!("cuda-vs-cpu:{}", sc.name), &cuda_out, &cpu_out, TOL);
+            // FlashInfer returns log base 2. The CPU backend returns natural logs.
+            for lse in &mut cuda_lse {
+                *lse *= std::f32::consts::LN_2;
+            }
+            assert_close(&format!("cuda-vs-cpu:{}:lse", sc.name), &cuda_lse, &cpu_lse, TOL);
             eprintln!("[cuda:{}] ok — matches cpu within {err:.2e}", sc.name);
         } else {
             eprintln!("[cuda:{}] no CUDA device visible — skipping", sc.name);
         }
     }
     #[cfg(not(feature = "flashinfer"))]
-    let _ = &cpu_out; // reference computed; nothing to compare against without CUDA
+    let _ = (&cpu_out, &cpu_lse);
     Ok(())
 }
 
@@ -481,17 +493,25 @@ fn short_then_long_splits_fa2_hopper() -> Result<()> {
     })
 }
 
-/// A long chunk ahead of a decode row, and a decode row between two long chunks,
-/// do not split: the whole batch stays on FA2.
+/// Short requests before and after a long chunk use their own FA2 plans.
 #[test]
-fn long_before_short_stays_on_fa2() -> Result<()> {
+fn short_around_long_splits_fa2_hopper_fa2() -> Result<()> {
     run_scenario(&Scenario {
-        name: "long_before_short_stays_on_fa2",
-        requests: &[Request { qo_len: 160, kv_len: 300 }, Request { qo_len: 1, kv_len: 50 }],
-        num_qo_heads: 16,
+        name: "short_around_long_splits_fa2_hopper_fa2",
+        requests: &[
+            Request { qo_len: 1, kv_len: 97 },
+            Request { qo_len: 256, kv_len: 271 },
+            Request { qo_len: 1, kv_len: 51 },
+        ],
+        num_qo_heads: 4,
         num_kv_heads: 2,
         causal: true,
-    })?;
+    })
+}
+
+/// Interleaved long groups still use one FA2 plan.
+#[test]
+fn short_between_long_stays_on_fa2() -> Result<()> {
     run_scenario(&Scenario {
         name: "short_between_long_stays_on_fa2",
         requests: &[

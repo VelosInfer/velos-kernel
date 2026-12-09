@@ -54,7 +54,7 @@ impl AttentionOps for CudaKernels {
         const OP: &str = "paged_prefill_workspace_bound";
         #[cfg(feature = "flashinfer")]
         {
-            crate::ffi::flashinfer::workspace_bound(OP, limits)
+            crate::ffi::flashinfer::workspace_bound(OP, limits, self.compute_units, self.hopper_graph)
         }
         #[cfg(not(feature = "flashinfer"))]
         {

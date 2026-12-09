@@ -12,6 +12,7 @@
 //! head grouping). Any positive value is a driver error.
 
 use core::ffi::c_void;
+use core::ops::Range;
 use core::ptr;
 
 use cudarc::driver::sys;
@@ -42,17 +43,14 @@ const HOPPER_MIN_QO_LEN: i32 = 128;
 /// Alignment of the Hopper scheduler's region inside the shared int workspace.
 const REGION_ALIGN: usize = 256;
 
-/// First request of the Hopper group. The batch is cut in two contiguous runs:
-/// requests `0..cut` go to FA2 (launched on the unchanged device `indptr` arrays,
-/// whose prefix is already relative to row 0) and `cut..batch` to Hopper (its
-/// schedule stores absolute row and page offsets, so it needs no rebasing). Only a
-/// batch of short requests followed by long ones splits (the order the scheduler
-/// produces when decodes were admitted first); any other mix stays whole on FA2.
-fn hopper_cut(qo_indptr_host: &[i32], batch: usize, have_kv_tails: bool) -> usize {
+/// The runner sorts requests by length, then can append a short padding request.
+/// Use Hopper for the contiguous long group between those short runs.
+fn hopper_range(qo_indptr_host: &[i32]) -> Option<Range<usize>> {
     let long = |w: &[i32]| w[1] - w[0] >= HOPPER_MIN_QO_LEN;
-    let lens = qo_indptr_host.windows(2).take(batch);
-    let Some(first) = lens.clone().position(long) else { return batch };
-    if have_kv_tails && lens.skip(first).all(long) { first } else { batch }
+    let mut lens = qo_indptr_host.windows(2);
+    let first = lens.clone().position(long)?;
+    let end = lens.rposition(long)? + 1;
+    qo_indptr_host[first..=end].windows(2).all(long).then_some(first..end)
 }
 
 /// First request of the Hopper group for `shape`'s batch.
@@ -67,18 +65,32 @@ fn hopper_graph(shape: &PagedPrefillShape, supported: bool) -> bool {
         && shape.total_qo_rows > 2 * HOPPER_MIN_QO_LEN as u32
 }
 
-fn split_point(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttentionFamily {
+    Fa2,
+    Hopper,
+}
+
+fn attention_groups(
     shape: &PagedPrefillShape,
     qo_indptr_host: &[i32],
     have_kv_tails: bool,
     supported: bool,
-) -> usize {
+) -> [(AttentionFamily, Range<usize>); 3] {
     let batch = shape.batch_size as usize;
-    if shape.graph.is_some() {
-        if hopper_graph(shape, supported) { 0 } else { batch }
+    let hopper = if shape.graph.is_some() {
+        hopper_graph(shape, supported).then_some(0..batch)
+    } else if supported && have_kv_tails {
+        hopper_range(qo_indptr_host)
     } else {
-        hopper_cut(qo_indptr_host, batch, have_kv_tails)
-    }
+        None
+    };
+    let hopper = hopper.unwrap_or(batch..batch);
+    [
+        (AttentionFamily::Fa2, 0..hopper.start),
+        (AttentionFamily::Hopper, hopper.clone()),
+        (AttentionFamily::Fa2, hopper.end..batch),
+    ]
 }
 
 /// The FA2 scheduler's `(enable_cuda_graph, uniform_q_len)` for `shape`.
@@ -86,12 +98,12 @@ fn graph_args(shape: &PagedPrefillShape) -> (i32, i64) {
     shape.graph.map_or((0, 0), |g| (1, i64::from(g.uniform_q_len)))
 }
 
-/// One family's share of a batch: the serialised plan of its `count` requests and
-/// where its region starts in the int workspace (the layouts of the two families
-/// differ, so each gets its own).
-#[derive(Clone, Copy)]
+/// A contiguous run of requests and its plan in the shared int workspace.
 struct SubPlan {
+    family: AttentionFamily,
     plan_info: [i64; PLAN_INFO_LEN],
+    first_request: usize,
+    first_row: usize,
     count: usize,
     int_offset: usize,
 }
@@ -250,8 +262,7 @@ unsafe extern "C" {
 /// shape they were built for, so the launch needs only device pointers and can
 /// cheaply reject a mismatched shape.
 pub(crate) struct CudaPrefillPlan {
-    fa2: Option<SubPlan>,
-    hopper: Option<SubPlan>,
+    parts: [Option<SubPlan>; 3],
     fingerprint: ShapeFingerprint,
 }
 
@@ -331,78 +342,55 @@ fn require_ws(op: &'static str, have: usize, need: usize) -> Result<()> {
     Ok(())
 }
 
-/// Int/float scratch the two shares of a batch need: FA2 for requests `0..cut`,
-/// Hopper for `cut..batch`. Returns `(fa2_int, fa2_float, hopper_int)` in bytes,
-/// a share that is empty needing none. Pure host computation.
-fn share_sizes(
+/// Sizes one FA2 plan without materializing its schedule.
+fn fa2_sizes(
     op: &'static str,
     shape: &PagedPrefillShape,
     qo_indptr_host: &[i32],
     kv_page_indptr_host: &[i32],
-    cut: usize,
-) -> Result<(usize, usize, usize)> {
-    let batch = shape.batch_size as usize;
+    rows: u32,
+) -> Result<(usize, usize)> {
     let (graph, uniform_q_len) = graph_args(shape);
-    let (mut fa2_int, mut fa2_float, mut hopper_int) = (0usize, 0usize, 0usize);
-    // An empty batch is sized (and planned) as FA2, as before the split existed.
-    if cut > 0 || batch == 0 {
-        let rows = if cut == batch { shape.total_qo_rows } else { qo_indptr_host[cut] as u32 };
-        let status = unsafe {
-            flashinfer_prefill_workspace_size(
-                qo_indptr_host.as_ptr(),
-                kv_page_indptr_host.as_ptr(),
-                rows,
-                cut as u32,
-                shape.num_qo_heads,
-                shape.num_kv_heads,
-                shape.head_dim,
-                shape.page_size,
-                ptr::null_mut(),
-                graph,
-                uniform_q_len,
-                &mut fa2_float,
-                &mut fa2_int,
-            )
-        };
-        check_ffi(op, status)?;
-    }
-    if cut < batch {
-        let status = unsafe {
-            if shape.graph.is_some() {
-                flashinfer_sm90_graph_workspace_size(
-                    shape.total_qo_rows,
-                    shape.batch_size,
-                    shape.num_qo_heads,
-                    shape.head_dim,
-                    &mut hopper_int,
-                )
-            } else {
-                flashinfer_sm90_workspace_size(
-                    qo_indptr_host[cut..].as_ptr(),
-                    (batch - cut) as u32,
-                    (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32,
-                    shape.num_qo_heads,
-                    shape.head_dim,
-                    &mut hopper_int,
-                )
-            }
-        };
-        check_ffi(op, status)?;
-    }
-    Ok((fa2_int, fa2_float, hopper_int))
+    let mut int_bytes = 0;
+    let mut float_bytes = 0;
+    check_ffi(op, unsafe {
+        flashinfer_prefill_workspace_size(
+            qo_indptr_host.as_ptr(),
+            kv_page_indptr_host.as_ptr(),
+            rows,
+            (qo_indptr_host.len() - 1) as u32,
+            shape.num_qo_heads,
+            shape.num_kv_heads,
+            shape.head_dim,
+            shape.page_size,
+            ptr::null_mut(),
+            graph,
+            uniform_q_len,
+            &mut float_bytes,
+            &mut int_bytes,
+        )
+    })?;
+    Ok((int_bytes, float_bytes))
 }
 
-/// Sizes the plan/run scratch. Pure host computation — passes a null stream, as
-/// the sizing path never enqueues. The int buffer holds the FA2 share's region
-/// first and the Hopper share's after it, at an aligned offset.
-pub(crate) fn workspace_size(
+struct PlanRegion {
+    family: AttentionFamily,
+    requests: Range<usize>,
+    rows: u32,
+    int_offset: usize,
+    int_bytes: usize,
+}
+
+/// Each schedule has separate device and pinned integer storage. The FA2 plans
+/// share float scratch because their launches and split-KV merges run in stream order.
+fn workspace_layout(
     op: &'static str,
     shape: &PagedPrefillShape,
     qo_indptr_host: &[i32],
     kv_page_indptr_host: &[i32],
     have_kv_tails: bool,
     hopper_supported: bool,
-) -> Result<PagedAttnWorkspaceSizes> {
+) -> Result<([Option<PlanRegion>; 3], PagedAttnWorkspaceSizes)> {
     check_indptr(op, "qo_indptr_host", qo_indptr_host, shape.batch_size)?;
     check_indptr(op, "kv_page_indptr_host", kv_page_indptr_host, shape.batch_size)?;
     if hopper_graph(shape, hopper_supported) && !have_kv_tails {
@@ -411,16 +399,65 @@ pub(crate) fn workspace_size(
             detail: "Hopper graph planning requires batch_size host KV tail lengths".into(),
         });
     }
-    let cut = split_point(shape, qo_indptr_host, have_kv_tails, hopper_supported);
-    let (fa2_int, fa2_float, hopper_int) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
-    let int_ws = fa2_int.next_multiple_of(REGION_ALIGN) + hopper_int;
-    Ok(PagedAttnWorkspaceSizes {
-        device_int_bytes: int_ws,
-        device_float_bytes: fa2_float,
-        // The pinned staging buffer mirrors the device int buffer 1:1 (`plan`
-        // copies one into the other).
-        host_int_bytes: int_ws,
-    })
+    let groups = attention_groups(shape, qo_indptr_host, have_kv_tails, hopper_supported);
+    let mut regions = [None, None, None];
+    let mut int_end = 0usize;
+    let mut float_bytes = 0;
+    for (region, (family, requests)) in regions.iter_mut().zip(groups) {
+        if requests.is_empty() {
+            continue;
+        }
+        let qo = &qo_indptr_host[requests.start..=requests.end];
+        let kv = &kv_page_indptr_host[requests.start..=requests.end];
+        let rows = if requests.len() == shape.batch_size as usize {
+            shape.total_qo_rows
+        } else {
+            (qo[qo.len() - 1] - qo[0]) as u32
+        };
+        if rows == 0 && shape.graph.is_none() {
+            continue;
+        }
+        let int_bytes = match family {
+            AttentionFamily::Fa2 => {
+                let (int_bytes, float) = fa2_sizes(op, shape, qo, kv, rows)?;
+                float_bytes = float_bytes.max(float);
+                int_bytes
+            }
+            AttentionFamily::Hopper => {
+                let mut int_bytes = 0;
+                let count = requests.len() as u32;
+                check_ffi(op, unsafe {
+                    if shape.graph.is_some() {
+                        flashinfer_sm90_graph_workspace_size(rows, count, shape.num_qo_heads, shape.head_dim, &mut int_bytes)
+                    } else {
+                        flashinfer_sm90_workspace_size(qo.as_ptr(), count, rows, shape.num_qo_heads, shape.head_dim, &mut int_bytes)
+                    }
+                })?;
+                int_bytes
+            }
+        };
+        let int_offset = int_end.next_multiple_of(REGION_ALIGN);
+        int_end = int_offset + int_bytes;
+        *region = Some(PlanRegion { family, requests, rows, int_offset, int_bytes });
+    }
+    let sizes = PagedAttnWorkspaceSizes {
+        device_int_bytes: int_end,
+        device_float_bytes: float_bytes,
+        host_int_bytes: int_end,
+    };
+    Ok((regions, sizes))
+}
+
+pub(crate) fn workspace_size(
+    op: &'static str,
+    shape: &PagedPrefillShape,
+    qo_indptr_host: &[i32],
+    kv_page_indptr_host: &[i32],
+    have_kv_tails: bool,
+    hopper_supported: bool,
+) -> Result<PagedAttnWorkspaceSizes> {
+    let (_, sizes) = workspace_layout(op, shape, qo_indptr_host, kv_page_indptr_host, have_kv_tails, hopper_supported)?;
+    Ok(sizes)
 }
 
 /// Query-row counts of the single-request graph-stable plans that bound the float
@@ -429,14 +466,7 @@ pub(crate) fn workspace_size(
 /// scratch any plan can, so the largest of them bounds all.
 const FLOAT_BOUND_ROWS: [u32; 3] = [32, 64, 128];
 
-/// Slack on the int bound for the rounding of each region the real plans make and
-/// the synthetic batch below does not.
-const INT_BOUND_SLACK: usize = 64 << 10;
-
-/// Scratch enough for every batch within `limits` (see
-/// [`AttentionOps::paged_prefill_workspace_bound`]), asked of FlashInfer's
-/// graph-stable planning, whose sizes depend on the batch shape alone and never on
-/// its lengths.
+/// Scratch enough for every ordinary batch within `limits`.
 ///
 /// - **Float** (split-KV partials). An ordinary plan splits only when the batch has
 ///   too few tiles to fill the device, and then holds at most as many work items
@@ -444,11 +474,15 @@ const INT_BOUND_SLACK: usize = 64 << 10;
 ///   exactly that many, always split, so the largest of a few small ones is the
 ///   bound. (Sizing a graph-stable plan at the limits instead would reserve
 ///   scratch for a split that a batch that large never makes.)
-/// - **Int** (work-assignment arrays). They grow with the number of tiles, so
-///   the bound is the graph-stable plan at the limits' rows and requests, for the
-///   FA2 share, plus the Hopper share's arrays for the same batch (a batch may
-///   put its requests in either, so each is sized for all of them).
-pub(crate) fn workspace_bound(op: &'static str, l: &PagedPrefillLimits) -> Result<PagedAttnWorkspaceSizes> {
+/// - **Int** (work-assignment arrays). Both FA2 parts can split KV independently,
+///   while their rows and requests are bounded by the same batch limits. Hopper
+///   has its own region and can keep separate schedules for each query head.
+pub(crate) fn workspace_bound(
+    op: &'static str,
+    l: &PagedPrefillLimits,
+    compute_units: u32,
+    hopper_supported: bool,
+) -> Result<PagedAttnWorkspaceSizes> {
     let pages = |tokens: u32| tokens.max(1).div_ceil(l.page_size.max(1)) as i32;
     let shape = |rows: u32, batch: u32| PagedPrefillShape {
         total_qo_rows: rows,
@@ -460,22 +494,47 @@ pub(crate) fn workspace_bound(op: &'static str, l: &PagedPrefillLimits) -> Resul
         causal: true,
         graph: Some(PagedGraphMode { uniform_q_len: 0 }),
     };
-    let (mut float, mut fa2_int) = (0usize, 0usize);
+    let mut float = 0usize;
     for rows in FLOAT_BOUND_ROWS {
         let kv_pages = pages(l.max_context.max(rows));
-        let (int, f, _) = share_sizes(op, &shape(rows, 1), &[0, rows as i32], &[0, kv_pages], 1)?;
-        (float, fa2_int) = (float.max(f), fa2_int.max(int));
+        let (_, bytes) = fa2_sizes(op, &shape(rows, 1), &[0, rows as i32], &[0, kv_pages], rows)?;
+        float = float.max(bytes);
     }
-    // The limits' batch: one request takes the rows the others leave.
-    let batch = l.max_batch_size.clamp(1, l.max_qo_rows.max(1));
-    let rows = l.max_qo_rows.max(batch);
-    let qo: Vec<i32> = std::iter::once(0).chain((0..batch).map(|i| (rows - (batch - 1) + i) as i32)).collect();
-    let kvp: Vec<i32> = (0..=batch as i32).map(|i| i * pages(l.max_context)).collect();
-    let (int, _, _) = share_sizes(op, &shape(rows, batch), &qo, &kvp, batch as usize)?;
-    fa2_int = fa2_int.max(int);
+    let rows = l.max_qo_rows.max(1) as usize;
+    let batch = l.max_batch_size.max(1) as usize;
+    let fa2_regions = if hopper_supported { 2 } else { 1 };
+    let gqa_group = (l.num_qo_heads / l.num_kv_heads) as usize;
+    // See PrefillSplitQOKVIndptr. Each FA2 part has at most 2 CTAs per SM
+    // divided by KV heads when split, or uses query tiles of at least 16 rows
+    // when unsplit. The sum over requests is bounded by rounding each up once.
+    let split_ctas = fa2_regions * (2 * compute_units as usize / l.num_kv_heads as usize);
+    let query_tiles = (rows * gqa_group).div_ceil(16) + batch;
+    let work_items = split_ctas + query_tiles;
+    // Three i32 arrays and a bool mask per work item, output indptr per
+    // request, merge indptr per row. Reserve one alignment unit per FA2
+    // region for its internal arrays and one for padding between plans.
+    let fa2_int = (13 * work_items + 4 * (rows + batch) + 2 * fa2_regions * REGION_ALIGN)
+        .next_multiple_of(REGION_ALIGN);
     let mut hopper_int = 0usize;
-    check_ffi(op, unsafe { flashinfer_sm90_graph_workspace_size(rows, batch, l.num_qo_heads, l.head_dim, &mut hopper_int) })?;
-    let int_ws = fa2_int.next_multiple_of(REGION_ALIGN) + hopper_int + INT_BOUND_SLACK;
+    if hopper_supported {
+        const QUERY_TILE: usize = 128;
+        const SHARED_SCHEDULE_THRESHOLD: usize = 4096;
+        check_ffi(op, unsafe {
+            flashinfer_sm90_graph_workspace_size(rows as u32, batch as u32, l.num_qo_heads, l.head_dim, &mut hopper_int)
+        })?;
+        if rows.div_ceil(QUERY_TILE) + batch - 1 > SHARED_SCHEDULE_THRESHOLD {
+            // A smaller subgroup can still keep one schedule per head even
+            // when the full limits would use a single shared schedule.
+            let mut separate = 0;
+            check_ffi(op, unsafe {
+                flashinfer_sm90_graph_workspace_size(
+                    (SHARED_SCHEDULE_THRESHOLD * QUERY_TILE) as u32, 1, l.num_qo_heads, l.head_dim, &mut separate,
+                )
+            })?;
+            hopper_int = hopper_int.max(separate);
+        }
+    }
+    let int_ws = fa2_int + hopper_int;
     Ok(PagedAttnWorkspaceSizes { device_int_bytes: int_ws, device_float_bytes: float, host_int_bytes: int_ws })
 }
 
@@ -493,7 +552,7 @@ pub(crate) fn plan(
 ) -> Result<CudaPrefillPlan> {
     let batch = shape.batch_size as usize;
     let have_kv_tails = kv_last_page_len_host.len() == batch;
-    let sizes = workspace_size(op, shape, qo_indptr_host, kv_page_indptr_host, have_kv_tails, hopper_supported)?;
+    let (regions, sizes) = workspace_layout(op, shape, qo_indptr_host, kv_page_indptr_host, have_kv_tails, hopper_supported)?;
     require_ws(op, ws.device_int.size, sizes.device_int_bytes)?;
     require_ws(op, ws.device_float.size, sizes.device_float_bytes)?;
     require_ws(op, ws.host_int.size, sizes.host_int_bytes)?;
@@ -508,82 +567,77 @@ pub(crate) fn plan(
         batch_size: shape.batch_size,
         num_pages,
     };
-    let cut = split_point(shape, qo_indptr_host, have_kv_tails, hopper_supported);
     let (graph, uniform_q_len) = graph_args(shape);
-    let (fa2_int, _, _) = share_sizes(op, shape, qo_indptr_host, kv_page_indptr_host, cut)?;
-    let hopper_offset = fa2_int.next_multiple_of(REGION_ALIGN);
-    let (mut fa2, mut hopper) = (None, None);
-
-    if cut > 0 || batch == 0 {
-        let rows = if cut == batch { shape.total_qo_rows } else { qo_indptr_host[cut] as u32 };
+    let mut parts = [None, None, None];
+    for (part, region) in parts.iter_mut().zip(regions) {
+        let Some(PlanRegion { family, requests, rows, int_offset, int_bytes }) = region else {
+            continue;
+        };
+        let qo = &qo_indptr_host[requests.start..=requests.end];
+        let kv = &kv_page_indptr_host[requests.start..=requests.end];
+        let device_int = (addr(ws.device_int.ptr) + int_offset as u64) as *mut c_void;
+        let host_int = (addr(ws.host_int.ptr) + int_offset as u64) as *mut c_void;
+        let count = requests.len();
         let mut plan_info = [0i64; PLAN_INFO_LEN];
-        let status = unsafe {
-            flashinfer_prefill_plan(
-                addr(ws.device_float.ptr) as *mut c_void,
-                ws.device_float.size,
-                addr(ws.device_int.ptr) as *mut c_void,
-                addr(ws.host_int.ptr) as *mut c_void,
-                hopper_offset.max(fa2_int),
-                qo_indptr_host.as_ptr(),
-                kv_page_indptr_host.as_ptr(),
-                rows,
-                cut as u32,
-                shape.num_qo_heads,
-                shape.num_kv_heads,
-                shape.head_dim,
-                shape.page_size,
-                stream as *mut c_void,
-                graph,
-                uniform_q_len,
-                plan_info.as_mut_ptr(),
-            )
+        let status = match family {
+            AttentionFamily::Fa2 => unsafe {
+                flashinfer_prefill_plan(
+                    addr(ws.device_float.ptr) as *mut c_void,
+                    ws.device_float.size,
+                    device_int,
+                    host_int,
+                    int_bytes,
+                    qo.as_ptr(),
+                    kv.as_ptr(),
+                    rows,
+                    count as u32,
+                    shape.num_qo_heads,
+                    shape.num_kv_heads,
+                    shape.head_dim,
+                    shape.page_size,
+                    stream as *mut c_void,
+                    graph,
+                    uniform_q_len,
+                    plan_info.as_mut_ptr(),
+                )
+            },
+            AttentionFamily::Hopper => {
+                // Token KV length per request: whole pages and a possibly partial tail.
+                let kv_len: Vec<i32> = kv.windows(2).zip(&kv_last_page_len_host[requests.clone()])
+                    .map(|(pages, &last)| {
+                        let pages = pages[1] - pages[0];
+                        if pages <= 0 { 0 } else { (pages - 1) * shape.page_size as i32 + last }
+                    })
+                    .collect();
+                let planner = if shape.graph.is_some() { flashinfer_sm90_graph_plan } else { flashinfer_sm90_plan };
+                unsafe {
+                    planner(
+                        device_int,
+                        host_int,
+                        int_bytes,
+                        qo.as_ptr(),
+                        kv.as_ptr(),
+                        kv_len.as_ptr(),
+                        rows,
+                        count as u32,
+                        shape.num_qo_heads,
+                        shape.num_kv_heads,
+                        shape.head_dim,
+                        shape.page_size,
+                        i32::from(shape.causal),
+                        stream as *mut c_void,
+                        plan_info.as_mut_ptr(),
+                    )
+                }
+            }
         };
         check_ffi(op, status)?;
-        fa2 = Some(SubPlan { plan_info, count: cut, int_offset: 0 });
+        *part = Some(SubPlan { family, plan_info, first_request: requests.start, first_row: qo[0] as usize, count, int_offset });
     }
-
-    if cut < batch {
-        // Token KV length per request: whole pages plus the filled part of the last.
-        let kv_len: Vec<i32> = (cut..batch)
-            .map(|i| {
-                let pages = kv_page_indptr_host[i + 1] - kv_page_indptr_host[i];
-                if pages <= 0 { 0 } else { (pages - 1) * shape.page_size as i32 + kv_last_page_len_host[i] }
-            })
-            .collect();
-        let mut plan_info = [0i64; PLAN_INFO_LEN];
-        let planner = if shape.graph.is_some() { flashinfer_sm90_graph_plan } else { flashinfer_sm90_plan };
-        let rows = if shape.graph.is_some() {
-            shape.total_qo_rows
-        } else {
-            (qo_indptr_host[batch] - qo_indptr_host[cut]) as u32
-        };
-        let status = unsafe {
-            planner(
-                (addr(ws.device_int.ptr) + hopper_offset as u64) as *mut c_void,
-                (addr(ws.host_int.ptr) + hopper_offset as u64) as *mut c_void,
-                ws.device_int.size - hopper_offset,
-                qo_indptr_host[cut..].as_ptr(),
-                kv_page_indptr_host[cut..].as_ptr(),
-                kv_len.as_ptr(),
-                rows,
-                (batch - cut) as u32,
-                shape.num_qo_heads,
-                shape.num_kv_heads,
-                shape.head_dim,
-                shape.page_size,
-                i32::from(shape.causal),
-                stream as *mut c_void,
-                plan_info.as_mut_ptr(),
-            )
-        };
-        check_ffi(op, status)?;
-        hopper = Some(SubPlan { plan_info, count: batch - cut, int_offset: hopper_offset });
-    }
-    Ok(CudaPrefillPlan { fa2, hopper, fingerprint })
+    Ok(CudaPrefillPlan { parts, fingerprint })
 }
 
-/// Launches the attention kernels for a previously computed `plan`: FA2 over the
-/// leading requests, then Hopper over the rest, in stream order.
+/// Launches each part of the plan in stream order, writing back to its rows.
 pub(crate) fn run(
     op: &'static str,
     plan: &CudaPrefillPlan,
@@ -600,66 +654,74 @@ pub(crate) fn run(
     let causal = if shape.causal { 1 } else { 0 };
     let lse = data.lse.map_or(ptr::null_mut(), |p| addr(p) as *mut f32);
 
-    if let Some(fa2) = &plan.fa2 {
-        let status = unsafe {
-            flashinfer_prefill_run(
-                addr(ws.device_float.ptr) as *mut c_void,
-                (addr(ws.device_int.ptr) + fa2.int_offset as u64) as *mut c_void,
-                fa2.plan_info.as_ptr(),
-                addr(data.q.ptr) as *const c_void,
-                addr(data.k.ptr) as *const c_void,
-                addr(data.v.ptr) as *const c_void,
-                data.k_strides.as_ptr(),
-                data.v_strides.as_ptr(),
-                addr(ragged.qo_indptr) as *const i32,
-                addr(ragged.page_indptr) as *const i32,
-                addr(ragged.page_indices) as *const i32,
-                addr(ragged.last_page_len) as *const i32,
-                addr(data.out.ptr) as *mut c_void,
-                lse,
-                fa2.count as u32,
-                shape.num_qo_heads,
-                shape.num_kv_heads,
-                ragged.page_size,
-                shape.head_dim,
-                data.q_stride_row,
-                data.q_stride_head,
-                layout,
-                data.sm_scale,
-                causal,
-                stream as *mut c_void,
-            )
-        };
-        check_ffi(op, status)?;
-    }
-
-    if let Some(hopper) = &plan.hopper {
-        // The schedule holds absolute row and page offsets, so the whole batch's
-        // `q`, `out` and page table are passed as they are.
-        let status = unsafe {
-            flashinfer_sm90_run(
-                (addr(ws.device_int.ptr) + hopper.int_offset as u64) as *mut c_void,
-                hopper.plan_info.as_ptr(),
-                addr(data.q.ptr) as *const c_void,
-                addr(data.k.ptr) as *const c_void,
-                addr(data.v.ptr) as *const c_void,
-                data.k_strides.as_ptr(),
-                data.v_strides.as_ptr(),
-                addr(ragged.page_indices) as *const i32,
-                addr(data.out.ptr) as *mut c_void,
-                lse,
-                shape.num_qo_heads,
-                shape.num_kv_heads,
-                ragged.page_size,
-                shape.head_dim,
-                data.q_stride_row,
-                data.q_stride_head,
-                layout,
-                data.sm_scale,
-                causal,
-                shape.total_qo_rows,
-                stream as *mut c_void,
-            )
+    for part in plan.parts.iter().flatten() {
+        let int_ws = (addr(ws.device_int.ptr) + part.int_offset as u64) as *mut c_void;
+        let status = match part.family {
+            AttentionFamily::Fa2 => {
+                // The sliced indptr arrays still use absolute Q and page indices.
+                // FA2's output indptr starts at zero for each part.
+                let request_bytes = (part.first_request * size_of::<i32>()) as u64;
+                let output_elements = part.first_row * shape.num_qo_heads as usize;
+                let output_bytes =
+                    (output_elements * shape.head_dim as usize * DType::Bf16.size_bytes()) as u64;
+                let out = (addr(data.out.ptr) + output_bytes) as *mut c_void;
+                let lse = if lse.is_null() { lse } else { lse.wrapping_add(output_elements) };
+                unsafe {
+                    flashinfer_prefill_run(
+                        addr(ws.device_float.ptr) as *mut c_void,
+                        int_ws,
+                        part.plan_info.as_ptr(),
+                        addr(data.q.ptr) as *const c_void,
+                        addr(data.k.ptr) as *const c_void,
+                        addr(data.v.ptr) as *const c_void,
+                        data.k_strides.as_ptr(),
+                        data.v_strides.as_ptr(),
+                        (addr(ragged.qo_indptr) + request_bytes) as *const i32,
+                        (addr(ragged.page_indptr) + request_bytes) as *const i32,
+                        addr(ragged.page_indices) as *const i32,
+                        (addr(ragged.last_page_len) + request_bytes) as *const i32,
+                        out,
+                        lse,
+                        part.count as u32,
+                        shape.num_qo_heads,
+                        shape.num_kv_heads,
+                        ragged.page_size,
+                        shape.head_dim,
+                        data.q_stride_row,
+                        data.q_stride_head,
+                        layout,
+                        data.sm_scale,
+                        causal,
+                        stream as *mut c_void,
+                    )
+                }
+            }
+            AttentionFamily::Hopper => unsafe {
+                // The schedule stores absolute Q, output and page offsets.
+                flashinfer_sm90_run(
+                    int_ws,
+                    part.plan_info.as_ptr(),
+                    addr(data.q.ptr) as *const c_void,
+                    addr(data.k.ptr) as *const c_void,
+                    addr(data.v.ptr) as *const c_void,
+                    data.k_strides.as_ptr(),
+                    data.v_strides.as_ptr(),
+                    addr(ragged.page_indices) as *const i32,
+                    addr(data.out.ptr) as *mut c_void,
+                    lse,
+                    shape.num_qo_heads,
+                    shape.num_kv_heads,
+                    ragged.page_size,
+                    shape.head_dim,
+                    data.q_stride_row,
+                    data.q_stride_head,
+                    layout,
+                    data.sm_scale,
+                    causal,
+                    shape.total_qo_rows,
+                    stream as *mut c_void,
+                )
+            },
         };
         check_ffi(op, status)?;
     }
@@ -687,11 +749,22 @@ mod graph_selection_tests {
     fn graph_family_is_fixed_across_query_and_padding_lengths() {
         let batch = shape(257, 0);
         for queries in [[0, 256, 257], [0, 129, 257], [0, 255, 257]] {
-            assert_eq!(split_point(&batch, &queries, true, true), 0);
-            assert_eq!(split_point(&batch, &queries, true, false), 2);
+            assert_eq!(attention_groups(&batch, &queries, true, true)[1].1, 0..2);
+            assert_eq!(attention_groups(&batch, &queries, true, false)[0].1, 0..2);
         }
-        assert_eq!(split_point(&shape(129, 0), &[0, 128, 129], true, true), 2);
-        assert_eq!(split_point(&shape(2, 1), &[0, 1, 2], true, true), 2);
+        assert_eq!(attention_groups(&shape(129, 0), &[0, 128, 129], true, true)[0].1, 0..2);
+        assert_eq!(attention_groups(&shape(2, 1), &[0, 1, 2], true, true)[0].1, 0..2);
+    }
+
+    #[test]
+    fn ordinary_plan_splits_a_long_group_between_short_requests() {
+        let batch = PagedPrefillShape { batch_size: 4, graph: None, ..shape(264, 0) };
+        let queries = [0, 1, 129, 262, 264];
+        let groups = attention_groups(&batch, &queries, true, true);
+        assert_eq!(groups.map(|(_, requests)| requests), [0..1, 1..3, 3..4]);
+        assert_eq!(attention_groups(&batch, &queries, true, false)[0].1, 0..4);
+        assert_eq!(attention_groups(&batch, &queries, false, true)[0].1, 0..4);
+        assert_eq!(attention_groups(&batch, &[0, 1, 132, 133, 264], true, true)[0].1, 0..4);
     }
 
     #[test]
