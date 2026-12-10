@@ -37,6 +37,7 @@ unsafe extern "C" {
         workspace: *mut c_void,
         workspace_bytes: usize,
         stream: *mut c_void,
+        partition_sms: i32,
     ) -> i32;
 }
 
@@ -66,6 +67,7 @@ pub(crate) fn grouped_gemm(
     dtype: DType,
     workspace: (DevicePtr, usize),
     stream: sys::CUstream,
+    partition_sms: i32,
 ) -> Result<()> {
     let code = match dtype {
         DType::F16 => 1,
@@ -87,6 +89,7 @@ pub(crate) fn grouped_gemm(
             addr(workspace.0) as *mut c_void,
             workspace.1,
             stream as *mut c_void,
+            partition_sms,
         )
     };
     match status {

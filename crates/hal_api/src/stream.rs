@@ -47,6 +47,11 @@ pub enum StreamPriority {
 /// Concurrent enqueues to the *same* stream are permitted but the resulting
 /// order is unspecified, so the engine should keep one stream per pipeline stage.
 pub trait Stream: Send + Sync {
+    /// Makes this stream's execution context current on the calling thread.
+    /// Keep the returned guard on that thread until submission is finished.
+    fn enter_context(&self) -> Result<Option<Box<dyn StreamContext + '_>>> {
+        Ok(None)
+    }
     /// Device this stream submits to.
     fn device(&self) -> DeviceId;
 
@@ -146,6 +151,9 @@ pub trait Stream: Send + Sync {
     /// `cudaStream_t` to a vendor library the kernel layer does not wrap.
     fn as_any(&self) -> &dyn Any;
 }
+
+/// A thread-local context binding that restores the previous context on drop.
+pub trait StreamContext {}
 
 /// A synchronisation point recorded in a stream.
 pub trait Event: Send + Sync {

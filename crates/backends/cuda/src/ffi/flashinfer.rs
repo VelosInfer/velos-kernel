@@ -160,6 +160,7 @@ unsafe extern "C" {
         causal: i32,
         stream: *mut c_void,
         plan_info_out: *mut i64,
+        partition_sms: i32,
     ) -> i32;
 
     fn flashinfer_sm90_graph_plan(
@@ -178,6 +179,7 @@ unsafe extern "C" {
         causal: i32,
         stream: *mut c_void,
         plan_info_out: *mut i64,
+        partition_sms: i32,
     ) -> i32;
 
     fn flashinfer_sm90_run(
@@ -202,6 +204,7 @@ unsafe extern "C" {
         causal: i32,
         total_num_rows: u32,
         stream: *mut c_void,
+        partition_sms: i32,
     ) -> i32;
 }
 
@@ -264,6 +267,7 @@ unsafe extern "C" {
 pub(crate) struct CudaPrefillPlan {
     parts: [Option<SubPlan>; 3],
     fingerprint: ShapeFingerprint,
+    partition_sms: i32,
 }
 
 impl AttentionPrepared for CudaPrefillPlan {
@@ -549,6 +553,7 @@ pub(crate) fn plan(
     ws: PagedAttnWorkspace<'_>,
     stream: sys::CUstream,
     hopper_supported: bool,
+    partition_sms: i32,
 ) -> Result<CudaPrefillPlan> {
     let batch = shape.batch_size as usize;
     let have_kv_tails = kv_last_page_len_host.len() == batch;
@@ -627,6 +632,7 @@ pub(crate) fn plan(
                         i32::from(shape.causal),
                         stream as *mut c_void,
                         plan_info.as_mut_ptr(),
+                        partition_sms,
                     )
                 }
             }
@@ -634,7 +640,7 @@ pub(crate) fn plan(
         check_ffi(op, status)?;
         *part = Some(SubPlan { family, plan_info, first_request: requests.start, first_row: qo[0] as usize, count, int_offset });
     }
-    Ok(CudaPrefillPlan { parts, fingerprint })
+    Ok(CudaPrefillPlan { parts, fingerprint, partition_sms })
 }
 
 /// Launches each part of the plan in stream order, writing back to its rows.
@@ -646,7 +652,16 @@ pub(crate) fn run(
     data: &PagedPrefillData<'_>,
     ws: PagedAttnWorkspace<'_>,
     stream: sys::CUstream,
+    partition_sms: i32,
 ) -> Result<()> {
+    if partition_sms != plan.partition_sms
+        && plan.parts.iter().flatten().any(|part| part.family == AttentionFamily::Hopper)
+    {
+        return Err(KernelError::InvalidArgument {
+            op,
+            detail: "FA3 plan and launch use different SM counts".into(),
+        });
+    }
     let layout = match ragged.layout {
         KvLayout::Nhd => 0,
         KvLayout::Hnd => 1,
@@ -720,6 +735,7 @@ pub(crate) fn run(
                     causal,
                     shape.total_qo_rows,
                     stream as *mut c_void,
+                    plan.partition_sms,
                 )
             },
         };

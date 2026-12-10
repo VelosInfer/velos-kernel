@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use cudarc::driver::{DriverError, result, sys};
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
-use hal_api::stream::{Event, Stream, StreamPriority};
+use hal_api::stream::{Event, Stream, StreamContext, StreamPriority};
 use hal_api::tensor::DevicePtr;
 
 use crate::BACKEND_NAME;
@@ -282,6 +282,10 @@ impl CudaStreamHandle {
         self.raw
     }
 
+    pub(crate) fn green(&self) -> Option<&crate::green::GreenCtx> {
+        self._owner.downcast_ref::<crate::green::GreenCtx>()
+    }
+
     /// Whether the stream is in capture mode (including a capture the driver has
     /// invalidated, which still has to be ended).
     pub(crate) fn is_capturing(&self, op: &'static str) -> Result<bool> {
@@ -319,6 +323,16 @@ impl Drop for CudaStreamHandle {
 }
 
 impl Stream for CudaStreamHandle {
+    fn enter_context(&self) -> Result<Option<Box<dyn StreamContext + '_>>> {
+        const OP: &str = "stream.enter_context";
+        if let Some(green) = self.green() {
+            return Ok(Some(Box::new(green.enter(OP)?)));
+        }
+        self._owner.downcast_ref::<cudarc::driver::CudaContext>().map(|primary| {
+            let binding = crate::green::enter_context(OP, primary.cu_ctx())?;
+            Ok(Box::new(binding) as Box<dyn StreamContext>)
+        }).transpose()
+    }
     fn device(&self) -> DeviceId {
         self.device
     }

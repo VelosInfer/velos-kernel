@@ -180,11 +180,12 @@ extern "C" size_t velos_cutlass_moe_gemm_workspace_size(int experts) {
 //
 // `m_hint` only selects the config; the result never depends on it. Rows past
 // offsets[experts] are neither read nor written. n and k must be multiples of 8
-// and a, b, out 16-byte aligned (TMA).
+// and a, b, out 16-byte aligned (TMA). `partition_sms` is the stream's Green
+// Context SM count, or zero for a whole-device stream.
 extern "C" int velos_cutlass_moe_gemm(void* out, const void* a, const void* b,
                                       const int32_t* expert_offsets, int experts, int rows_cap,
                                       int n, int k, int m_hint, int dtype, void* workspace,
-                                      size_t workspace_bytes, cudaStream_t stream) {
+                                      size_t workspace_bytes, cudaStream_t stream, int partition_sms) {
   if (dtype != kDtypeF16 && dtype != kDtypeBf16) return kErrUnknownDtype;
   if (experts < 0 || rows_cap < 0 || n < 0 || k < 0 || m_hint < 0) return kErrUnsupported;
   if (experts == 0 || rows_cap == 0 || n == 0) return 0;  // no output element to compute
@@ -193,7 +194,7 @@ extern "C" int velos_cutlass_moe_gemm(void* out, const void* a, const void* b,
     return kErrUnsupported;
   }
   const GroupGemmCall c{out, a, b, expert_offsets, experts, rows_cap, n, k,
-                        workspace, workspace_bytes, stream};
+                        workspace, workspace_bytes, stream, partition_sms};
   return dtype == kDtypeBf16 ? run_cutlass_moe_mm_sm90<cutlass::bfloat16_t>(c, m_hint)
                              : run_cutlass_moe_mm_sm90<cutlass::half_t>(c, m_hint);
 }

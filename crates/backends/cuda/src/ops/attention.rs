@@ -22,6 +22,13 @@ use crate::BACKEND_NAME;
 #[cfg(feature = "flashinfer")]
 use super::raw_stream;
 
+#[cfg(feature = "flashinfer")]
+fn partition_sms(lc: &LaunchCtx<'_>) -> i32 {
+    lc.stream.as_any().downcast_ref::<crate::stream::CudaStreamHandle>()
+        .and_then(crate::stream::CudaStreamHandle::green)
+        .map_or(0, |green| green.units as i32)
+}
+
 impl AttentionOps for CudaKernels {
     fn prepare_paged_prefill_workspace_size(
         &self,
@@ -86,6 +93,7 @@ impl AttentionOps for CudaKernels {
                 ws,
                 stream,
                 self.hopper_graph,
+                partition_sms(lc),
             )?;
             Ok((Box::new(plan), LaunchInfo::default()))
         }
@@ -119,7 +127,7 @@ impl AttentionOps for CudaKernels {
                     backend: BACKEND_NAME,
                 })?;
             let stream = raw_stream(OP, lc)?;
-            crate::ffi::flashinfer::run(OP, plan, shape, ragged, data, ws, stream)?;
+            crate::ffi::flashinfer::run(OP, plan, shape, ragged, data, ws, stream, partition_sms(lc))?;
             Ok(LaunchInfo::default())
         }
         #[cfg(not(feature = "flashinfer"))]

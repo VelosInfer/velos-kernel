@@ -139,7 +139,7 @@ int flashinfer_sm90_plan(void* int_ws, void* pinned_int_ws, size_t int_ws_bytes,
                          const int32_t* kv_len_h, uint32_t total_num_rows, uint32_t batch_size,
                          uint32_t num_qo_heads, uint32_t num_kv_heads, uint32_t head_dim,
                          uint32_t page_size, int32_t causal, void* stream,
-                         int64_t* plan_info_out) {
+                         int64_t* plan_info_out, int partition_sms) {
   if (head_dim != kHeadDim) return -1;
   if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) return -2;
   flashinfer::PrefillPlanSM90Info plan_info;
@@ -148,7 +148,7 @@ int flashinfer_sm90_plan(void* int_ws, void* pinned_int_ws, size_t int_ws_bytes,
       int_ws_bytes, plan_info, const_cast<IdType*>(qo_indptr_h),
       const_cast<IdType*>(kv_page_indptr_h), const_cast<IdType*>(kv_len_h), total_num_rows,
       batch_size, num_qo_heads, num_kv_heads, kHeadDim, kHeadDim, page_size, causal != 0,
-      /*enable_cuda_graph=*/false, /*sizeof_dtype_o=*/2, static_cast<cudaStream_t>(stream));
+      /*enable_cuda_graph=*/false, /*sizeof_dtype_o=*/2, static_cast<cudaStream_t>(stream), partition_sms);
   if (status != cudaSuccess) return static_cast<int>(status);
   const std::vector<int64_t> v = plan_info.ToVector();
   for (size_t i = 0; i < v.size(); ++i) plan_info_out[i] = v[i];
@@ -166,7 +166,8 @@ int flashinfer_sm90_graph_plan(void* int_ws, void* pinned_int_ws, size_t int_ws_
                                const int32_t* kv_len_h, uint32_t total_num_rows,
                                uint32_t batch_size, uint32_t num_qo_heads,
                                uint32_t num_kv_heads, uint32_t head_dim, uint32_t page_size,
-                               int32_t causal, void* stream, int64_t* plan_info_out) {
+                               int32_t causal, void* stream, int64_t* plan_info_out,
+                               int partition_sms) {
   if (head_dim != kHeadDim) return -1;
   if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) return -2;
   if (int_ws == nullptr || pinned_int_ws == nullptr || qo_indptr_h == nullptr ||
@@ -202,7 +203,7 @@ int flashinfer_sm90_graph_plan(void* int_ws, void* pinned_int_ws, size_t int_ws_
         int_ws_bytes, plan_info, const_cast<IdType*>(qo_indptr_h),
         const_cast<IdType*>(kv_page_indptr_h), const_cast<IdType*>(kv_len_h), total_num_rows,
         batch_size, num_qo_heads, num_kv_heads, kHeadDim, kHeadDim, page_size, causal != 0,
-        /*enable_cuda_graph=*/true, /*sizeof_dtype_o=*/2, static_cast<cudaStream_t>(stream));
+        /*enable_cuda_graph=*/true, /*sizeof_dtype_o=*/2, static_cast<cudaStream_t>(stream), partition_sms);
     if (status != cudaSuccess) return static_cast<int>(status);
     const std::vector<int64_t> v = plan_info.ToVector();
     for (size_t i = 0; i < v.size(); ++i) plan_info_out[i] = v[i];
@@ -224,7 +225,7 @@ int flashinfer_sm90_run(void* int_ws, const int64_t* plan_info_vec, const void* 
                         float* lse, uint32_t num_qo_heads, uint32_t num_kv_heads,
                         uint32_t page_size, uint32_t head_dim, int64_t q_stride_n,
                         int64_t q_stride_h, int32_t layout, float sm_scale, int32_t causal,
-                        uint32_t total_num_rows, void* stream) {
+                        uint32_t total_num_rows, void* stream, int partition_sms) {
   LaunchGuard guard;  // see launch_lock.h
   if (head_dim != kHeadDim) return -1;
   if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) return -2;
@@ -283,7 +284,7 @@ int flashinfer_sm90_run(void* int_ws, const int64_t* plan_info_vec, const void* 
 #define VELOS_SM90_LAUNCH(MASK, SAME)                                                         \
   status = flashinfer::BatchPrefillWithPagedKVCacheDispatched<                                \
       kHeadDim, kHeadDim, MASK, /*LEFT_SLIDING_WINDOW=*/false, SAME, Variant, Params>(        \
-      params, /*enable_pdl=*/false, s)
+      params, /*enable_pdl=*/false, s, partition_sms)
   if (causal) {
     if (plan_info.same_schedule_for_all_heads) VELOS_SM90_LAUNCH(MaskMode::kCausal, true);
     else VELOS_SM90_LAUNCH(MaskMode::kCausal, false);
