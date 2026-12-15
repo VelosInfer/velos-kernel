@@ -22,7 +22,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, sys};
 use hal_api::device::DeviceId;
 use hal_api::error::{KernelError, Result};
-use hal_api::stream::{ComputePartition, Stream, StreamPriority};
+use hal_api::stream::{ComputePartition, Stream, StreamContext, StreamPriority};
 
 use crate::error::{check, map_driver};
 use crate::stream::{CudaStreamHandle, PriorityRange, STREAM_NON_BLOCKING};
@@ -36,14 +36,22 @@ pub(crate) const MIN_DRIVER_VERSION: i32 = 12_040;
 
 /// An owned `CUgreenCtx`. Destroying it while streams made from it are still
 /// alive is undefined, so every stream holds an `Arc` of this.
-struct GreenCtx {
+pub(crate) struct GreenCtx {
     raw: sys::CUgreenCtx,
+    current: sys::CUcontext,
+    pub(crate) units: u32,
+    pub(crate) cublas: Option<crate::ffi::cublas::Cublas>,
 }
 
 impl Drop for GreenCtx {
     fn drop(&mut self) {
-        // Nothing useful to do with a failure here; the process is tearing this
-        // context down either way.
+        if let Some(cublas) = self.cublas.take() {
+            if let Ok(_binding) = self.enter("green_context.drop") {
+                drop(cublas);
+            } else {
+                std::mem::forget(cublas);
+            }
+        }
         let _ = unsafe { sys::cuGreenCtxDestroy(self.raw) };
     }
 }
@@ -52,6 +60,38 @@ impl Drop for GreenCtx {
 // not tied to the thread's current context (unlike the raw `result::*` calls).
 unsafe impl Send for GreenCtx {}
 unsafe impl Sync for GreenCtx {}
+
+struct Binding {
+    previous: Option<sys::CUcontext>,
+}
+
+impl StreamContext for Binding {}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous {
+            let _ = unsafe { sys::cuCtxSetCurrent(previous) };
+        }
+    }
+}
+
+impl GreenCtx {
+    pub(crate) fn enter(&self, op: &'static str) -> Result<impl StreamContext + '_> {
+        enter_context(op, self.current)
+    }
+}
+
+pub(crate) fn enter_context(op: &'static str, current: sys::CUcontext) -> Result<impl StreamContext> {
+    let mut previous = std::ptr::null_mut();
+    check(op, unsafe { sys::cuCtxGetCurrent(&mut previous) })?;
+    let previous = if previous != current {
+        check(op, unsafe { sys::cuCtxSetCurrent(current) })?;
+        Some(previous)
+    } else {
+        None
+    };
+    Ok(Binding { previous })
+}
 
 /// Reads the SM resource of a device, which is the input to every split.
 fn sm_resource(op: &'static str, cu_device: sys::CUdevice) -> Result<sys::CUdevResource> {
@@ -121,11 +161,13 @@ impl CutCtx {
         check(op, unsafe {
             sys::cuGreenCtxCreate(&mut raw, desc, self.cu_device, GREEN_CTX_DEFAULT_STREAM)
         })?;
+        let mut green = GreenCtx { raw, current: std::ptr::null_mut(), units, cublas: None };
+        check(op, unsafe { sys::cuCtxFromGreenCtx(&mut green.current, green.raw) })?;
+        green.cublas = Some(crate::ffi::cublas::Cublas::for_current_context());
         Ok(Arc::new(CudaPartition {
             cut: self.clone(),
             units,
-            resource,
-            green: Arc::new(GreenCtx { raw }),
+            green: Arc::new(green),
         }))
     }
 
@@ -173,24 +215,26 @@ impl CutCtx {
             });
         }
 
-        // The driver rounds the group up to its granularity, so what is left is
-        // the remainder of *that*, not of `units`. Deriving it from the probed
-        // granularity keeps `compute_units()` a lower bound on both sides at
-        // every depth, which is the safe direction for grid sizing.
-        let taken = units.next_multiple_of(self.min_units);
-        let rest = total_units.saturating_sub(taken);
-        if rest == 0 {
+        // Read the actual allocation after the driver's alignment rules.
+        let count = |res: &sys::CUdevResource| {
+            if res.type_ == sys::CUdevResourceType::CU_DEV_RESOURCE_TYPE_SM {
+                // SAFETY: the resource type discriminant identifies the SM member.
+                unsafe { res.__bindgen_anon_1.sm.smCount }
+            } else {
+                0
+            }
+        };
+        let (taken, rest) = (count(&group), count(&remaining));
+        if taken < units || rest == 0 {
             return Err(KernelError::UnsupportedConfig {
                 op,
                 detail: format!(
-                    "{units} units rounds up to {taken} at this device's {}-SM granularity, \
-                     leaving no remainder of {total_units}",
-                    self.min_units
+                    "requested {units} of {total_units} SMs, driver split returned {taken} and {rest}",
                 ),
             });
         }
         Ok((
-            self.green_context(op, group, units)?,
+            self.green_context(op, group, taken)?,
             self.green_context(op, remaining, rest)?,
         ))
     }
@@ -288,9 +332,6 @@ impl ComputePartition for CudaRootPartition {
 struct CudaPartition {
     cut: Arc<CutCtx>,
     units: u32,
-    /// This partition's own SM resource, kept so it can be cut again without
-    /// asking the driver to hand it back through `cuGreenCtxGetDevResource`.
-    resource: sys::CUdevResource,
     green: Arc<GreenCtx>,
 }
 
@@ -299,10 +340,7 @@ impl ComputePartition for CudaPartition {
         self.cut.device
     }
 
-    /// The number of SMs asked for, which the driver may have rounded *up*.
-    /// Reporting the lower bound is the safe direction for grid sizing; reading
-    /// the exact figure means reaching into the `CUdevResource` union, which is
-    /// not worth a bindgen-shaped dependency for a number only used as a hint.
+    /// The SM count returned by the driver after rounding the split.
     fn compute_units(&self) -> u32 {
         self.units
     }
@@ -335,8 +373,15 @@ impl ComputePartition for CudaPartition {
         &self,
         units: u32,
     ) -> Result<(Arc<dyn ComputePartition>, Arc<dyn ComputePartition>)> {
-        self.cut
-            .cut("partition.split_off", &self.resource, self.units, units)
+        const OP: &str = "partition.split_off";
+        self.cut.bind(OP)?;
+        // Split results cannot be split again directly. Query the resource of
+        // the instantiated context to obtain a valid input for the next cut.
+        let mut resource: sys::CUdevResource = unsafe { std::mem::zeroed() };
+        check(OP, unsafe {
+            sys::cuGreenCtxGetDevResource(self.green.raw, &mut resource, sys::CUdevResourceType::CU_DEV_RESOURCE_TYPE_SM)
+        })?;
+        self.cut.cut(OP, &resource, self.units, units)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

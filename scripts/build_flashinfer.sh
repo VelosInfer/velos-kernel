@@ -6,7 +6,7 @@
 #   * artifact up to date -> skip entirely and reuse
 #
 # "Up to date" = the cached stamp matches (flashinfer commit, cutlass commit,
-# arch, cuda version, and a hash of the shim and PDL-patched headers). Bump the submodule,
+# arch, cuda version, and a hash of the shim and patched headers). Bump the submodule,
 # change arch, change CUDA, or edit the .cu shim and it recompiles; otherwise it
 # is a no-op. Hashing the shim matters because adding a symbol to it (e.g. the
 # norm/add wrappers alongside the attention one) changes neither submodule SHA,
@@ -59,6 +59,13 @@ if ! git -C "$FI_DIR" apply --reverse --check "$PDL_PATCH" >/dev/null 2>&1; then
   git -C "$FI_DIR" apply "$PDL_PATCH"
 fi
 
+# Give the Hopper planner and dispatcher the same Green Context SM count.
+PARTITION_PATCH="$REPO_ROOT/scripts/patches/flashinfer_partition_sms.patch"
+if ! git -C "$FI_DIR" apply --reverse --check "$PARTITION_PATCH" >/dev/null 2>&1; then
+  git -C "$FI_DIR" apply --check "$PARTITION_PATCH"
+  git -C "$FI_DIR" apply "$PARTITION_PATCH"
+fi
+
 # 1b. Locate a CCCL that provides cuda::fast_mod_div.
 #     FlashInfer v0.6.18's fastdiv.cuh wraps cuda::fast_mod_div (<cuda/cmath>),
 #     which ships in a CCCL newer than the one bundled with the CUDA 13.0
@@ -93,13 +100,14 @@ echo ">> using CCCL at $CCCL_ROOT"
 FI_SHA="$(git -C "$FI_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUT_SHA="$(git -C "$CUT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CUDA_VER="$(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)"
-PDL_HEADERS=(
+PATCHED_HEADERS=(
   "$FI_DIR/include/flashinfer/pos_enc.cuh"
   "$FI_DIR/include/flashinfer/attention/prefill.cuh"
   "$FI_DIR/include/flashinfer/attention/hopper/prefill_sm90.cuh"
+  "$FI_DIR/include/flashinfer/attention/scheduler.cuh"
   "$FI_DIR/include/flashinfer/attention/cascade.cuh"
 )
-SRC_HASH="$(cat "$CSRC" "$CSRC_SM90" "$CRATE_DIR/csrc/launch_lock.h" "${PDL_HEADERS[@]}" | sha1sum | cut -c1-12)"
+SRC_HASH="$(cat "$CSRC" "$CSRC_SM90" "$CRATE_DIR/csrc/launch_lock.h" "${PATCHED_HEADERS[@]}" | sha1sum | cut -c1-12)"
 WANT="flashinfer=$FI_SHA cutlass=$CUT_SHA arch=$ARCH cuda=$CUDA_VER src=$SRC_HASH"
 
 # 3. Skip if the cached artifact already matches.
