@@ -106,7 +106,7 @@ const WORKSPACE_ALIGN: u64 = 256;
 /// device memory (with device-wide syncs), so neither belongs on the per-GEMM
 /// path.
 pub(crate) struct Cublas {
-    ctx: Arc<CudaContext>,
+    ctx: Option<Arc<CudaContext>>,
     state: Mutex<Option<State>>,
 }
 
@@ -125,7 +125,13 @@ unsafe impl Send for State {}
 
 impl Cublas {
     pub(crate) fn new(ctx: Arc<CudaContext>) -> Self {
-        Self { ctx, state: Mutex::new(None) }
+        Self { ctx: Some(ctx), state: Mutex::new(None) }
+    }
+
+    /// Owned by a Green Context. Every call and destruction occurs while that
+    /// context is current on the stream's worker thread.
+    pub(crate) fn for_current_context() -> Self {
+        Self { ctx: None, state: Mutex::new(None) }
     }
 }
 
@@ -134,7 +140,7 @@ impl Drop for Cublas {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         if let Some(st) = state.take() {
             // Best effort: nothing useful can be done with a failure here.
-            if self.ctx.bind_to_thread().is_ok() {
+            if self.ctx.as_ref().is_none_or(|ctx| ctx.bind_to_thread().is_ok()) {
                 // SAFETY: `st.handle` came from `create_handle` and is not used again.
                 let _ = unsafe { cublas::destroy_handle(st.handle) };
             }
@@ -218,7 +224,9 @@ impl Cublas {
 
         // cuBLAS binds to the calling thread's current context, so pin ours first
         // (matches alloc.rs / vmem.rs).
-        self.ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
+        if let Some(ctx) = &self.ctx {
+            ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
+        }
 
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {

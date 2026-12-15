@@ -113,8 +113,12 @@ impl MatmulOps for CudaKernels {
             }
             super::moe::workspace(OP, lc, cutlass_moe::workspace_size(d.experts))?;
             let stream = raw_stream(OP, lc)?;
+            let partition_sms = lc.stream.as_any().downcast_ref::<crate::stream::CudaStreamHandle>()
+                .and_then(crate::stream::CudaStreamHandle::green)
+                .map_or(0, |green| green.units as i32);
             let ws = (lc.workspace.ptr, lc.workspace.size);
-            cutlass_moe::grouped_gemm(OP, out.ptr, a.ptr, b.ptr, expert_offsets.ptr, d, out.desc.dtype, ws, stream)?;
+            cutlass_moe::grouped_gemm(OP, out.ptr, a.ptr, b.ptr, expert_offsets.ptr, d, out.desc.dtype,
+                                      ws, stream, partition_sms)?;
             Ok(LaunchInfo::with_variant("cutlass_moe_mm"))
         }
         #[cfg(not(feature = "cutlass_moe"))]
@@ -181,6 +185,14 @@ impl MatmulOps for CudaKernels {
         #[cfg(feature = "cuda")]
         {
             const OP: &str = "gemm";
+            if let Some(stream) = lc.stream.as_any().downcast_ref::<crate::stream::CudaStreamHandle>()
+                && let Some(green) = stream.green()
+            {
+                let _binding = green.enter(OP)?;
+                green.cublas.as_ref().expect("live Green Context owns its cuBLAS handle")
+                    .gemm(out, a, b, stream.raw(), lc.workspace)?;
+                return Ok(LaunchInfo::with_variant("cublas"));
+            }
             let stream = raw_stream(OP, lc)?;
             self.cublas.gemm(out, a, b, stream, lc.workspace)?;
             Ok(LaunchInfo::with_variant("cublas"))

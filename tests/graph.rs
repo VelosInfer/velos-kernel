@@ -146,6 +146,38 @@ fn replay_rereads_its_inputs() -> Result<()> {
     Ok(())
 }
 
+/// A graph can move between streams of its own partition, never between
+/// two distinct Green Contexts (including two splits of equal width).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device with Green Context support"]
+fn green_graph_preserves_its_partition() -> Result<()> {
+    let devices = contexts();
+    assert!(!devices.is_empty(), "requires a GPU");
+    for ctx in devices {
+        let root = ctx.root_partition().expect("requires Green Contexts");
+        let (one, _) = root.split_off(root.min_partition_units())?;
+        let (other, _) = root.split_off(root.min_partition_units())?;
+        let stream = one.create_stream(StreamPriority::Normal)?;
+        let sibling = one.create_stream(StreamPriority::Normal)?;
+        let foreign = other.create_stream(StreamPriority::Normal)?;
+        let dst = alloc(&ctx, MemoryKind::Device);
+        let capture = ctx.graph_capture().unwrap();
+        capture.begin_capture(&*stream)?;
+        stream.memset_d8(at(&dst), 7, LEN)?;
+        let graph = capture.end_capture(&*stream)?;
+        drop(stream);
+        assert!(matches!(graph.launch(&*foreign), Err(KernelError::InvalidArgument { .. })));
+        assert!(matches!(graph.launch(&**ctx.default_stream()), Err(KernelError::InvalidArgument { .. })));
+        graph.launch(&*sibling)?;
+        sibling.synchronize()?;
+        assert_eq!(download(&ctx, &**ctx.default_stream(), &dst), [7; LEN]);
+        drop(graph);
+        free(&ctx, [dst]);
+    }
+    Ok(())
+}
+
 /// The state machine, and what must fail while a stream is capturing. After
 /// every kind of failure the stream is usable again.
 #[test]

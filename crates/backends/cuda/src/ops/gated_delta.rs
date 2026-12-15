@@ -510,8 +510,10 @@ impl GatedDeltaOps for CudaKernels {
                 return Ok(LaunchInfo::default());
             }
 
-            let vblocks =
-                v_blocks_for(vd as u32, (batch as u32) * (hv as u32), self.compute_units);
+            let compute_units = lc.stream.as_any().downcast_ref::<crate::stream::CudaStreamHandle>()
+                .and_then(crate::stream::CudaStreamHandle::green)
+                .map_or(self.compute_units, |green| green.units);
+            let vblocks = v_blocks_for(vd as u32, (batch as u32) * (hv as u32), compute_units);
 
             let args = crate::kernels::DecodeArgs {
                 q: data.q.ptr,

@@ -245,11 +245,6 @@ impl CudaGraphCapture {
     pub(crate) fn new(device: DeviceId, ctx: Arc<CudaContext>) -> Self {
         Self { device, ctx }
     }
-
-    /// Capture and instantiation act on the calling thread's current context.
-    fn bind(&self, op: &'static str) -> Result<()> {
-        self.ctx.bind_to_thread().map_err(|e| map_driver(op, e))
-    }
 }
 
 fn not_capturing(op: &'static str) -> KernelError {
@@ -263,7 +258,7 @@ impl GraphCapture for CudaGraphCapture {
     fn begin_capture(&self, stream: &dyn Stream) -> Result<()> {
         const OP: &str = "graph.begin_capture";
         let s = cuda_stream(OP, self.device, stream)?;
-        self.bind(OP)?;
+        let _binding = s.enter_context()?;
         if s.is_capturing(OP)? {
             return Err(KernelError::InvalidArgument {
                 op: OP,
@@ -281,7 +276,7 @@ impl GraphCapture for CudaGraphCapture {
     fn end_capture(&self, stream: &dyn Stream) -> Result<Box<dyn ExecutableGraph>> {
         const OP: &str = "graph.end_capture";
         let s = cuda_stream(OP, self.device, stream)?;
-        self.bind(OP)?;
+        let _binding = s.enter_context()?;
         if !s.is_capturing(OP)? {
             return Err(not_capturing(OP));
         }
@@ -302,6 +297,7 @@ impl GraphCapture for CudaGraphCapture {
         Ok(Box::new(CudaExecutableGraph {
             device: self.device,
             ctx: self.ctx.clone(),
+            green: s.green_owner(),
             exec,
             node_count,
         }))
@@ -310,7 +306,7 @@ impl GraphCapture for CudaGraphCapture {
     fn abort_capture(&self, stream: &dyn Stream) -> Result<()> {
         const OP: &str = "graph.abort_capture";
         let s = cuda_stream(OP, self.device, stream)?;
-        self.bind(OP)?;
+        let _binding = s.enter_context()?;
         if !s.is_capturing(OP)? {
             return Ok(());
         }
@@ -329,9 +325,9 @@ impl GraphCapture for CudaGraphCapture {
 /// An instantiated graph, launched with one `cuGraphLaunch`.
 pub(crate) struct CudaExecutableGraph {
     device: DeviceId,
-    /// Keeps the primary context alive for as long as the executable exists, and
-    /// is what `launch` and `drop` bind to the calling thread.
     ctx: Arc<CudaContext>,
+    /// The recording's execution context stays alive through graph destruction.
+    green: Option<Arc<crate::green::GreenCtx>>,
     exec: sys::CUgraphExec,
     node_count: usize,
 }
@@ -346,7 +342,13 @@ impl Drop for CudaExecutableGraph {
     fn drop(&mut self) {
         // Nothing useful to do with a failure while tearing down. The driver
         // defers the release past any launch still running.
-        let _ = self.ctx.bind_to_thread();
+        let _binding = match &self.green {
+            Some(green) => green.enter("graph.destroy").ok(),
+            None => {
+                let _ = self.ctx.bind_to_thread();
+                None
+            }
+        };
         let _ = unsafe { sys::cuGraphExecDestroy(self.exec) };
     }
 }
@@ -355,7 +357,19 @@ impl ExecutableGraph for CudaExecutableGraph {
     fn launch(&self, stream: &dyn Stream) -> Result<()> {
         const OP: &str = "graph.launch";
         let s = cuda_stream(OP, self.device, stream)?;
-        self.ctx.bind_to_thread().map_err(|e| map_driver(OP, e))?;
+        // The launch stream orders a graph but does not retarget its nodes.
+        let same = match (self.green.as_deref(), s.green()) {
+            (Some(captured), Some(current)) => std::ptr::eq(captured, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "capture and replay use different compute partitions".into(),
+            });
+        }
+        let _binding = s.enter_context()?;
         check(OP, unsafe { sys::cuGraphLaunch(self.exec, s.raw()) })
     }
 

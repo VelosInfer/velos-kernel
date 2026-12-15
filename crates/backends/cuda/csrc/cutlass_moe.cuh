@@ -26,6 +26,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -287,6 +288,7 @@ struct GroupGemmCall {
   void* workspace;
   size_t workspace_bytes;
   cudaStream_t stream;
+  int partition_sms = 0;
 };
 
 /// Clusters of `GemmKernel` that can be resident on `device` at once, for the
@@ -421,10 +423,16 @@ int cutlass_group_gemm_caller(const GroupGemmCall& c, bool pdl = true) {
   const void* kernel = reinterpret_cast<const void*>(cutlass::device_kernel<GemmKernel>);
   err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   if (err != cudaSuccess) return static_cast<int>(err);
+  using ClusterShape = typename GemmKernel::ClusterShape;
+  constexpr int cluster_size = cute::size(ClusterShape{});
   int clusters = 0;
   err = max_active_clusters<GemmKernel>(device, smem, clusters);
   if (err != cudaSuccess) return static_cast<int>(err);
-  const cutlass::KernelHardwareInfo hw_info{device, sm_count, clusters};
+  // Allocate scratch for a whole-device launch so it can be reused across
+  // placements. Give the persistent scheduler the SM count of this stream.
+  const int launch_sms = c.partition_sms > 0 ? std::min(c.partition_sms, sm_count) : sm_count;
+  const cutlass::KernelHardwareInfo hw_info{device, launch_sms,
+                                            std::min(clusters, launch_sms / cluster_size)};
 
   typename GemmKernel::Arguments args{cutlass::gemm::GemmUniversalMode::kGrouped,
                                       ProblemShape{groups, problem_sizes, nullptr},
@@ -435,7 +443,6 @@ int cutlass_group_gemm_caller(const GroupGemmCall& c, bool pdl = true) {
   }
   typename GemmKernel::Params params = GemmKernel::to_underlying_arguments(args, cutlass_ws);
 
-  using ClusterShape = typename GemmKernel::ClusterShape;
   cudaLaunchAttribute attrs[2] = {};
   attrs[0].id = cudaLaunchAttributeClusterDimension;
   attrs[0].val.clusterDim.x = cute::size<0>(ClusterShape{});
