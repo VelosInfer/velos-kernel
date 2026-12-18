@@ -192,9 +192,8 @@ impl KernelBackend for CudaBackend {
 ///   device, so claiming availability would only make `select_best` pick a
 ///   backend that fails on first use.
 /// - **Linux** — device nodes. `/dev/nvidiactl` exists only once the kernel
-///   module is loaded, and `/dev/nvidia0` only once at least one device is
-///   exposed to this mount namespace, which is what makes the probe correct
-///   inside a container that was given no GPUs.
+///   module is loaded. Containers can expose any subset of numbered GPU
+///   nodes, retaining host indices even when CUDA renumbers them from zero.
 /// - **other platforms** — assumed present; there is no equally cheap probe, so
 ///   the authoritative answers remain [`KernelBackend::devices`] (empty list)
 ///   and [`KernelBackend::open`] (error).
@@ -232,7 +231,27 @@ fn driver_visible() -> bool {
 fn driver_visible() -> bool {
     use std::path::Path;
 
-    Path::new("/dev/nvidiactl").exists() && Path::new("/dev/nvidia0").exists()
+    Path::new("/dev/nvidiactl").exists()
+        && std::fs::read_dir("/dev").is_ok_and(|entries| {
+            entries.flatten().any(|entry| is_gpu_node(entry.file_name().as_encoded_bytes()))
+        })
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn is_gpu_node(name: &[u8]) -> bool {
+    name.strip_prefix(b"nvidia")
+        .is_some_and(|index| !index.is_empty() && index.iter().all(u8::is_ascii_digit))
+}
+
+#[cfg(all(test, feature = "cuda", target_os = "linux"))]
+#[test]
+fn gpu_nodes_need_not_start_at_zero() {
+    for name in ["nvidia0", "nvidia1", "nvidia12"] {
+        assert!(is_gpu_node(name.as_bytes()));
+    }
+    for name in ["nvidia", "nvidiactl", "nvidia-uvm", "nvidia-caps", "nvidia0foo", "foo1"] {
+        assert!(!is_gpu_node(name.as_bytes()));
+    }
 }
 
 /// No cheap probe available; defer the verdict to `devices()` / `open()`.
