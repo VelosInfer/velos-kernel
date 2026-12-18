@@ -163,7 +163,7 @@ impl CutCtx {
         })?;
         let mut green = GreenCtx { raw, current: std::ptr::null_mut(), units, cublas: None };
         check(op, unsafe { sys::cuCtxFromGreenCtx(&mut green.current, green.raw) })?;
-        green.cublas = Some(crate::ffi::cublas::Cublas::for_current_context());
+        green.cublas = Some(crate::ffi::cublas::Cublas::for_current_context(units));
         Ok(Arc::new(CudaPartition {
             cut: self.clone(),
             units,

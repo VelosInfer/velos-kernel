@@ -134,16 +134,14 @@ fn read_bf16(ptr: DevicePtr, n: usize) -> Vec<f32> {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn execute(
     ctx: &Arc<dyn DeviceContext>,
-    m: usize,
-    n: usize,
-    k: usize,
+    stream: Arc<dyn Stream>,
+    (m, n, k): (usize, usize, usize),
     a: &[f32],
     b: &[f32],
     scratch: bool,
 ) -> Result<Vec<Vec<f32>>> {
     let device = ctx.device();
 
-    let stream = Arc::clone(ctx.default_stream());
     let exec = Executor::new(Arc::clone(ctx), Arc::clone(&stream));
 
     let mut arena = Arena::new(&**ctx);
@@ -225,7 +223,9 @@ fn run_case(name: &str, m: usize, n: usize, k: usize) -> Result<()> {
             let cuda_ctx = backend.open(device)?;
             let want = reference(m, n, k, &a, &b);
             for scratch in [false, true] {
-                for (i, out) in execute(&cuda_ctx, m, n, k, &a, &b, scratch)?.iter().enumerate() {
+                let stream = Arc::clone(cuda_ctx.default_stream());
+                let outputs = execute(&cuda_ctx, stream, (m, n, k), &a, &b, scratch)?;
+                for (i, out) in outputs.iter().enumerate() {
                     let label = format!("cuda:{name}:scratch={scratch}:{i}");
                     let err = assert_close(&label, out, &want, TOL);
                     eprintln!("[{label}] ok — matches f32 reference within {err:.2e}");
@@ -233,6 +233,36 @@ fn run_case(name: &str, m: usize, n: usize, k: usize) -> Result<()> {
             }
         } else {
             eprintln!("[cuda:{name}] no CUDA device visible — skipping");
+        }
+    }
+    Ok(())
+}
+
+/// Exercise both halves of the same split with independent lazy cuBLAS handles.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device with Green Context support"]
+fn green_gemm_matches_reference() -> Result<()> {
+    use hal_api::stream::StreamPriority;
+    use hal_api_cuda::CudaBackend;
+
+    let device = CudaBackend.devices()?[0];
+    let ctx = CudaBackend.open(device)?;
+    let root = ctx.root_partition().expect("requires Green Contexts");
+    let (small, large) = root.split_off(1)?;
+    let (m, n, k) = (257, 256, 256);
+    let input = |start: usize, len: usize| {
+        (start..start + len).map(|i| bf16::from_f32(sample(i)).to_f32()).collect::<Vec<_>>()
+    };
+    let a = input(0, m * k);
+    let b = input(m * k, n * k);
+    let want = reference(m, n, k, &a, &b);
+    for part in [large, small] {
+        let stream = part.create_stream(StreamPriority::Normal)?;
+        let label = format!("green:{} SM", part.compute_units());
+        for out in execute(&ctx, stream, (m, n, k), &a, &b, true)? {
+            let err = assert_close(&label, &out, &want, TOL);
+            eprintln!("[{label}] max abs error {err:.2e}");
         }
     }
     Ok(())
