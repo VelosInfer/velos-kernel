@@ -107,6 +107,8 @@ const WORKSPACE_ALIGN: u64 = 256;
 /// path.
 pub(crate) struct Cublas {
     ctx: Option<Arc<CudaContext>>,
+    // Green Contexts share the physical device but own only a subset of its SMs.
+    sm_target: Option<u32>,
     state: Mutex<Option<State>>,
 }
 
@@ -125,13 +127,13 @@ unsafe impl Send for State {}
 
 impl Cublas {
     pub(crate) fn new(ctx: Arc<CudaContext>) -> Self {
-        Self { ctx: Some(ctx), state: Mutex::new(None) }
+        Self { ctx: Some(ctx), sm_target: None, state: Mutex::new(None) }
     }
 
     /// Owned by a Green Context. Every call and destruction occurs while that
     /// context is current on the stream's worker thread.
-    pub(crate) fn for_current_context() -> Self {
-        Self { ctx: None, state: Mutex::new(None) }
+    pub(crate) fn for_current_context(units: u32) -> Self {
+        Self { ctx: None, sm_target: Some(units), state: Mutex::new(None) }
     }
 }
 
@@ -231,6 +233,17 @@ impl Cublas {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.is_none() {
             let handle = cublas::create_handle().map_err(|e| cublas_error(OP, e))?;
+            if let Some(units) = self.sm_target {
+                // Set once per partition, before algorithm selection or graph capture.
+                // SAFETY: this new handle belongs to the current Green Context. The
+                // driver returned its SM count, bounded by the device's int attribute.
+                let status = unsafe { cublas_sys::cublasSetSmCountTarget(handle, units as c_int) };
+                if let Err(err) = check_cublas("cublasSetSmCountTarget", status.result()) {
+                    // SAFETY: the handle has not been published or used for a launch.
+                    let _ = unsafe { cublas::destroy_handle(handle) };
+                    return Err(err);
+                }
+            }
             *guard = Some(State { handle, stream: None, workspace: (0, 0) });
         }
         let st = guard.as_mut().expect("created above");
