@@ -122,12 +122,15 @@ constexpr int kConvTile = 64;
 /// needs no ordering against the other tiles. The state is the last `W - 1`
 /// inputs, taken from `x` directly (or from the old state when the sequence is
 /// shorter than that).
-template <typename E>
+// Qwen3.5 uses four taps. A static width lets the compiler keep just three
+// previous samples and remove the per-token width checks. Zero selects the
+// dynamic path for every other supported width.
+template <typename E, int FixedWidth>
 __global__ void causal_conv1d_kernel(const E* __restrict__ x, int64_t x_stride,
                                      const E* __restrict__ weight, E* __restrict__ out_q,
                                      E* __restrict__ out_k, E* __restrict__ out_v, int cq, int ck,
                                      E* pool, const int* __restrict__ cu,
-                                     const int* __restrict__ slots, int channels, int width,
+                                     const int* __restrict__ slots, int channels, int runtime_width,
                                      int use_initial, int silu) {
   pdl_wait();
   const int c = blockIdx.x * kConvThreads + threadIdx.x;
@@ -143,6 +146,7 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, int64_t x_stride,
   const bool first = blockIdx.y == 0;
   if (ts >= t1 && !first) return;
   const int te = min(ts + kConvTile, t1);
+  const int width = FixedWidth ? FixedWidth : runtime_width;
   const int wm1 = width - 1;
   // A negative slot is a padding sequence: it starts from zeros and keeps nothing.
   const int slot = slots[seq];
@@ -209,6 +213,143 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, int64_t x_stride,
   }
 }
 
+struct alignas(8) Bf16x4 {
+  __nv_bfloat16 x[4];
+};
+
+inline bool pack_aligned(const void* p) {
+  return reinterpret_cast<uintptr_t>(p) % alignof(Bf16x4) == 0;
+}
+
+/// Eight lanes per 128-wide row. Lane i replaces scalar lanes 4*i..4*i+3.
+/// Keep the same four products per scalar lane and the same XOR reduction
+/// order as warp_sum, including the last two stages within each pack.
+constexpr int kNormGroup = 8;
+__global__ void rms_norm_gated_kernel_bf16x4(const Bf16x4* x, const Bf16x4* gate,
+                                            const Bf16x4* w, Bf16x4* out, int64_t rows,
+                                            int heads, int64_t gate_stride, float eps) {
+  pdl_wait();
+  const int64_t row = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / kNormGroup;
+  if (row >= rows) return;
+  const int lane = threadIdx.x % kNormGroup;
+  const unsigned mask = 0xffu << ((threadIdx.x % kLanes) / kNormGroup * kNormGroup);
+  const Bf16x4* gr = gate + (row / heads) * gate_stride + (row % heads) * 32;
+
+  // All reads precede the stores so the output may alias the input.
+  float sq[4] = {}, value[4][4], g[4][4], weight[4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int col = i * kNormGroup + lane;
+    const Bf16x4 xv = x[row * 32 + col], gv = gr[col], wv = w[col];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float v = __bfloat162float(xv.x[j]);
+      sq[j] += v * v;
+      value[i][j] = v;
+      g[i][j] = __bfloat162float(gv.x[j]);
+      weight[i][j] = __bfloat162float(wv.x[j]);
+    }
+  }
+#pragma unroll
+  for (int offset = kNormGroup / 2; offset > 0; offset >>= 1) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sq[j] += __shfl_xor_sync(mask, sq[j], offset, kNormGroup);
+  }
+  const float sum_sq = (sq[0] + sq[2]) + (sq[1] + sq[3]);
+  const float inv = 1.0f / sqrtf(sum_sq / 128.0f + eps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    Bf16x4 result;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float z = g[i][j];
+      const float silu = z / (1.0f + expf(-z));
+      result.x[j] = __float2bfloat16(value[i][j] * inv * weight[i][j] * silu);
+    }
+    out[row * 32 + i * kNormGroup + lane] = result;
+  }
+}
+
+/// Four adjacent bf16 channels per thread. The input and split outputs are
+/// contiguous across channels. Weights and pool slots stay channel-major.
+constexpr int kPackTile = 16;
+
+__global__ void causal_conv1d_kernel_bf16x4(const Bf16x4* __restrict__ x, int64_t stride,
+                                    const __nv_bfloat16* __restrict__ weight, Bf16x4* out_q,
+                                    Bf16x4* out_k, Bf16x4* out_v, int cq, int ck,
+                                    __nv_bfloat16* pool, const int* cu, const int* slots,
+                                    int packs, int use_initial) {
+  pdl_wait();
+  const int c = blockIdx.x * kConvThreads + threadIdx.x;
+  const int seq = blockIdx.z;
+  const int start = cu[seq], end = cu[seq + 1];
+  const int ts = start + blockIdx.y * kPackTile;
+  const bool first = blockIdx.y == 0;
+  if (c >= packs || (!first && ts >= end)) return;
+
+  Bf16x4* out = c < cq ? out_q : c < cq + ck ? out_k : out_v;
+  const int oc = c < cq ? c : c < cq + ck ? c - cq : c - cq - ck;
+  const int64_t ow = c < cq ? cq : c < cq + ck ? ck : packs - cq - ck;
+  const int slot = slots[seq];
+  auto* state = slot < 0 ? nullptr : pool + ((int64_t)slot * packs + c) * 12;
+  float tap[4][4], win[3][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) tap[j][i] = __bfloat162float(weight[((int64_t)c * 4 + i) * 4 + j]);
+  }
+
+  // Only tile zero touches the state. All later tiles have three input rows
+  // available immediately before their first token.
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    Bf16x4 z{};
+    if (!first) {
+      z = x[(ts - 3 + j) * stride + c];
+    } else if (use_initial && state) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) z.x[i] = state[i * 3 + j];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) win[j][i] = __bfloat162float(z.x[i]);
+  }
+
+#pragma unroll 4
+  for (int t = ts; t < min(end, ts + kPackTile); ++t) {
+    const Bf16x4 cur = x[t * stride + c];
+    Bf16x4 result;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float v = __bfloat162float(cur.x[i]);
+      float acc = tap[3][i] * v;
+      acc += tap[0][i] * win[0][i];
+      acc += tap[1][i] * win[1][i];
+      acc += tap[2][i] * win[2][i];
+      result.x[i] = __float2bfloat16(acc / (1.0f + expf(-acc)));
+      win[0][i] = win[1][i];
+      win[1][i] = win[2][i];
+      win[2][i] = v;
+    }
+    out[t * ow + oc] = result;
+  }
+
+  // For short sequences the rolling window includes any retained initial state.
+  if (first && state) {
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      Bf16x4 z;
+      if (end - start > kPackTile) {
+        z = x[(end - 3 + j) * stride + c];
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) z.x[i] = __float2bfloat16(win[j][i]);
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) state[i * 3 + j] = z.x[i];
+    }
+  }
+}
+
 /// Calls `f` with a null pointer of the storage type `dtype` names, or reports
 /// `kErrUnknownDtype`.
 template <typename F>
@@ -253,6 +394,15 @@ extern "C" int velos_rms_norm_gated(const void* x, const void* gate, const void*
                                     int64_t rows, int hidden, int heads, int64_t gate_stride,
                                     float eps, int dtype, void* stream) {
   if (rows == 0 || hidden == 0) return 0;
+  // Keep the warp-per-row path for small launches and unaligned windows.
+  if (dtype == kDtypeBf16 && hidden == 128 && rows >= 512 && gate_stride % 4 == 0 &&
+      pack_aligned(x) && pack_aligned(gate) && pack_aligned(weight) && pack_aligned(out)) {
+    rms_norm_gated_kernel_bf16x4
+        <<<blocks_for(rows, kBlockThreads / kNormGroup), kBlockThreads, 0, (cudaStream_t)stream>>>(
+            (const Bf16x4*)x, (const Bf16x4*)gate, (const Bf16x4*)weight, (Bf16x4*)out,
+            rows, heads, gate_stride / 4, eps);
+    return (int)cudaGetLastError();
+  }
   return by_dtype(dtype, [&](auto* tag) {
     using E = std::remove_pointer_t<decltype(tag)>;
     rms_norm_gated_kernel<E>
@@ -283,12 +433,24 @@ extern "C" int velos_causal_conv1d(const void* x, int64_t x_stride, const void* 
                                    int use_initial_state, int silu, int dtype, void* stream) {
   if (width < 1 || width > kMaxConvWidth) return kErrConvWidth;
   if (num_sequences == 0 || channels == 0) return 0;
+  if (dtype == kDtypeBf16 && width == 4 && silu && max_seq_len > 1 &&
+      (channels | cq | ck | x_stride) % 4 == 0 &&
+      pack_aligned(x) && pack_aligned(out_q) && pack_aligned(out_k) && pack_aligned(out_v)) {
+    const dim3 packed_grid((unsigned)blocks_for(channels / 4, kConvThreads),
+                           (unsigned)blocks_for(max_seq_len, kPackTile), (unsigned)num_sequences);
+    causal_conv1d_kernel_bf16x4<<<packed_grid, kConvThreads, 0, (cudaStream_t)stream>>>(
+        (const Bf16x4*)x, x_stride / 4, (const __nv_bfloat16*)weight,
+        (Bf16x4*)out_q, (Bf16x4*)out_k, (Bf16x4*)out_v, cq / 4, ck / 4,
+        (__nv_bfloat16*)pool, cu_seqlens, state_indices, channels / 4, use_initial_state);
+    return (int)cudaGetLastError();
+  }
   const dim3 grid((unsigned)blocks_for(channels, kConvThreads),
                   (unsigned)(max_seq_len > 0 ? blocks_for(max_seq_len, kConvTile) : 1),
                   (unsigned)num_sequences);
   return by_dtype(dtype, [&](auto* tag) {
     using E = std::remove_pointer_t<decltype(tag)>;
-    causal_conv1d_kernel<E><<<grid, kConvThreads, 0, (cudaStream_t)stream>>>(
+    auto kernel = width == 4 ? causal_conv1d_kernel<E, 4> : causal_conv1d_kernel<E, 0>;
+    kernel<<<grid, kConvThreads, 0, (cudaStream_t)stream>>>(
         (const E*)x, x_stride, (const E*)weight, (E*)out_q, (E*)out_k, (E*)out_v, cq, ck,
         (E*)pool, cu_seqlens, state_indices, channels, width, use_initial_state, silu);
     return (int)cudaGetLastError();
