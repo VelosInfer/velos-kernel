@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 #include "common.cuh"
 
@@ -125,7 +126,12 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
     tSrS(i) = (use_initial_state && has_state) ? slab[get<0>(rc) * kK + get<1>(rc)] : 0.0f;
   }
 
-  auto issue_stage = [&](int c, int n, int buf) {
+  // Specialize the steady-state copy for full chunks. Only the prologue and
+  // the final partial chunk need per-row predicates and zero padding.
+  auto issue_stage = [&](int c, int n, int buf, auto full) {
+    // Same compact head-major order as the prep kernel. Use the actual
+    // number of rows in the final chunk so adjacent sequences never overlap.
+    const size_t head_row = (size_t)c * hv + static_cast<size_t>(h) * n;
     char* const st = smem + buf * kStageBytes;
     Tensor sBq = make_tensor(make_smem_ptr(reinterpret_cast<bf16*>(st + kOffBq)), SmemLayoutBq{});
     Tensor sK = make_tensor(make_smem_ptr(reinterpret_cast<bf16*>(st + kOffK)), SmemLayoutK{});
@@ -135,43 +141,43 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
       const int r = i >> 4, c8 = i & 15;
       const bool is_w = r < kC;
       const int tok = is_w ? r : r - kC;
-      const bool ok = tok < n;
-      const bf16* src = is_w ? (const bf16*)(w_scr + ((size_t)(c + tok) * hv + h) * kK + c8 * 8)
+      const bool ok = decltype(full)::value || tok < n;
+      const bf16* src = is_w ? (const bf16*)(w_scr + (head_row + tok) * kK + c8 * 8)
                              : (const bf16*)(q + ((size_t)(c + tok) * nq + qh) * kK + c8 * 8);
       cp_async16(&sBq(r, c8 * 8), ok ? (const void*)src : (const void*)q, ok ? 16 : 0);
     }
     for (int i = tid; i < kC * 16; i += kThreads) {
       const int tok = i >> 4, c8 = i & 15;
-      const bool ok = tok < n;
+      const bool ok = decltype(full)::value || tok < n;
       cp_async16(&sK(c8 * 8, tok),
                  ok ? (const void*)(k + ((size_t)(c + tok) * nk + kh) * kK + c8 * 8) : (const void*)k,
                  ok ? 16 : 0);
     }
     for (int i = tid; i < kC * 8; i += kThreads) {
       const int tok = i >> 3, c8 = i & 7;
-      const bool ok = tok < n;
+      const bool ok = decltype(full)::value || tok < n;
       cp_async16(&sA(tok, c8 * 8),
-                 ok ? (const void*)(a_scr + ((size_t)(c + tok) * hv + h) * kC + c8 * 8) : (const void*)a_scr,
+                 ok ? (const void*)(a_scr + (head_row + tok) * kC + c8 * 8) : (const void*)a_scr,
                  ok ? 16 : 0);
     }
     for (int i = tid; i < kC * 16; i += kThreads) {
       const int tok = i >> 4, c4 = i & 15;
-      const bool ok = tok < n;
+      const bool ok = decltype(full)::value || tok < n;
       cp_async16(sU + tok * kLdU + c4 * 4,
-                 ok ? (const void*)(u_scr + ((size_t)(c + tok) * hv + h) * kV + vb * kVS + c4 * 4)
+                 ok ? (const void*)(u_scr + (head_row + tok) * kV + vb * kVS + c4 * 4)
                     : (const void*)u_scr,
                  ok ? 16 : 0);
     }
     if (tid < kC) {
-      const bool ok = tid < n;
+      const bool ok = decltype(full)::value || tid < n;
       cp_async4(reinterpret_cast<float*>(st + kOffRawCum) + tid,
-                ok ? (const void*)(cum_scr + (size_t)(c + tid) * hv + h) : (const void*)cum_scr, ok ? 4 : 0);
+                ok ? (const void*)(cum_scr + head_row + tid) : (const void*)cum_scr, ok ? 4 : 0);
       cp_async4(reinterpret_cast<float*>(st + kOffRawBeta) + tid,
                 ok ? (const void*)(beta + (size_t)(c + tid) * hv + h) : (const void*)beta, ok ? 4 : 0);
     }
   };
 
-  if (t1 > t0) issue_stage(t0, (t1 - t0 < kC) ? (t1 - t0) : kC, 0);
+  if (t1 > t0) issue_stage(t0, (t1 - t0 < kC) ? (t1 - t0) : kC, 0, std::false_type{});
   cp_async_commit();
   int buf = 0;
 
@@ -186,17 +192,9 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
     cp_async_wait_all();
     cutlass::arch::fence_view_async_shared();
     __syncthreads();
-    if (tid < kC) {
-      const float* const rcum = reinterpret_cast<const float*>(st + kOffRawCum);
-      const float* const rbet = reinterpret_cast<const float*>(st + kOffRawBeta);
-      const float last = rcum[n - 1];
-      const float cv = (tid < n) ? rcum[tid] : last;
-      gam[tid] = expf(cv);
-      uwf[tid] = ((tid < n) ? rbet[tid] : 0.0f) * expf(last - cv);
-    }
-    if (c0 + kC < t1) issue_stage(c0 + kC, (t1 - c0 - kC < kC) ? (t1 - c0 - kC) : kC, buf ^ 1);
+    if (t1 - c0 >= 2 * kC) issue_stage(c0 + kC, kC, buf ^ 1, std::true_type{});
+    else if (t1 - c0 > kC) issue_stage(c0 + kC, t1 - c0 - kC, buf ^ 1, std::false_type{});
     cp_async_commit();
-    __syncthreads();
 
     // G1: R^T = S . [W;Q]^T
     Tensor tSrS_bf = make_tensor_like<bf16>(tSrS);
@@ -214,6 +212,16 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
       mma1.accumulate_ = GMMA::ScaleOut::One;
     }
     warpgroup_commit_batch();
+    // Decay factors are independent of G1. Compute them while WGMMA runs.
+    if (tid < kC) {
+      const float* const rcum = reinterpret_cast<const float*>(st + kOffRawCum);
+      const float* const rbet = reinterpret_cast<const float*>(st + kOffRawBeta);
+      const float last = rcum[n - 1];
+      const float cv = (tid < n) ? rcum[tid] : last;
+      gam[tid] = expf(cv);
+      uwf[tid] = ((tid < n) ? rbet[tid] : 0.0f) * expf(last - cv);
+    }
+    __syncthreads();
     warpgroup_wait<0>();
     warpgroup_fence_operand(tRrR);
 
@@ -235,7 +243,8 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
     CUTE_UNROLL
     for (int i = 0; i < size(tSrS); ++i) tSrS(i) *= gamma_last;
 
-    // G2: O^T += U^T . A^T and G3: S += Uw^T . K, issued back to back.
+    // G2 updates O and G3 updates S. Commit them separately so the output
+    // conversion and stores can overlap the independent state update.
     Tensor tOrO = make_tensor(tRrR.data() + 32, accL64);
     Tensor tBrA = thr2.partition_fragment_B(sA);
     Tensor tBrK = thr3.partition_fragment_B(sK);
@@ -248,14 +257,14 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
     for (int kb = 0; kb < size<2>(tUbA); ++kb) {
       cute::gemm(mma2, tUbA(_, _, kb), tBrA(_, _, kb), tOrO);
     }
+    warpgroup_commit_batch();
     CUTE_UNROLL
     for (int kb = 0; kb < size<2>(tUwA); ++kb) {
       cute::gemm(mma3, tUwA(_, _, kb), tBrK(_, _, kb), tSrS);
     }
     warpgroup_commit_batch();
-    warpgroup_wait<0>();
+    warpgroup_wait<1>();  // Only G3 may still be in flight.
     warpgroup_fence_operand(tOrO);
-    warpgroup_fence_operand(tSrS);
 
     CUTE_UNROLL
     for (int i = 0; i < 32; ++i) {
@@ -268,7 +277,9 @@ gdn_scan_sm90_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
       *reinterpret_cast<uint4*>(out + ((size_t)(c0 + tok) * hv + h) * kV + vb * kVS + c8 * 8) =
           *reinterpret_cast<const uint4*>(sO + tok * kLdO + c8 * 8);
     }
-    __syncthreads();
+    warpgroup_wait<0>();
+    warpgroup_fence_operand(tSrS);
+    // The next iteration synchronizes the CTA before reusing sO.
     buf ^= 1;
   }
 

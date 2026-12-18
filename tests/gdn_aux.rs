@@ -246,7 +246,7 @@ fn l2_norm_tolerates_aliasing() {
 #[test]
 fn rms_norm_gated_matches_cpu() {
     for dtype in DTYPES {
-        for (rows, hidden) in [(5, 128), (3, 96), (2, 1000)] {
+        for (rows, hidden) in [(5, 128), (515, 128), (3, 96), (2, 1000)] {
             for alias in [false, true] {
                 parity(&format!("rms_norm_gated {dtype:?} {rows}x{hidden} alias={alias}"), tol_of(dtype), |env, arena| {
                     let (s, dev) = (env.stream.as_ref(), env.device());
@@ -608,7 +608,14 @@ fn rms_norm_gated_reads_a_strided_gate() {
     for backend in [Env::with(CpuBackend), Env::with(CudaBackend)] {
         let env = backend.expect("backend");
         for dtype in DTYPES {
-            for (t, heads, hidden, lead, trail) in [(3, 4, 128, 64, 32), (1, 2, 96, 8, 0), (5, 1, 100, 0, 12), (4, 32, 128, 8192, 0)] {
+            for (t, heads, hidden, lead, trail) in [
+                (3, 4, 128, 64, 32),
+                (1, 2, 96, 8, 0),
+                (5, 1, 100, 0, 12),
+                (4, 32, 128, 8192, 0),
+                (17, 32, 128, 8192, 0),
+                (17, 32, 128, 2, 2),
+            ] {
                 let mut arena = Arena::new(&env.ctx);
                 let (s, dev) = (env.stream.as_ref(), env.device());
                 let (width, wide) = (heads * hidden, lead + heads * hidden + trail);
@@ -680,6 +687,24 @@ fn gdn_gating_reads_strided_a_and_b() {
                 let got = run(tview(fused, hv, &[t, hv], &st, dtype, dev), tview(fused, 0, &[t, hv], &st, dtype, dev));
                 assert_eq!(got, want, "{dtype:?} {t}x{hv}");
             }
+        }
+    }
+}
+
+/// Four-wide bf16 loads/stores, plus misaligned input and split-output fallbacks.
+/// Cover the seed window, padding, empty sequences and both sides of tile edges.
+#[test]
+fn conv_bf16_prefill_window_matches_cpu() {
+    let lengths = [0, 1, 2, 3, 15, 16, 17, 33, 129];
+    let slots = [3, 6, 1, 4, -1, 2, 0, 5, 7];
+    for init in [false, true] {
+        for (pad, split) in [(4, None), (4, Some((64, 64))), (2, None), (4, Some((63, 65)))] {
+            let mut sp = ConvSpec::new(DType::Bf16, &lengths, &slots, 4);
+            sp.c = 260;
+            sp.x_pad = pad;
+            sp.split = split;
+            sp.use_initial_state = init;
+            check_conv(&format!("bf16 init={init} pad={pad} split={split:?}"), &sp);
         }
     }
 }

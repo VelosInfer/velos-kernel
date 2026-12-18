@@ -122,7 +122,10 @@ constexpr size_t kPrepOffQf = kPrepOffMf + kC * kLdM * 4;           // f32  [C][
 constexpr size_t kPrepOffAb = kPrepOffQf + kC * kLdM * 4;           // bf16 [C][kLdV]
 constexpr size_t kPrepOffCum = kPrepOffAb + kC * kLdV * 2;          // f32  [C]
 constexpr size_t kPrepOffBet = kPrepOffCum + kC * 4;                // f32  [C]
-constexpr size_t kPrepSmemBytes = kPrepOffBet + kC * 4;
+constexpr size_t kPrepOffDecay = kPrepOffBet + kC * 4;              // f32  [C]
+constexpr size_t kPrepOffVs = kPrepOffDecay + kC * 4;               // bf16 [C][kLdK]
+constexpr size_t kPrepSmemBytes = kPrepOffVs + kC * kLdK * 2;
+static_assert(kV == kK, "V uses the same staging stride as K");
 
 /// Per (chunk, head): everything in a chunk that does not depend on the carried
 /// state. Grid (chunks of the longest sequence, heads, sequences); a block whose
@@ -138,11 +141,13 @@ gdn_chunk_prep_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
   extern __shared__ __align__(128) unsigned char smem[];
   bf16* const Ks = reinterpret_cast<bf16*>(smem + kPrepOffKs);
   bf16* const Qs = reinterpret_cast<bf16*>(smem + kPrepOffQs);
+  bf16* const Vs = reinterpret_cast<bf16*>(smem + kPrepOffVs);
   float* const Mf = reinterpret_cast<float*>(smem + kPrepOffMf);
   float* const Qf = reinterpret_cast<float*>(smem + kPrepOffQf);
   bf16* const Ab = reinterpret_cast<bf16*>(smem + kPrepOffAb);
   float* const cum = reinterpret_cast<float*>(smem + kPrepOffCum);
   float* const bet = reinterpret_cast<float*>(smem + kPrepOffBet);
+  float* const decay = reinterpret_cast<float*>(smem + kPrepOffDecay);
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -154,17 +159,24 @@ gdn_chunk_prep_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
   const int c0 = t0 + blockIdx.x * kC;
   if (c0 >= t1) return;
   const int n = (t1 - c0 < kC) ? (t1 - c0) : kC;
+  // Keep each head's rows together within a chunk, including the final
+  // partial chunk. The next chunk still starts at (c0 + n) * hv.
+  const size_t head_row = (size_t)c0 * hv + static_cast<size_t>(h) * n;
   const int qh = h / (hv / nq);
   const int kh = h / (hv / nk);
   const int vh = h / (hv / nv);
 
+  // Stage V alongside K and Q so the solve below reads its 64 rows from
+  // shared memory instead of issuing a strided global load for each row.
   for (int i = tid; i < kC * (kK / 8); i += kThreads) {
     const int r = i / (kK / 8), c8 = i % (kK / 8);
-    uint4 kv = make_uint4(0, 0, 0, 0), qv = kv;
+    uint4 kv = make_uint4(0, 0, 0, 0), qv = kv, vv = kv;
     if (r < n) {
+      vv = load_vec(v + ((size_t)(c0 + r) * nv + vh) * kV + c8 * 8);
       kv = load_vec(k + ((size_t)(c0 + r) * nk + kh) * kK + c8 * 8);
       qv = load_vec(q + ((size_t)(c0 + r) * nq + qh) * kK + c8 * 8);
     }
+    *reinterpret_cast<uint4*>(Vs + r * kLdK + c8 * 8) = vv;
     *reinterpret_cast<uint4*>(Ks + r * kLdK + c8 * 8) = kv;
     *reinterpret_cast<uint4*>(Qs + r * kLdK + c8 * 8) = qv;
   }
@@ -187,10 +199,13 @@ gdn_chunk_prep_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
       }
     }
     s1 += __shfl_sync(0xffffffffu, s0, 31);
+    // Each token shares this scale across all key channels.
+    decay[i0] = expf(s0);
+    decay[i1] = expf(s1);
     cum[i0] = s0;
     cum[i1] = s1;
-    if (i0 < n) cum_out[(size_t)(c0 + i0) * hv + h] = s0;
-    if (i1 < n) cum_out[(size_t)(c0 + i1) * hv + h] = s1;
+    if (i0 < n) cum_out[head_row + i0] = s0;
+    if (i1 < n) cum_out[head_row + i1] = s1;
   }
   __syncthreads();
 
@@ -213,7 +228,7 @@ gdn_chunk_prep_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
   __syncthreads();
   for (int i = tid; i < n * (kC / 8); i += kThreads) {
     const int r = i >> 3, c8 = i & 7;
-    *reinterpret_cast<uint4*>(a_out + ((size_t)(c0 + r) * hv + h) * kC + c8 * 8) =
+    *reinterpret_cast<uint4*>(a_out + (head_row + r) * kC + c8 * 8) =
         *reinterpret_cast<const uint4*>(Ab + r * kLdV + c8 * 8);
   }
 
@@ -225,12 +240,10 @@ gdn_chunk_prep_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
   float x[kC];
   if (is_u) {
 #pragma unroll
-    for (int i = 0; i < kC; ++i) {
-      x[i] = (i < n) ? __bfloat162float(v[((size_t)(c0 + i) * nv + vh) * kV + col]) : 0.0f;
-    }
+    for (int i = 0; i < kC; ++i) x[i] = __bfloat162float(Vs[i * kLdK + col]);
   } else {
 #pragma unroll
-    for (int i = 0; i < kC; ++i) x[i] = expf(cum[i]) * __bfloat162float(Ks[i * kLdK + col]);
+    for (int i = 0; i < kC; ++i) x[i] = decay[i] * __bfloat162float(Ks[i * kLdK + col]);
   }
 #pragma unroll
   for (int i = 0; i < kC; ++i) {
@@ -251,7 +264,7 @@ gdn_chunk_prep_kernel(const bf16* __restrict__ q, const bf16* __restrict__ k,
 #pragma unroll
   for (int i = 0; i < kC; ++i) {
     if (i < n) {
-      const size_t row = (size_t)(c0 + i) * hv + h;
+      const size_t row = head_row + i;
       if (is_u) {
         u_out[row * kV + col] = x[i];
       } else {
