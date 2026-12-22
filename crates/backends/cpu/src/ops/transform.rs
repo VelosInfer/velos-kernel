@@ -18,7 +18,9 @@
 use hal_api::dtype::DType;
 use hal_api::element::Element;
 use hal_api::error::{KernelError, Result};
-use hal_api::ops::transform::{check_embedding, check_paged_kv_append, PagedKvAppend, TransformOps};
+use hal_api::ops::transform::{
+    check_embedding, check_embedding_fp8, check_paged_kv_append, PagedKvAppend, TransformOps,
+};
 use hal_api::shape::{Layout, Strides, MAX_RANK};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
@@ -234,6 +236,83 @@ impl TransformOps for CpuKernels {
             }
         }
         Ok(LaunchInfo::with_variant("scalar_paged_kv_append"))
+    }
+
+    fn embedding_fp8(
+        &self,
+        out: TensorMut<'_>,
+        table: TensorRef<'_>,
+        scale: TensorRef<'_>,
+        ids: TensorRef<'_>,
+        vocab_start: u32,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        let d = check_embedding_fp8("embedding_fp8", self.device, &out, &table, &scale, &ids)?;
+        if d.tokens == 0 {
+            return Ok(LaunchInfo::with_variant("scalar_embedding_fp8"));
+        }
+        let scale_val = unsafe {
+            match scale.desc.dtype {
+                DType::F32 => (host_ptr(scale.ptr) as *const f32).read_unaligned(),
+                DType::Bf16 => (host_ptr(scale.ptr) as *const hal_api::element::bf16)
+                    .read_unaligned()
+                    .to_f32(),
+                other => {
+                    return Err(KernelError::UnsupportedConfig {
+                        op: "embedding_fp8",
+                        detail: format!("unsupported scale dtype {other:?}"),
+                    })
+                }
+            }
+        };
+        let t = host_ptr(table.ptr) as *const u8;
+        let ids_p = host_ptr(ids.ptr) as *const i32;
+        let o = host_ptr(out.ptr);
+        unsafe {
+            use hal_api::element::{bf16, f16};
+            match out.desc.dtype {
+                DType::F32 => embedding_fp8_run::<f32>(o, t, scale_val, ids_p, vocab_start, d.rows, d.width, d.tokens),
+                DType::F16 => embedding_fp8_run::<f16>(o, t, scale_val, ids_p, vocab_start, d.rows, d.width, d.tokens),
+                DType::Bf16 => embedding_fp8_run::<bf16>(o, t, scale_val, ids_p, vocab_start, d.rows, d.width, d.tokens),
+                other => {
+                    return Err(KernelError::UnsupportedConfig {
+                        op: "embedding_fp8",
+                        detail: format!("unsupported out dtype {other:?}"),
+                    })
+                }
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar_embedding_fp8"))
+    }
+}
+
+/// Gathers and dequantises OCP FP8 `E4M3` embedding rows into element type `E`.
+unsafe fn embedding_fp8_run<E: Element>(
+    out: *mut u8,
+    table: *const u8,
+    scale: f32,
+    ids: *const i32,
+    vocab_start: u32,
+    rows: usize,
+    width: usize,
+    tokens: usize,
+) {
+    let out = out as *mut E;
+    for tok in 0..tokens {
+        unsafe {
+            let id = ids.add(tok).read_unaligned();
+            let dst = out.add(tok * width);
+            let row = i64::from(id) - i64::from(vocab_start);
+            if id >= 0 && (0..rows as i64).contains(&row) {
+                let src = table.add(row as usize * width);
+                for c in 0..width {
+                    let v = super::fp8::fp8_e4m3_to_f32(*src.add(c)) * scale;
+                    *dst.add(c) = E::from_f32(v);
+                }
+            } else {
+                core::ptr::write_bytes(dst, 0, width);
+            }
+        }
     }
 }
 

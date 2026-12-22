@@ -101,6 +101,21 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    fn velos_rms_norm_gated_act(
+        x: *const c_void,
+        gate: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        rows: i64,
+        hidden: i32,
+        heads: i32,
+        gate_stride: i64,
+        eps: f32,
+        use_sigmoid: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     fn velos_gdn_gating(
         a: *const c_void,
         b: *const c_void,
@@ -132,6 +147,29 @@ unsafe extern "C" {
         max_seq_len: i32,
         channels: i32,
         width: i32,
+        use_initial_state: i32,
+        silu: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_causal_conv1d_dilated(
+        x: *const c_void,
+        x_stride: i64,
+        weight: *const c_void,
+        out_q: *mut c_void,
+        out_k: *mut c_void,
+        out_v: *mut c_void,
+        cq: i32,
+        ck: i32,
+        pool: *mut c_void,
+        cu_seqlens: *const i32,
+        state_indices: *const i32,
+        num_sequences: i32,
+        max_seq_len: i32,
+        channels: i32,
+        width: i32,
+        dilation: i32,
         use_initial_state: i32,
         silu: i32,
         dtype: i32,
@@ -395,6 +433,10 @@ pub(crate) fn gated_delta_prefill(
 /// (`kMaxConvWidth`).
 pub(crate) const MAX_CONV_WIDTH: usize = 8;
 
+/// Largest rolling state `(width - 1) * dilation` the dilated conv kernel
+/// supports (`kMaxDilatedStateLen`).
+pub(crate) const MAX_DILATED_STATE_LEN: usize = 64;
+
 /// Selects the C ABI dtype code and variant name for the auxiliary kernels in
 /// `csrc/gdn_aux.cu`, which instantiate the same three storage dtypes.
 fn aux_dtype(
@@ -507,6 +549,37 @@ pub(crate) fn rms_norm_gated(
     Ok(variant)
 }
 
+/// Enqueues `rms_norm(x) * w * act(gate)` (`act = silu | sigmoid`) on `stream`;
+/// `out` may alias `x`.
+pub(crate) fn rms_norm_gated_with_act(
+    op: &'static str,
+    a: &GatedNormArgs,
+    use_sigmoid: bool,
+    stream: sys::CUstream,
+) -> Result<&'static str> {
+    let (dtype, variant) =
+        aux_dtype(op, a.dtype, ["warp_row_f32", "warp_row_f16", "warp_row_bf16"])?;
+    // SAFETY: as for `rms_norm_gated`; `use_sigmoid` selects logistic sigmoid vs SiLU.
+    let status = unsafe {
+        velos_rms_norm_gated_act(
+            addr(a.x) as *const c_void,
+            addr(a.gate) as *const c_void,
+            addr(a.weight) as *const c_void,
+            addr(a.out) as *mut c_void,
+            a.rows as i64,
+            a.hidden as i32,
+            a.heads as i32,
+            a.gate_stride as i64,
+            a.eps,
+            i32::from(use_sigmoid),
+            dtype,
+            stream as *mut c_void,
+        )
+    };
+    check_aux(op, status)?;
+    Ok(variant)
+}
+
 /// Validated operands of [`gdn_gating`].
 pub(crate) struct GatingArgs {
     pub(crate) a: DevicePtr,
@@ -578,6 +651,7 @@ pub(crate) struct ConvArgs {
     pub(crate) max_seq_len: usize,
     pub(crate) channels: usize,
     pub(crate) width: usize,
+    pub(crate) dilation: usize,
     pub(crate) use_initial_state: bool,
     pub(crate) silu: bool,
     pub(crate) dtype: DType,
@@ -595,28 +669,55 @@ pub(crate) fn causal_conv1d(
     // SAFETY: the entry point validated `cu_seqlens` and the distinct, in-range
     // `state_indices` on their host copies, so each (sequence, channel) owns its
     // state column and its token rows exclusively.
-    let status = unsafe {
-        velos_causal_conv1d(
-            addr(a.x) as *const c_void,
-            a.x_stride as i64,
-            addr(a.weight) as *const c_void,
-            addr(a.out_q) as *mut c_void,
-            addr(a.out_k) as *mut c_void,
-            addr(a.out_v) as *mut c_void,
-            a.c_q as i32,
-            a.c_k as i32,
-            addr(a.pool) as *mut c_void,
-            addr(a.cu_seqlens) as *const i32,
-            addr(a.state_indices) as *const i32,
-            a.num_sequences as i32,
-            a.max_seq_len as i32,
-            a.channels as i32,
-            a.width as i32,
-            i32::from(a.use_initial_state),
-            i32::from(a.silu),
-            dtype,
-            stream as *mut c_void,
-        )
+    let status = if a.dilation == 1 {
+        unsafe {
+            velos_causal_conv1d(
+                addr(a.x) as *const c_void,
+                a.x_stride as i64,
+                addr(a.weight) as *const c_void,
+                addr(a.out_q) as *mut c_void,
+                addr(a.out_k) as *mut c_void,
+                addr(a.out_v) as *mut c_void,
+                a.c_q as i32,
+                a.c_k as i32,
+                addr(a.pool) as *mut c_void,
+                addr(a.cu_seqlens) as *const i32,
+                addr(a.state_indices) as *const i32,
+                a.num_sequences as i32,
+                a.max_seq_len as i32,
+                a.channels as i32,
+                a.width as i32,
+                i32::from(a.use_initial_state),
+                i32::from(a.silu),
+                dtype,
+                stream as *mut c_void,
+            )
+        }
+    } else {
+        unsafe {
+            velos_causal_conv1d_dilated(
+                addr(a.x) as *const c_void,
+                a.x_stride as i64,
+                addr(a.weight) as *const c_void,
+                addr(a.out_q) as *mut c_void,
+                addr(a.out_k) as *mut c_void,
+                addr(a.out_v) as *mut c_void,
+                a.c_q as i32,
+                a.c_k as i32,
+                addr(a.pool) as *mut c_void,
+                addr(a.cu_seqlens) as *const i32,
+                addr(a.state_indices) as *const i32,
+                a.num_sequences as i32,
+                a.max_seq_len as i32,
+                a.channels as i32,
+                a.width as i32,
+                a.dilation as i32,
+                i32::from(a.use_initial_state),
+                i32::from(a.silu),
+                dtype,
+                stream as *mut c_void,
+            )
+        }
     };
     check_aux(op, status)?;
     Ok(variant)

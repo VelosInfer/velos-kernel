@@ -24,6 +24,8 @@ use super::CudaKernels;
 use crate::BACKEND_NAME;
 
 #[cfg(feature = "velos_kernels")]
+use hal_api::dtype::DType;
+#[cfg(feature = "velos_kernels")]
 use hal_api::shape::{Layout, Strides};
 #[cfg(feature = "velos_kernels")]
 use super::raw_stream;
@@ -195,6 +197,49 @@ impl TransformOps for CudaKernels {
         #[cfg(not(feature = "velos_kernels"))]
         {
             let _ = (append, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
+
+    fn embedding_fp8(
+        &self,
+        out: TensorMut<'_>,
+        table: TensorRef<'_>,
+        scale: TensorRef<'_>,
+        ids: TensorRef<'_>,
+        vocab_start: u32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "embedding_fp8";
+        #[cfg(feature = "velos_kernels")]
+        {
+            let d = hal_api::ops::transform::check_embedding_fp8(
+                OP, self.device, &out, &table, &scale, &ids,
+            )?;
+            let scale_is_bf16 = scale.desc.dtype == DType::Bf16;
+            let stream = raw_stream(OP, lc)?;
+            crate::ffi::velos_kernels::embedding_fp8(
+                OP,
+                out.ptr,
+                table.ptr,
+                scale.ptr,
+                scale_is_bf16,
+                ids.ptr,
+                d.rows,
+                d.width,
+                d.tokens,
+                vocab_start,
+                out.desc.dtype,
+                stream,
+            )?;
+            Ok(LaunchInfo::with_variant("velos_embedding_fp8"))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (out, table, scale, ids, vocab_start, lc);
             Err(KernelError::Unsupported {
                 op: OP,
                 backend: BACKEND_NAME,

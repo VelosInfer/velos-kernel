@@ -12,7 +12,7 @@
 //! `csrc/gdn_aux.cu`, wired through `crate::kernels` under `velos_kernels`.
 
 use hal_api::error::Result;
-use hal_api::ops::norm::NormOps;
+use hal_api::ops::norm::{GateActivation, NormOps};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 
@@ -74,7 +74,32 @@ impl NormOps for CudaKernels {
         eps: f32,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
-        launch_rms_norm_gated(self, out, input, gate, weight, eps, lc)
+        launch_rms_norm_gated(self, "rms_norm_gated", out, input, gate, weight, eps, GateActivation::Silu, lc)
+    }
+
+    fn gemma_rms_norm_grouped(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        group_size: usize,
+        eps: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        launch_gemma_rms_norm_grouped(self, out, input, weight, group_size, eps, lc)
+    }
+
+    fn rms_norm_gated_with_act(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        gate: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        act: GateActivation,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        launch_rms_norm_gated(self, "rms_norm_gated_with_act", out, input, gate, weight, eps, act, lc)
     }
 }
 
@@ -107,22 +132,60 @@ fn launch_l2_norm(
 }
 
 #[cfg(feature = "velos_kernels")]
+fn launch_gemma_rms_norm_grouped(
+    kernels: &CudaKernels,
+    out: TensorMut<'_>,
+    input: TensorRef<'_>,
+    weight: TensorRef<'_>,
+    group_size: usize,
+    eps: f32,
+    lc: &LaunchCtx<'_>,
+) -> Result<LaunchInfo> {
+    use hal_api::error::KernelError;
+    const OP: &str = "gemma_rms_norm_grouped";
+    let (rows, hidden) = super::validate_norm(OP, kernels.device, &out, &input, &weight)?;
+    if hidden == 0 || group_size == 0 || hidden % group_size != 0 {
+        return Err(KernelError::InvalidArgument {
+            op: OP,
+            detail: format!("last dim {hidden} must be > 0 and divisible by group_size {group_size}"),
+        });
+    }
+    let num_groups = hidden / group_size;
+    let stream = raw_stream(OP, lc)?;
+    crate::ffi::velos_kernels::gemma_rms_norm_grouped(
+        OP,
+        out.ptr,
+        input.ptr,
+        weight.ptr,
+        rows,
+        num_groups,
+        group_size,
+        eps,
+        input.desc.dtype,
+        stream,
+    )?;
+    Ok(LaunchInfo::with_variant("velos_gemma_rms_norm_grouped"))
+}
+
+#[cfg(feature = "velos_kernels")]
+#[expect(clippy::too_many_arguments, reason = "mirrors NormOps::rms_norm_gated_with_act")]
 fn launch_rms_norm_gated(
     kernels: &CudaKernels,
+    op: &'static str,
     out: TensorMut<'_>,
     input: TensorRef<'_>,
     gate: TensorRef<'_>,
     weight: TensorRef<'_>,
     eps: f32,
+    act: GateActivation,
     lc: &LaunchCtx<'_>,
 ) -> Result<LaunchInfo> {
     use super::{check_operands_rows, Operand};
     use hal_api::error::KernelError;
-    const OP: &str = "rms_norm_gated";
-    let (rows, hidden) = super::validate_norm(OP, kernels.device, &out, &input, &weight)?;
+    let (rows, hidden) = super::validate_norm(op, kernels.device, &out, &input, &weight)?;
     // The gate may be a row-strided window (the `z` columns of a fused projection).
     check_operands_rows(
-        OP,
+        op,
         kernels.device,
         &[
             Operand { desc: &input.desc, device: input.device },
@@ -132,7 +195,7 @@ fn launch_rms_norm_gated(
     if gate.desc.shape != input.desc.shape {
         let rank = input.desc.shape.rank as usize;
         return Err(KernelError::ShapeMismatch {
-            op: OP,
+            op,
             expected: format!("gate {:?}", &input.desc.shape.dims[..rank]),
             actual: format!("{:?}", &gate.desc.shape.dims[..gate.desc.shape.rank as usize]),
         });
@@ -141,23 +204,23 @@ fn launch_rms_norm_gated(
     // stride and everything inside it is packed.
     let heads = (rows / input.desc.shape.dims[0].max(1)).max(1);
     let gate_stride = gate.desc.row_stride().unwrap_or(heads * hidden);
-    let stream = raw_stream(OP, lc)?;
-    let variant = crate::kernels::rms_norm_gated(
-        OP,
-        &crate::kernels::GatedNormArgs {
-            x: input.ptr,
-            gate: gate.ptr,
-            weight: weight.ptr,
-            out: out.ptr,
-            rows,
-            hidden,
-            heads,
-            gate_stride,
-            eps,
-            dtype: input.desc.dtype,
-        },
-        stream,
-    )?;
+    let stream = raw_stream(op, lc)?;
+    let args = crate::kernels::GatedNormArgs {
+        x: input.ptr,
+        gate: gate.ptr,
+        weight: weight.ptr,
+        out: out.ptr,
+        rows,
+        hidden,
+        heads,
+        gate_stride,
+        eps,
+        dtype: input.desc.dtype,
+    };
+    let variant = match act {
+        GateActivation::Silu => crate::kernels::rms_norm_gated(op, &args, stream)?,
+        GateActivation::Sigmoid => crate::kernels::rms_norm_gated_with_act(op, &args, true, stream)?,
+    };
     Ok(LaunchInfo::with_variant(variant))
 }
 
@@ -191,17 +254,43 @@ fn launch_l2_norm(
         reason = "reached only through CudaKernels, which CudaCtx builds under the `cuda` feature"
     )
 )]
+fn launch_gemma_rms_norm_grouped(
+    _kernels: &CudaKernels,
+    _out: TensorMut<'_>,
+    _input: TensorRef<'_>,
+    _weight: TensorRef<'_>,
+    _group_size: usize,
+    _eps: f32,
+    _lc: &LaunchCtx<'_>,
+) -> Result<LaunchInfo> {
+    Err(hal_api::error::KernelError::Unsupported {
+        op: "gemma_rms_norm_grouped",
+        backend: crate::BACKEND_NAME,
+    })
+}
+
+#[cfg(not(feature = "velos_kernels"))]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(
+        dead_code,
+        reason = "reached only through CudaKernels, which CudaCtx builds under the `cuda` feature"
+    )
+)]
+#[expect(clippy::too_many_arguments, reason = "mirrors NormOps::rms_norm_gated_with_act")]
 fn launch_rms_norm_gated(
     _kernels: &CudaKernels,
+    op: &'static str,
     _out: TensorMut<'_>,
     _input: TensorRef<'_>,
     _gate: TensorRef<'_>,
     _weight: TensorRef<'_>,
     _eps: f32,
+    _act: GateActivation,
     _lc: &LaunchCtx<'_>,
 ) -> Result<LaunchInfo> {
     Err(hal_api::error::KernelError::Unsupported {
-        op: "rms_norm_gated",
+        op,
         backend: crate::BACKEND_NAME,
     })
 }

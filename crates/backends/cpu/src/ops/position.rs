@@ -66,6 +66,39 @@ const fn scalar_variant<E: Element>(name: &'static str) -> Variant<RopeKey, Rope
     }
 }
 
+type RopeSingleFn = unsafe fn(
+    out: *mut u8,
+    input: *const u8,
+    pos_ids: *const i32,
+    num_tokens: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+    rope_scale: f32,
+    interleave: bool,
+);
+
+static ROPE_SINGLE: VariantSet<RopeKey, RopeSingleFn> = VariantSet {
+    op: "rope_single",
+    candidates: &[
+        single_variant::<f32>("scalar_f32"),
+        single_variant::<hal_api::element::f16>("scalar_f16"),
+        single_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+const fn single_variant<E: Element>(name: &'static str) -> Variant<RopeKey, RopeSingleFn> {
+    fn usable<E: Element>(k: &RopeKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant {
+        name,
+        usable: usable::<E>,
+        kernel: rope_single_scalar::<E>,
+    }
+}
+
 /// Shared operand validation. Returns `(num_tokens, num_qo_heads, num_kv_heads,
 /// head_dim)` on success. Q/K/their outputs share one float dtype, are
 /// contiguous rank-3 `[tokens, heads, head_dim]`, and live on `device`;
@@ -184,6 +217,101 @@ impl PositionOps for CpuKernels {
         }
         Ok(LaunchInfo::with_variant(variant.name))
     }
+
+    fn rope_single(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        pos_ids: TensorRef<'_>,
+        params: RopeParams,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "rope_single";
+
+        check_operands(
+            OP,
+            self.device,
+            &[
+                Operand { desc: &input.desc, device: input.device },
+                Operand { desc: &out.desc, device: out.device },
+            ],
+        )?;
+        if input.desc.shape.rank != 3 {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: "input rank 3 [tokens, heads, head_dim]".into(),
+                actual: format!("input rank {}", input.desc.shape.rank),
+            });
+        }
+        if out.desc.shape != input.desc.shape {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: format!("out {:?}", &input.desc.shape.dims[..3]),
+                actual: format!("{:?}", &out.desc.shape.dims[..out.desc.shape.rank as usize]),
+            });
+        }
+        let num_tokens = input.desc.shape.dims[0];
+        let num_heads = input.desc.shape.dims[1];
+        let head_dim = input.desc.shape.dims[2];
+        if pos_ids.device != self.device {
+            return Err(KernelError::DeviceMismatch {
+                op: OP,
+                expected: self.device,
+                actual: pos_ids.device,
+            });
+        }
+        if pos_ids.desc.layout != hal_api::shape::Layout::Contiguous {
+            return Err(KernelError::UnsupportedConfig {
+                op: OP,
+                detail: "rope_single requires contiguous pos_ids".into(),
+            });
+        }
+        if pos_ids.desc.dtype != DType::I32 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: format!("pos_ids must be i32, got {:?}", pos_ids.desc.dtype),
+            });
+        }
+        if pos_ids.desc.shape.rank != 1 || pos_ids.desc.shape.dims[0] != num_tokens {
+            return Err(KernelError::ShapeMismatch {
+                op: OP,
+                expected: format!("pos_ids [{num_tokens}]"),
+                actual: format!("{:?}", &pos_ids.desc.shape.dims[..pos_ids.desc.shape.rank as usize]),
+            });
+        }
+        if params.rotary_dim % 2 != 0 || params.rotary_dim > head_dim {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: format!(
+                    "rotary_dim must be even and <= head_dim ({head_dim}), got {}",
+                    params.rotary_dim
+                ),
+            });
+        }
+        if !params.rope_scale.is_finite() || params.rope_scale == 0.0 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: format!("rope_scale must be finite and non-zero, got {}", params.rope_scale),
+            });
+        }
+        let key = RopeKey { dtype: input.desc.dtype };
+        let variant = ROPE_SINGLE.select(&key)?;
+        unsafe {
+            (variant.kernel)(
+                host_ptr(out.ptr),
+                host_ptr(input.ptr),
+                host_ptr(pos_ids.ptr) as *const i32,
+                num_tokens,
+                num_heads,
+                head_dim,
+                params.rotary_dim,
+                params.rope_theta,
+                params.rope_scale,
+                params.interleave,
+            )
+        }
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
 }
 
 // ── variants ────────────────────────────────────────────────────────────────
@@ -193,7 +321,7 @@ impl PositionOps for CpuKernels {
 /// `[rotary_dim..head_dim]` tail through. f32 trig and rotation regardless of
 /// storage dtype, per the op contract. Safe under exact aliasing (`out == inp`):
 /// each rotated pair is read fully before either lane is written.
-unsafe fn rope_head<E: Element>(
+pub(crate) unsafe fn rope_head<E: Element>(
     out: *mut E,
     inp: *const E,
     pos: f32,
@@ -258,6 +386,33 @@ unsafe fn rope_scalar<E: Element>(
             for h in 0..num_kv_heads {
                 let off = k_base + h * head_dim;
                 rope_head::<E>(k_out.add(off), k.add(off), pos, head_dim, rotary_dim, rope_theta, interleave);
+            }
+        }
+    }
+}
+
+unsafe fn rope_single_scalar<E: Element>(
+    out: *mut u8,
+    input: *const u8,
+    pos_ids: *const i32,
+    num_tokens: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+    rope_scale: f32,
+    interleave: bool,
+) {
+    unsafe {
+        let input = input as *const E;
+        let out = out as *mut E;
+        let inv_scale = 1.0 / rope_scale;
+        for t in 0..num_tokens {
+            let pos = (*pos_ids.add(t)) as f32 * inv_scale;
+            let base = t * num_heads * head_dim;
+            for h in 0..num_heads {
+                let off = base + h * head_dim;
+                rope_head::<E>(out.add(off), input.add(off), pos, head_dim, rotary_dim, rope_theta, interleave);
             }
         }
     }

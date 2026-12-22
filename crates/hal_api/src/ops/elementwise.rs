@@ -114,4 +114,107 @@ pub trait ElementwiseOps {
         x: TensorRef<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+
+    /// Scaled SiLU activation: `u = x * scale; out = u / (1 + exp(-u))`.
+    ///
+    /// # Operands
+    ///
+    /// - `x`: contiguous floating tensor (`F32`, `F16`, or `Bf16`);
+    /// - `out`: same shape and dtype as `x`. Exact in-place aliasing (`out == x`)
+    ///   is allowed; partial overlap is undefined behaviour.
+    ///
+    /// All arithmetic is performed in f32 with a single rounding at the store.
+    fn scaled_silu(
+        &self,
+        out: TensorMut<'_>,
+        x: TensorRef<'_>,
+        scale: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Hyper-connection stream widening (broadcasting a single hidden stream
+    /// into `hc_count` parallel residual streams):
+    /// `out[t, c * H + h] = input[t, h]`.
+    ///
+    /// # Operands
+    ///
+    /// - `input`: contiguous `[T, H]`, `F32`, `F16`, or `Bf16`;
+    /// - `out`: contiguous `[T, C * H]` (`C = hc_count >= 1`), same dtype,
+    ///   disjoint from `input`.
+    fn hc_widen(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        hc_count: usize,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Hyper-connection input mix reduction across `hc_count` residual streams:
+    /// `out[t, h] = (1 / C) * sum_{c=0..C-1} (sigmoid(mix_logits[t, c * H + h]) * normed[t, c * H + h])`.
+    ///
+    /// # Operands
+    ///
+    /// - `normed`: contiguous `[T, C * H]`, `F32`, `F16`, or `Bf16`;
+    /// - `mix_logits`: contiguous `[T, C * H]`, same dtype as `normed`;
+    /// - `out`: contiguous `[T, H]` (`C = hc_count >= 1`), same dtype, disjoint
+    ///   from both inputs.
+    ///
+    /// Accumulation and sigmoid are performed in f32 with a single rounding at
+    /// the store.
+    fn hc_mix_reduce(
+        &self,
+        out: TensorMut<'_>,
+        normed: TensorRef<'_>,
+        mix_logits: TensorRef<'_>,
+        hc_count: usize,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Hyper-connection residual combine across `hc_count` residual streams:
+    /// `w = 2 * sigmoid(inject_logits[t, c] / C)`,
+    /// `out[t, c * H + h] = residual[t, c * H + h] + w * branch_out[t, h]`.
+    ///
+    /// # Operands
+    ///
+    /// - `residual`: contiguous `[T, C * H]`, `F32`, `F16`, or `Bf16`;
+    /// - `branch_out`: contiguous `[T, H]`, same dtype;
+    /// - `inject_logits`: contiguous `[T, C]`, same dtype (`C = hc_count >= 1`);
+    /// - `out`: contiguous `[T, C * H]`, same dtype. Exact aliasing with
+    ///   `residual` is allowed.
+    ///
+    /// All arithmetic is performed in f32 with a single rounding at the store.
+    fn hc_combine(
+        &self,
+        out: TensorMut<'_>,
+        residual: TensorRef<'_>,
+        branch_out: TensorRef<'_>,
+        inject_logits: TensorRef<'_>,
+        hc_count: usize,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Per-layer embedding (PLE) gated value modulation across `hc_count`
+    /// streams: for each `(t, c)`,
+    /// `dot = (sum_h key_normed[t, c*H+h] * query_normed[t, c*H+h]) / sqrt(H)`,
+    /// `g = sign(dot) * sqrt(max(|dot|, 1e-6))`, `s = sigmoid(g)`,
+    /// `out[t, c*H+h] = s * value[t, h]`.
+    ///
+    /// `sign(0.0)` is `0.0`. All arithmetic is performed in f32 with a single
+    /// rounding at the store.
+    ///
+    /// # Operands
+    ///
+    /// - `key_normed`: contiguous `[T, C * H]`, `F32`, `F16`, or `Bf16`;
+    /// - `query_normed`: contiguous `[T, C * H]`, same dtype;
+    /// - `value`: contiguous `[T, H]`, same dtype (`C = hc_count >= 1`, `H >= 1`);
+    /// - `out`: contiguous `[T, C * H]`, same dtype.
+    fn ple_gate_mul(
+        &self,
+        out: TensorMut<'_>,
+        key_normed: TensorRef<'_>,
+        query_normed: TensorRef<'_>,
+        value: TensorRef<'_>,
+        hc_count: usize,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
 }

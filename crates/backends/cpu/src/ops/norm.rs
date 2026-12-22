@@ -20,7 +20,7 @@ use hal_api::device::DeviceId;
 use hal_api::dtype::DType;
 use hal_api::element::Element;
 use hal_api::error::{KernelError, Result};
-use hal_api::ops::norm::NormOps;
+use hal_api::ops::norm::{GateActivation, NormOps};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorMut, TensorRef};
 use hal_api::variant::{Variant, VariantSet};
@@ -106,6 +106,39 @@ const fn l2_scalar_variant<E: Element>(name: &'static str) -> Variant<RmsNormKey
     }
 }
 
+/// Grouped Gemma-style variants: `group_size` splits the innermost axis.
+type GemmaGroupedFn = unsafe fn(
+    y: *mut u8,
+    x: *const u8,
+    w: *const u8,
+    rows: usize,
+    hidden: usize,
+    group_size: usize,
+    eps: f32,
+);
+
+static GEMMA_RMS_NORM_GROUPED: VariantSet<RmsNormKey, GemmaGroupedFn> = VariantSet {
+    op: "gemma_rms_norm_grouped",
+    candidates: &[
+        gemma_grouped_variant::<f32>("scalar_f32"),
+        gemma_grouped_variant::<hal_api::element::f16>("scalar_f16"),
+        gemma_grouped_variant::<hal_api::element::bf16>("scalar_bf16"),
+    ],
+};
+
+const fn gemma_grouped_variant<E: Element>(
+    name: &'static str,
+) -> Variant<RmsNormKey, GemmaGroupedFn> {
+    fn usable<E: Element>(k: &RmsNormKey) -> bool {
+        k.dtype == E::DTYPE
+    }
+    Variant {
+        name,
+        usable: usable::<E>,
+        kernel: gemma_rms_norm_grouped_scalar::<E>,
+    }
+}
+
 /// `rms_norm_gated` adds the gate operand to the [`RmsNormFn`] signature, and the
 /// layout of that operand: the rows come in groups of `heads` (the per-head rows
 /// of one token), a group starts `gate_stride` elements after the previous one, and
@@ -120,6 +153,7 @@ type RmsNormGatedFn = unsafe fn(
     heads: usize,
     gate_stride: usize,
     eps: f32,
+    use_sigmoid: bool,
 );
 
 static RMS_NORM_GATED: VariantSet<RmsNormKey, RmsNormGatedFn> = VariantSet {
@@ -312,14 +346,75 @@ impl NormOps for CpuKernels {
         gate: TensorRef<'_>,
         weight: TensorRef<'_>,
         eps: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        self.rms_norm_gated_inner("rms_norm_gated", out, input, gate, weight, eps, GateActivation::Silu, lc)
+    }
+
+    fn gemma_rms_norm_grouped(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        group_size: usize,
+        eps: f32,
         _lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo> {
-        const OP: &str = "rms_norm_gated";
+        const OP: &str = "gemma_rms_norm_grouped";
 
         let (rows, hidden) = validate_norm(OP, self.device, &out, &input, &weight)?;
+        if hidden == 0 || group_size == 0 || hidden % group_size != 0 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: format!("last dim ({hidden}) must be > 0 and divisible by group_size ({group_size})"),
+            });
+        }
+        let key = RmsNormKey { dtype: input.desc.dtype };
+        let variant = GEMMA_RMS_NORM_GROUPED.select(&key)?;
+        unsafe {
+            (variant.kernel)(
+                host_ptr(out.ptr),
+                host_ptr(input.ptr),
+                host_ptr(weight.ptr),
+                rows,
+                hidden,
+                group_size,
+                eps,
+            )
+        }
+        Ok(LaunchInfo::with_variant(variant.name))
+    }
+
+    fn rms_norm_gated_with_act(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        gate: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        act: GateActivation,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        self.rms_norm_gated_inner("rms_norm_gated_with_act", out, input, gate, weight, eps, act, lc)
+    }
+}
+
+impl CpuKernels {
+    fn rms_norm_gated_inner(
+        &self,
+        op: &'static str,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        gate: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        act: GateActivation,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        let (rows, hidden) = validate_norm(op, self.device, &out, &input, &weight)?;
         // The gate may be a row-strided window (the `z` columns of a fused projection).
         check_operands_rows(
-            OP,
+            op,
             self.device,
             &[
                 Operand { desc: &input.desc, device: input.device },
@@ -328,19 +423,18 @@ impl NormOps for CpuKernels {
         )?;
         if gate.desc.shape != input.desc.shape {
             return Err(KernelError::ShapeMismatch {
-                op: OP,
+                op,
                 expected: format!("gate {:?}", &input.desc.shape.dims[..input.desc.shape.rank as usize]),
                 actual: format!("{:?}", &gate.desc.shape.dims[..gate.desc.shape.rank as usize]),
             });
         }
-        let key = RmsNormKey {
-            dtype: input.desc.dtype,
-        };
+        let key = RmsNormKey { dtype: input.desc.dtype };
         let variant = RMS_NORM_GATED.select(&key)?;
         // Rows are (token, head...) groups: the gate's outermost axis steps by its row
         // stride, everything inside is packed, so a row `r` sits at group `r / heads`.
         let heads = (rows / input.desc.shape.dims[0].max(1)).max(1);
         let gate_stride = gate.desc.row_stride().unwrap_or(heads * hidden);
+        let use_sigmoid = matches!(act, GateActivation::Sigmoid);
         unsafe {
             (variant.kernel)(
                 host_ptr(out.ptr),
@@ -352,6 +446,7 @@ impl NormOps for CpuKernels {
                 heads,
                 gate_stride,
                 eps,
+                use_sigmoid,
             )
         }
         Ok(LaunchInfo::with_variant(variant.name))
@@ -437,10 +532,50 @@ unsafe fn l2_norm_scalar<E: Element>(y: *mut u8, x: *const u8, rows: usize, hidd
     }
 }
 
-/// Gated reference variant: [`rms_norm_scalar`] times `silu(gate)`, all in
-/// f32 with one rounding at the store. Exact aliasing of `y` with `x` is safe
-/// for the same reason (element `i` of `x` and `z` is read before `y[i]` is
-/// written).
+/// Grouped Gemma-style reference variant: normalises each `group_size` slice of
+/// every row independently with zero-centred `(1 + w)` gain in f32. Exact
+/// aliasing (`y == x`) is safe because each group's sum-of-squares finishes
+/// before that group's outputs are written.
+unsafe fn gemma_rms_norm_grouped_scalar<E: Element>(
+    y: *mut u8,
+    x: *const u8,
+    w: *const u8,
+    rows: usize,
+    hidden: usize,
+    group_size: usize,
+    eps: f32,
+) {
+    unsafe {
+        let x = x as *const E;
+        let w = w as *const E;
+        let y = y as *mut E;
+        let groups = hidden / group_size;
+        for r in 0..rows {
+            let row_in = x.add(r * hidden);
+            let row_out = y.add(r * hidden);
+            for g in 0..groups {
+                let off = g * group_size;
+                let mut sum_sq = 0.0f32;
+                for d in 0..group_size {
+                    let v = (*row_in.add(off + d)).to_f32();
+                    sum_sq += v * v;
+                }
+                let inv_rms = 1.0 / (sum_sq / group_size as f32 + eps).sqrt();
+                for d in 0..group_size {
+                    let v = (*row_in.add(off + d)).to_f32()
+                        * inv_rms
+                        * (1.0 + (*w.add(off + d)).to_f32());
+                    *row_out.add(off + d) = E::from_f32(v);
+                }
+            }
+        }
+    }
+}
+
+/// Gated reference variant: [`rms_norm_scalar`] times `silu(gate)` or
+/// `sigmoid(gate)`, all in f32 with one rounding at the store. Exact aliasing
+/// of `y` with `x` is safe because element `i` of `x` and `z` is read before
+/// `y[i]` is written.
 unsafe fn rms_norm_gated_scalar<E: Element>(
     y: *mut u8,
     x: *const u8,
@@ -451,6 +586,7 @@ unsafe fn rms_norm_gated_scalar<E: Element>(
     heads: usize,
     gate_stride: usize,
     eps: f32,
+    use_sigmoid: bool,
 ) {
     unsafe {
         let x = x as *const E;
@@ -469,8 +605,9 @@ unsafe fn rms_norm_gated_scalar<E: Element>(
             let inv_rms = 1.0 / (sum_sq / hidden as f32 + eps).sqrt();
             for i in 0..hidden {
                 let g = (*row_gate.add(i)).to_f32();
-                let silu = g / (1.0 + (-g).exp());
-                let v = (*row_in.add(i)).to_f32() * inv_rms * (*w.add(i)).to_f32() * silu;
+                let sig = 1.0 / (1.0 + (-g).exp());
+                let act = if use_sigmoid { sig } else { g * sig };
+                let v = (*row_in.add(i)).to_f32() * inv_rms * (*w.add(i)).to_f32() * act;
                 *row_out.add(i) = E::from_f32(v);
             }
         }
@@ -700,6 +837,7 @@ mod tests {
                         1,
                         hidden,
                         eps,
+                        false,
                     );
                 }
                 for (a, b) in got.iter().zip(&expected) {

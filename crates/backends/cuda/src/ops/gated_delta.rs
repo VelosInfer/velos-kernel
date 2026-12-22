@@ -26,10 +26,10 @@ use hal_api::error::{KernelError, Result};
 use hal_api::ops::gated_delta::{
     CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData, GatedDeltaOps,
     GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
-    GatedDeltaState, GdnGatingData, PAD_STATE_SLOT,
+    GatedDeltaState, GdnGatingData, PleNgramHashData, PleNgramState,
 };
 #[cfg(feature = "velos_kernels")]
-use hal_api::ops::gated_delta::CausalConv1dOut;
+use hal_api::ops::gated_delta::{CausalConv1dOut, PAD_STATE_SLOT};
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 
 use super::CudaKernels;
@@ -603,11 +603,32 @@ impl GatedDeltaOps for CudaKernels {
                     ),
                 });
             }
+            if opts.dilation == 0 {
+                return Err(KernelError::InvalidArgument {
+                    op: OP,
+                    detail: "conv dilation must be at least 1".into(),
+                });
+            }
+            let state_len = (wd - 1).checked_mul(opts.dilation).ok_or_else(|| {
+                KernelError::InvalidArgument {
+                    op: OP,
+                    detail: format!("(width - 1) * dilation overflows for width={wd}, dilation={}", opts.dilation),
+                }
+            })?;
+            if opts.dilation > 1 && state_len > crate::kernels::MAX_DILATED_STATE_LEN {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: format!(
+                        "dilated conv state_len {state_len} exceeds the kernel's limit of {}",
+                        crate::kernels::MAX_DILATED_STATE_LEN
+                    ),
+                });
+            }
             let t = ragged.total_tokens as usize;
             let ns = ragged.num_sequences as usize;
             let ps = state.pool_size as usize;
             expect_shape(OP, "x", &data.x.desc, &[t, c])?;
-            expect_shape(OP, "conv state pool", &state.pool.desc, &[ps, c, wd - 1])?;
+            expect_shape(OP, "conv state pool", &state.pool.desc, &[ps, c, state_len])?;
             // The three destinations (a packed output is one part of all `c` channels).
             let (q, k, v, c_q, c_k) = match &data.out {
                 CausalConv1dOut::Packed(out) => {
@@ -678,6 +699,7 @@ impl GatedDeltaOps for CudaKernels {
                 max_seq_len: launch_bound(OP, ragged.cu_seqlens_host, opts.max_seq_len_bound)? as usize,
                 channels: c,
                 width: wd,
+                dilation: opts.dilation,
                 use_initial_state: opts.use_initial_state,
                 silu: opts.silu,
                 dtype: data.x.desc.dtype,
@@ -761,6 +783,133 @@ impl GatedDeltaOps for CudaKernels {
         #[cfg(not(feature = "velos_kernels"))]
         {
             let _ = (data, lc);
+            Err(KernelError::Unsupported {
+                op: OP,
+                backend: BACKEND_NAME,
+            })
+        }
+    }
+
+    fn ple_ngram_hash(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &PleNgramHashData<'_>,
+        state: PleNgramState<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "ple_ngram_hash";
+        #[cfg(feature = "velos_kernels")]
+        {
+            use hal_api::shape::Layout;
+            for (name, dev, desc) in [
+                ("token_ids", data.token_ids.device, &data.token_ids.desc),
+                ("layer_multipliers", data.layer_multipliers.device, &data.layer_multipliers.desc),
+                ("head_vocab_sizes", data.head_vocab_sizes.device, &data.head_vocab_sizes.desc),
+                ("head_offsets", data.head_offsets.device, &data.head_offsets.desc),
+                ("out_ids", data.out_ids.device, &data.out_ids.desc),
+                ("pool", state.pool.device, &state.pool.desc),
+            ] {
+                if dev != self.device {
+                    return Err(KernelError::DeviceMismatch { op: OP, expected: self.device, actual: dev });
+                }
+                if desc.layout != Layout::Contiguous {
+                    return Err(KernelError::UnsupportedConfig {
+                        op: OP,
+                        detail: format!("{name} must be contiguous"),
+                    });
+                }
+            }
+            for (got, want) in [
+                (data.token_ids.desc.dtype, DType::I32),
+                (data.layer_multipliers.desc.dtype, DType::I64),
+                (data.head_vocab_sizes.desc.dtype, DType::I64),
+                (data.head_offsets.desc.dtype, DType::I64),
+                (data.out_ids.desc.dtype, DType::I32),
+                (state.pool.desc.dtype, DType::I32),
+            ] {
+                if got != want {
+                    return Err(KernelError::DTypeMismatch {
+                        op: OP,
+                        expected: want,
+                        actual: got,
+                    });
+                }
+            }
+            if data.ngram_size < 2 || data.heads_per_ngram == 0 {
+                return Err(KernelError::InvalidArgument {
+                    op: OP,
+                    detail: format!(
+                        "ngram_size ({}) must be >= 2 and heads_per_ngram ({}) must be >= 1",
+                        data.ngram_size, data.heads_per_ngram
+                    ),
+                });
+            }
+            if data.ngram_size > crate::ffi::velos_kernels::MAX_NGRAM_SIZE {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: format!(
+                        "ngram_size {} exceeds kernel limit {}",
+                        data.ngram_size,
+                        crate::ffi::velos_kernels::MAX_NGRAM_SIZE
+                    ),
+                });
+            }
+            let ctx_len = data.ngram_size - 1;
+            let ngram_heads = ctx_len.checked_mul(data.heads_per_ngram).ok_or_else(|| {
+                KernelError::InvalidArgument {
+                    op: OP,
+                    detail: "ngram_heads overflow".into(),
+                }
+            })?;
+            let t = ragged.total_tokens as usize;
+            let ns = ragged.num_sequences as usize;
+            let ps = state.pool_size as usize;
+            expect_shape(OP, "token_ids", &data.token_ids.desc, &[t])?;
+            expect_shape(OP, "layer_multipliers", &data.layer_multipliers.desc, &[data.ngram_size])?;
+            expect_shape(OP, "head_vocab_sizes", &data.head_vocab_sizes.desc, &[ngram_heads])?;
+            expect_shape(OP, "head_offsets", &data.head_offsets.desc, &[ngram_heads])?;
+            expect_shape(OP, "out_ids", &data.out_ids.desc, &[t, ngram_heads])?;
+            expect_shape(OP, "ple ngram pool", &state.pool.desc, &[ps, ctx_len])?;
+            check_cu_seqlens(OP, ragged, t, ns)?;
+            if state.state_indices_host.len() != ns {
+                return Err(KernelError::InvalidArgument {
+                    op: OP,
+                    detail: format!(
+                        "state_indices_host len {} != num_sequences {ns}",
+                        state.state_indices_host.len()
+                    ),
+                });
+            }
+            check_slots(OP, state.state_indices_host, ps, true)?;
+            check_distinct_slots(OP, state.state_indices_host, ps)?;
+            if ns == 0 {
+                crate::stream::raw_stream(OP, lc)?;
+                return Ok(LaunchInfo::default());
+            }
+            let stream = crate::stream::raw_stream(OP, lc)?;
+            crate::ffi::velos_kernels::ple_ngram_hash(
+                OP,
+                &crate::ffi::velos_kernels::PleNgramHashArgs {
+                    token_ids: data.token_ids.ptr,
+                    layer_multipliers: data.layer_multipliers.ptr,
+                    head_vocab_sizes: data.head_vocab_sizes.ptr,
+                    head_offsets: data.head_offsets.ptr,
+                    out_ids: data.out_ids.ptr,
+                    pool: state.pool.ptr,
+                    cu_seqlens: ragged.cu_seqlens,
+                    state_indices: state.state_indices,
+                    num_sequences: ns,
+                    eos_token_id: data.eos_token_id,
+                    ngram_size: data.ngram_size,
+                    heads_per_ngram: data.heads_per_ngram,
+                },
+                stream,
+            )?;
+            Ok(LaunchInfo::with_variant("velos_ple_ngram_hash"))
+        }
+        #[cfg(not(feature = "velos_kernels"))]
+        {
+            let _ = (ragged, data, state, lc);
             Err(KernelError::Unsupported {
                 op: OP,
                 backend: BACKEND_NAME,

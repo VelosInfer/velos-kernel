@@ -325,6 +325,7 @@ mod tests {
             row_tokens: row_tokens.as_mut_ptr(),
             row_experts: Some(row_experts.as_mut_ptr()),
             slot_rows: slot_rows.as_mut_ptr(),
+            token_mask: None,
             align: 4,
         };
         // SAFETY: buffers of the extents passed.

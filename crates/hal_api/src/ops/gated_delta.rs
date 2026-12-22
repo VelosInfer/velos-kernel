@@ -298,26 +298,25 @@ impl CausalConv1dOut<'_> {
 /// The rolling convolution-state pool and the per-sequence slot indices into
 /// it.
 ///
-/// The pool is `[pool_size, C, W − 1]` in the operands' dtype: slot
-/// `state_indices[i]` holds, per channel, the last `W − 1` inputs of sequence
-/// `i`, oldest first. The op reads it as the left context of the sequence's
-/// first token and leaves the sequence's last `W − 1` inputs (reaching back
-/// into the old state when the chunk is shorter than that) in its place.
+/// With dilation `d = opts.dilation`, the pool is
+/// `[pool_size, C, (W − 1) * d]` in the operands' dtype (reducing to
+/// `[pool_size, C, W − 1]` when `d == 1`): slot `state_indices[i]` holds, per
+/// channel, the last `(W − 1) * d` inputs of sequence `i`, oldest first.
 pub struct CausalConv1dState<'a> {
-    /// State pool `[pool_size, C, W − 1]`, read and written in place.
+    /// State pool `[pool_size, C, (W − 1) * dilation]`, read and written in place.
     pub pool: TensorMut<'a>,
     /// `[num_sequences]` slot indices, device buffer of `i32`. A sequence may be
     /// [`PAD_STATE_SLOT`]: it starts from zeros and keeps nothing.
     pub state_indices: DevicePtr,
     /// Host copy of the same slot indices.
     pub state_indices_host: &'a [i32],
-    /// Number of `[C, W − 1]` slabs in the pool, for bounds validation.
+    /// Number of `[C, (W − 1) * dilation]` slabs in the pool, for bounds validation.
     pub pool_size: u32,
 }
 
 /// Optional knobs for [`GatedDeltaOps::causal_conv1d`]; see
 /// [`GatedDeltaPrefillOpts`] for the construction convention.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct CausalConv1dOpts {
     /// Take each sequence's left context from its pool slot (continuation)
@@ -328,6 +327,57 @@ pub struct CausalConv1dOpts {
     /// An upper bound on any sequence's length, with the meaning and the rules of
     /// [`GatedDeltaPrefillOpts::max_seq_len_bound`].
     pub max_seq_len_bound: Option<u32>,
+    /// Dilation factor between adjacent filter taps (`>= 1`). The rolling state
+    /// length per channel is `(width - 1) * dilation`.
+    pub dilation: usize,
+}
+
+impl Default for CausalConv1dOpts {
+    fn default() -> Self {
+        Self {
+            use_initial_state: false,
+            silu: false,
+            max_seq_len_bound: None,
+            dilation: 1,
+        }
+    }
+}
+
+/// Device operands for one [`GatedDeltaOps::ple_ngram_hash`] call.
+pub struct PleNgramHashData<'a> {
+    /// Packed input token ids, contiguous `[total_tokens]` of `I32`.
+    pub token_ids: TensorRef<'a>,
+    /// Per-position hash multipliers, contiguous `[ngram_size]` of `I64`.
+    pub layer_multipliers: TensorRef<'a>,
+    /// Per-head prime moduli, contiguous `[ngram_heads]` of `I64` (`> 0`).
+    pub head_vocab_sizes: TensorRef<'a>,
+    /// Per-head additive embedding offsets, contiguous `[ngram_heads]` of `I64`.
+    pub head_offsets: TensorRef<'a>,
+    /// Output hashed embedding row ids, contiguous `[total_tokens, ngram_heads]` of `I32`.
+    pub out_ids: TensorMut<'a>,
+    /// End-of-sequence token id treated as a history barrier.
+    pub eos_token_id: i32,
+    /// Maximum n-gram length (`>= 2`, e.g. `3` in Qwen4).
+    pub ngram_size: usize,
+    /// Number of hash heads per n-gram order (`>= 1`, e.g. `8` in Qwen4).
+    pub heads_per_ngram: usize,
+}
+
+/// Rolling context-state pool for [`GatedDeltaOps::ple_ngram_hash`].
+///
+/// Each pool entry stores the previous `ngram_size - 1` tokens encoded as
+/// `0 => eos_token_id` and `v > 0 => v - 1`, so zero-cleared pages decode to
+/// `[eos_token_id, ...]`.
+pub struct PleNgramState<'a> {
+    /// State pool `[pool_size, ngram_size - 1]` of `I32`.
+    pub pool: TensorMut<'a>,
+    /// `[num_sequences]` slot indices, device buffer of `I32`. A sequence may be
+    /// [`PAD_STATE_SLOT`], which skips state read/write and zeroes its outputs.
+    pub state_indices: DevicePtr,
+    /// Host copy of the same slot indices.
+    pub state_indices_host: &'a [i32],
+    /// Number of rows in `pool`, for bounds validation.
+    pub pool_size: u32,
 }
 
 /// Device operands for one [`GatedDeltaOps::gdn_gating`] call.
@@ -441,4 +491,18 @@ pub trait GatedDeltaOps {
     /// Enqueues on `lc.stream`; argument-validation errors are reported
     /// eagerly. Needs no workspace.
     fn gdn_gating(&self, data: &GdnGatingData<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
+
+    /// Computes EOS-ignoring n-gram embedding row indices for Qwen4 PLE layers
+    /// over ragged sequences, updating each sequence's rolling token context.
+    ///
+    /// Sequences with [`PAD_STATE_SLOT`] skip state read/write and fill their
+    /// `out_ids` rows with `0`. Pool entries encode `0 => eos_token_id` and
+    /// `v > 0 => v - 1`, so zero-cleared pages decode to `[eos_token_id, ...]`.
+    fn ple_ngram_hash(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &PleNgramHashData<'_>,
+        state: PleNgramState<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
 }

@@ -8,7 +8,7 @@
 use core::marker::PhantomData;
 
 use crate::device::DeviceId;
-use crate::error::Result;
+use crate::error::{KernelError, Result};
 use crate::tensor::DevicePtr;
 
 /// Which memory pool an allocation comes from.
@@ -106,6 +106,34 @@ pub trait DeviceAllocator: Send + Sync {
 
     /// Current occupancy.
     fn memory_info(&self) -> Result<MemoryInfo>;
+
+    /// Pins an existing host memory mapping `[ptr, ptr + size)` and maps it into
+    /// this device's address space for zero-copy kernel access (e.g. CUDA
+    /// `cuMemHostRegister` with `PORTABLE | DEVICEMAP`). Returns the
+    /// device-addressable pointer (equal to `ptr` under UVA).
+    ///
+    /// # Safety
+    /// `ptr` must point to `size` bytes of valid, OS-page-aligned host memory
+    /// (`size` a multiple of OS page size) that remains mapped until
+    /// [`unregister_host_memory`](Self::unregister_host_memory) succeeds.
+    unsafe fn register_host_memory(&self, _ptr: *mut u8, _size: usize) -> Result<DevicePtr> {
+        Err(KernelError::Unsupported {
+            op: "register_host_memory",
+            backend: "default",
+        })
+    }
+
+    /// Reverses [`register_host_memory`](Self::register_host_memory).
+    ///
+    /// # Safety
+    /// `ptr` must have been registered with this allocator and no in-flight
+    /// stream operation may still access it.
+    unsafe fn unregister_host_memory(&self, _ptr: *mut u8) -> Result<()> {
+        Err(KernelError::Unsupported {
+            op: "unregister_host_memory",
+            backend: "default",
+        })
+    }
 }
 
 /// A reserved range of device virtual addresses with nothing behind it yet.

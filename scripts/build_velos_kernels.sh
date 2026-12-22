@@ -3,7 +3,7 @@
 #
 # These are OUR kernels (`csrc/velos_kernels.cu`, `csrc/gated_delta.cu`,
 # `csrc/gated_delta_chunk.cu`, `csrc/gated_delta_scan_sm90.cu`, `csrc/gdn_aux.cu`,
-# `csrc/moe.cu`) plus the vLLM router top-k port (`csrc/vllm_topk_softmax.cu`), not
+# `csrc/qwen4_kernels.cu`, `csrc/moe.cu`) plus the vLLM router top-k port (`csrc/vllm_topk_softmax.cu`), not
 # a vendored library, so unlike build_flashinfer.sh / build_deepgemm.sh this builds
 # no submodule: it needs the CUDA toolkit and, for the WGMMA scan only, the CUTLASS/
 # CuTe headers of `third_party/cutlass` (header-only). It is a short compile, kept
@@ -39,6 +39,7 @@ SOURCES=(
   "$CSRC_DIR/gated_delta_chunk.cu"
   "$CSRC_DIR/gated_delta_scan_sm90.cu"
   "$CSRC_DIR/gdn_aux.cu"
+  "$CSRC_DIR/qwen4_kernels.cu"
   "$CSRC_DIR/moe.cu"
   "$CSRC_DIR/vllm_topk_softmax.cu"
 )

@@ -9,6 +9,17 @@ use crate::error::Result;
 use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{TensorMut, TensorRef};
 
+/// Activation applied to the gate operand of
+/// [`NormOps::rms_norm_gated_with_act`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GateActivation {
+    /// SiLU activation: `g * sigmoid(g) = g / (1 + exp(-g))`.
+    #[default]
+    Silu,
+    /// Logistic sigmoid activation: `1 / (1 + exp(-g))`.
+    Sigmoid,
+}
+
 /// Normalisation operations.
 ///
 /// Backends that do not implement the group still implement these methods and
@@ -125,6 +136,46 @@ pub trait NormOps {
         gate: TensorRef<'_>,
         weight: TensorRef<'_>,
         eps: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Grouped Gemma-style RMS normalisation over the innermost dimension.
+    ///
+    /// Splits `last` into `G = last / group_size` contiguous groups of
+    /// `D = group_size`. For each `(row, g)`:
+    /// `inv_rms = rsqrt(mean_d(input[row, g*D + d]^2) + eps)` in f32, and
+    /// `out[row, g*D + d] = cast(input[row, g*D + d] * inv_rms * (1 + weight[g*D + d]))`.
+    ///
+    /// # Operands
+    ///
+    /// - `input`: contiguous `[..., last]`, `F32`, `F16`, or `Bf16`, with
+    ///   `last > 0`, `group_size > 0`, and `last % group_size == 0`;
+    /// - `weight`: contiguous `[last]`, same dtype as `input`;
+    /// - `out`: same shape and dtype as `input`. Exact in-place aliasing
+    ///   (`out == input`) is allowed.
+    fn gemma_rms_norm_grouped(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        group_size: usize,
+        eps: f32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Gated row-wise RMS normalisation with selectable gate activation
+    /// ([`GateActivation::Silu`] or [`GateActivation::Sigmoid`]).
+    ///
+    /// Identical operand, row-strided `gate`, f32-accumulation, and exact
+    /// aliasing contract as [`rms_norm_gated`](NormOps::rms_norm_gated).
+    fn rms_norm_gated_with_act(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        gate: TensorRef<'_>,
+        weight: TensorRef<'_>,
+        eps: f32,
+        act: GateActivation,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
 }

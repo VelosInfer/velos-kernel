@@ -87,4 +87,22 @@ pub trait PositionOps {
         params: RopeParams,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
+
+    /// In-place-capable rotary position embedding over a single `[T, H, D]`
+    /// tensor, using the exact same rotary math as [`rope`](PositionOps::rope).
+    ///
+    /// # Operands
+    ///
+    /// - `input` / `out`: contiguous `[T, H, D]`, floating dtype (`F32`, `F16`,
+    ///   or `Bf16`). Exact in-place aliasing (`out == input`) is allowed;
+    ///   partial overlap is undefined behaviour;
+    /// - `pos_ids`: contiguous `[T]`, `I32`.
+    fn rope_single(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        pos_ids: TensorRef<'_>,
+        params: RopeParams,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
 }

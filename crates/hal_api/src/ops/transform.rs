@@ -84,6 +84,86 @@ pub fn check_embedding(
     Ok(EmbeddingDims { rows, width, row_bytes: width * table.desc.dtype.size_bytes(), tokens })
 }
 
+/// Validates the operands of [`TransformOps::embedding_fp8`] for a backend on
+/// `device`, ensuring all operands are on `device` and contiguous, `table` is
+/// `[rows, width]` of [`DType::F8E4M3`], `scale` is `[1]` of `F32` or `Bf16`,
+/// `ids` is `[tokens]` of `I32`, and `out` is `[tokens, width]` of `F32`, `F16`,
+/// or `Bf16`.
+pub fn check_embedding_fp8(
+    op: &'static str,
+    device: DeviceId,
+    out: &TensorMut<'_>,
+    table: &TensorRef<'_>,
+    scale: &TensorRef<'_>,
+    ids: &TensorRef<'_>,
+) -> Result<EmbeddingDims> {
+    for d in [out.device, table.device, scale.device, ids.device] {
+        if d != device {
+            return Err(KernelError::DeviceMismatch { op, expected: device, actual: d });
+        }
+    }
+    if [out.desc.layout, table.desc.layout, scale.desc.layout, ids.desc.layout]
+        .iter()
+        .any(|l| *l != Layout::Contiguous)
+    {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: "embedding_fp8 requires contiguous operands".into(),
+        });
+    }
+    let dims = |d: &crate::tensor::TensorDesc| d.shape.dims[..d.shape.rank as usize].to_vec();
+    if table.desc.shape.rank != 2
+        || scale.desc.shape.rank != 1
+        || scale.desc.shape.dims[0] != 1
+        || out.desc.shape.rank != 2
+        || ids.desc.shape.rank != 1
+    {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: "table [rows, width], scale [1], ids [tokens], out [tokens, width]".into(),
+            actual: format!(
+                "table {:?}, scale {:?}, ids {:?}, out {:?}",
+                dims(&table.desc),
+                dims(&scale.desc),
+                dims(&ids.desc),
+                dims(&out.desc)
+            ),
+        });
+    }
+    if table.desc.dtype != DType::F8E4M3 {
+        return Err(KernelError::DTypeMismatch {
+            op,
+            expected: DType::F8E4M3,
+            actual: table.desc.dtype,
+        });
+    }
+    if !matches!(scale.desc.dtype, DType::F32 | DType::Bf16) {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("embedding_fp8 scale must be F32 or Bf16, got {:?}", scale.desc.dtype),
+        });
+    }
+    if ids.desc.dtype != DType::I32 {
+        return Err(KernelError::DTypeMismatch { op, expected: DType::I32, actual: ids.desc.dtype });
+    }
+    if !matches!(out.desc.dtype, DType::F32 | DType::F16 | DType::Bf16) {
+        return Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("embedding_fp8 out must be F32, F16, or Bf16, got {:?}", out.desc.dtype),
+        });
+    }
+    let (rows, width) = (table.desc.shape.dims[0], table.desc.shape.dims[1]);
+    let tokens = ids.desc.shape.dims[0];
+    if out.desc.shape.dims[0] != tokens || out.desc.shape.dims[1] != width {
+        return Err(KernelError::ShapeMismatch {
+            op,
+            expected: format!("[{tokens}, {width}]"),
+            actual: format!("{:?}", dims(&out.desc)),
+        });
+    }
+    Ok(EmbeddingDims { rows, width, row_bytes: width * out.desc.dtype.size_bytes(), tokens })
+}
+
 /// Operands of [`TransformOps::paged_kv_append`].
 pub struct PagedKvAppend<'a> {
     /// New key rows, contiguous `[tokens, ..]`: everything after the first
@@ -234,7 +314,11 @@ pub trait TransformOps {
     ///
     /// - `table`: contiguous `[rows, width]`, any dtype. A tensor-parallel rank
     ///   passes its slice of the vocabulary here, with `vocab_start` the id of the
-    ///   slice's first row.
+    ///   slice's first row. May reside in
+    ///   [`MemoryKind::HostPinned`](crate::memory::MemoryKind::HostPinned) or
+    ///   registered UVA host memory (tagged with the same
+    ///   [`DeviceId`](crate::device::DeviceId) as the launching device) for
+    ///   zero-copy GPU gather.
     /// - `ids`: contiguous `[tokens]` of [`I32`](crate::dtype::DType::I32).
     /// - `out`: contiguous `[tokens, width]`, **the same dtype as `table`**. The
     ///   op moves bytes and never casts.
@@ -274,4 +358,31 @@ pub trait TransformOps {
     /// `lc.stream`, needs no workspace, and reports validation errors eagerly.
     /// Zero tokens is a no-op.
     fn paged_kv_append(&self, append: PagedKvAppend<'_>, lc: &LaunchCtx<'_>) -> Result<LaunchInfo>;
+
+    /// Gathers embedding rows from an OCP FP8 `E4M3` table with a per-tensor
+    /// scale, dequantising into `out`:
+    /// `out[t, d] = cast(fp8_e4m3_to_f32(table[ids[t] - vocab_start, d]) * f32(scale[0]))`.
+    ///
+    /// # Operands
+    ///
+    /// - `table`: contiguous `[rows, width]`, [`DType::F8E4M3`]. May reside in
+    ///   [`MemoryKind::HostPinned`](crate::memory::MemoryKind::HostPinned) or
+    ///   registered UVA host memory (tagged with the same
+    ///   [`DeviceId`](crate::device::DeviceId) as the launching device) for
+    ///   zero-copy GPU gather.
+    /// - `scale`: contiguous `[1]`, `F32` or `Bf16`;
+    /// - `ids`: contiguous `[tokens]`, `I32`;
+    /// - `out`: contiguous `[tokens, width]`, `F32`, `F16`, or `Bf16`.
+    ///
+    /// Ids outside `[vocab_start, vocab_start + rows)` (including negative ids)
+    /// produce zero rows. Zero tokens is a no-op.
+    fn embedding_fp8(
+        &self,
+        out: TensorMut<'_>,
+        table: TensorRef<'_>,
+        scale: TensorRef<'_>,
+        ids: TensorRef<'_>,
+        vocab_start: u32,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
 }

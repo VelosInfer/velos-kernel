@@ -15,7 +15,7 @@ use crate::memory::Workspace;
 use crate::ops::gated_delta::{
     CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData,
     GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
-    GatedDeltaState, GdnGatingData,
+    GatedDeltaState, GdnGatingData, PleNgramHashData, PleNgramState,
 };
 use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::trace::Operand;
@@ -129,6 +129,29 @@ impl Executor {
         ];
         self.intercept("gdn_gating", &operands, || {
             self.kernels().gdn_gating(data, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`GatedDeltaOps::ple_ngram_hash`](crate::ops::gated_delta::GatedDeltaOps::ple_ngram_hash)
+    /// on the bound stream and workspace.
+    pub fn ple_ngram_hash(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &PleNgramHashData<'_>,
+        state: PleNgramState<'_>,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "token_ids", desc: data.token_ids.desc },
+            Operand { name: "layer_multipliers", desc: data.layer_multipliers.desc },
+            Operand { name: "head_vocab_sizes", desc: data.head_vocab_sizes.desc },
+            Operand { name: "head_offsets", desc: data.head_offsets.desc },
+            Operand { name: "out_ids", desc: data.out_ids.desc },
+            Operand { name: "state", desc: state.pool.desc },
+        ];
+        self.intercept("ple_ngram_hash", &operands, || {
+            self.kernels()
+                .ple_ngram_hash(ragged, data, state, &self.launch_ctx())
         })
     }
 }

@@ -196,6 +196,195 @@ unsafe extern "C" {
         dtype: i32,
         stream: *mut c_void,
     ) -> i32;
+
+    // ── Qwen4 kernels (`csrc/qwen4_kernels.cu`) ─────────────────────────────
+
+    fn velos_gemma_rms_norm_grouped(
+        x: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        rows: i64,
+        num_groups: i32,
+        group_size: i32,
+        eps: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_scaled_silu(
+        x: *const c_void,
+        out: *mut c_void,
+        n: i64,
+        scale: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_hc_widen(
+        input: *const c_void,
+        out: *mut c_void,
+        tokens: i64,
+        hc_count: i32,
+        hidden: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_hc_mix_reduce(
+        normed: *const c_void,
+        mix_logits: *const c_void,
+        out: *mut c_void,
+        tokens: i64,
+        hc_count: i32,
+        hidden: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_hc_combine(
+        residual: *const c_void,
+        branch_out: *const c_void,
+        inject_logits: *const c_void,
+        out: *mut c_void,
+        tokens: i64,
+        hc_count: i32,
+        hidden: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_ple_gate_mul(
+        key_normed: *const c_void,
+        query_normed: *const c_void,
+        value: *const c_void,
+        out: *mut c_void,
+        tokens: i64,
+        hc_count: i32,
+        hidden: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_embedding_fp8(
+        table: *const u8,
+        scale: *const c_void,
+        scale_is_bf16: i32,
+        ids: *const i32,
+        out: *mut c_void,
+        rows: i64,
+        width: i64,
+        tokens: i64,
+        vocab_start: i64,
+        out_dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_ple_ngram_hash(
+        token_ids: *const i32,
+        layer_multipliers: *const i64,
+        head_vocab_sizes: *const i64,
+        head_offsets: *const i64,
+        out_ids: *mut i32,
+        pool: *mut i32,
+        cu_seqlens: *const i32,
+        state_indices: *const i32,
+        num_sequences: i32,
+        eos_token_id: i32,
+        ngram_size: i32,
+        heads_per_ngram: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_rope_single(
+        input: *const c_void,
+        pos_ids: *const i32,
+        out: *mut c_void,
+        num_tokens: i64,
+        num_heads: i32,
+        head_dim: i32,
+        rotary_dim: i32,
+        rope_theta: f32,
+        rope_scale: f32,
+        interleave: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_qsa_compress_k_append(
+        k_raw: *const c_void,
+        positions: *const i32,
+        k_norm_weight: *const c_void,
+        eps: f32,
+        rotary_dim: i32,
+        rope_theta: f32,
+        rope_scale: f32,
+        interleave: i32,
+        compress_ratio: i32,
+        units_per_page: i32,
+        qo_indptr: *const i32,
+        page_indptr: *const i32,
+        page_indices: *const i32,
+        comp_k_cache: *mut c_void,
+        comp_k_page_stride: i64,
+        comp_k_slot_stride: i64,
+        tail_k_pool: *mut c_void,
+        tail_pos_pool: *mut i32,
+        tail_slots: *const i32,
+        num_sequences: i32,
+        head_dim: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_qsa_indexer_select(
+        q: *const c_void,
+        positions: *const i32,
+        qo_indptr: *const i32,
+        page_indptr: *const i32,
+        page_indices: *const i32,
+        comp_k_cache: *const c_void,
+        comp_k_page_stride: i64,
+        comp_k_slot_stride: i64,
+        out_blocks: *mut i32,
+        num_tokens: i32,
+        num_sequences: i32,
+        h_idx: i32,
+        d_idx: i32,
+        compress_ratio: i32,
+        units_per_page: i32,
+        block_budget: i32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    fn velos_qsa_sparse_paged_attention(
+        q: *const c_void,
+        positions: *const i32,
+        selected_blocks: *const i32,
+        qo_indptr: *const i32,
+        kv_page_indptr: *const i32,
+        kv_page_indices: *const i32,
+        k_cache: *const c_void,
+        v_cache: *const c_void,
+        k_page_stride: i64,
+        k_slot_stride: i64,
+        k_head_stride: i64,
+        v_page_stride: i64,
+        v_slot_stride: i64,
+        v_head_stride: i64,
+        out: *mut c_void,
+        num_tokens: i32,
+        num_sequences: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        block_budget: i32,
+        compress_ratio: i32,
+        page_size: i32,
+        sm_scale: f32,
+        dtype: i32,
+        stream: *mut c_void,
+    ) -> i32;
 }
 
 /// Absolute device address behind a [`DevicePtr`]. Valid because this backend
@@ -756,4 +945,520 @@ pub(crate) fn moe_unpermute(
 /// Whether `p` meets the 16-byte alignment the vectorised MoE paths load at.
 pub(crate) fn aligned16(p: DevicePtr) -> bool {
     addr(p) % 16 == 0
+}
+
+// ── Qwen4 kernels (`csrc/qwen4_kernels.cu`) ─────────────────────────────────
+
+/// Maximum `ngram_size` supported by `velos_ple_ngram_hash` (`kMaxNgramSize`).
+pub(crate) const MAX_NGRAM_SIZE: usize = 16;
+/// Maximum `block_budget` supported by `velos_qsa_indexer_select` (`kMaxQsaBudget`).
+pub(crate) const MAX_QSA_BUDGET: u32 = 2048;
+/// Maximum `head_dim` supported by `velos_qsa_sparse_paged_attention` (`kMaxQsaHeadDim`).
+pub(crate) const MAX_QSA_HEAD_DIM: usize = 256;
+
+/// Maps the `qwen4_kernels.cu` status (`-1` dtype, `-2` config) onto a [`KernelError`].
+fn check_qwen4(op: &'static str, dtype: DType, status: i32) -> Result<()> {
+    match status {
+        0 => Ok(()),
+        -1 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{dtype:?} is not one of the compiled dtypes (f32/f16/bf16)"),
+        }),
+        -2 => Err(KernelError::UnsupportedConfig {
+            op,
+            detail: format!("{op} shape or configuration exceeds kernel limits"),
+        }),
+        code => Err(KernelError::Driver {
+            op,
+            code: code as i64,
+            message: "cuda kernel returned a non-zero cudaError_t".into(),
+        }),
+    }
+}
+
+/// Enqueues grouped GemmaRMSNorm (`(1 + weight)`) on `stream`; `out` may alias `x`.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel parameter")]
+pub(crate) fn gemma_rms_norm_grouped(
+    op: &'static str,
+    out: DevicePtr,
+    x: DevicePtr,
+    weight: DevicePtr,
+    rows: usize,
+    num_groups: usize,
+    group_size: usize,
+    eps: f32,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_qwen4(op, dtype, -1);
+    };
+    let status = unsafe {
+        velos_gemma_rms_norm_grouped(
+            addr(x) as *const c_void,
+            addr(weight) as *const c_void,
+            addr(out) as *mut c_void,
+            rows as i64,
+            num_groups as i32,
+            group_size as i32,
+            eps,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, dtype, status)
+}
+
+/// Enqueues `out = silu(x * scale)` on `stream`; `out` may alias `x`.
+pub(crate) fn scaled_silu(
+    op: &'static str,
+    out: DevicePtr,
+    x: DevicePtr,
+    n: usize,
+    scale: f32,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_qwen4(op, dtype, -1);
+    };
+    let status = unsafe {
+        velos_scaled_silu(
+            addr(x) as *const c_void,
+            addr(out) as *mut c_void,
+            n as i64,
+            scale,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, dtype, status)
+}
+
+/// Enqueues `[T, H] -> [T, C * H]` stream widening on `stream`.
+pub(crate) fn hc_widen(
+    op: &'static str,
+    out: DevicePtr,
+    input: DevicePtr,
+    tokens: usize,
+    hc_count: usize,
+    hidden: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_qwen4(op, dtype, -1);
+    };
+    let status = unsafe {
+        velos_hc_widen(
+            addr(input) as *const c_void,
+            addr(out) as *mut c_void,
+            tokens as i64,
+            hc_count as i32,
+            hidden as i32,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, dtype, status)
+}
+
+/// Enqueues hyper-connection input mix reduction on `stream`.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel parameter")]
+pub(crate) fn hc_mix_reduce(
+    op: &'static str,
+    out: DevicePtr,
+    normed: DevicePtr,
+    mix_logits: DevicePtr,
+    tokens: usize,
+    hc_count: usize,
+    hidden: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_qwen4(op, dtype, -1);
+    };
+    let status = unsafe {
+        velos_hc_mix_reduce(
+            addr(normed) as *const c_void,
+            addr(mix_logits) as *const c_void,
+            addr(out) as *mut c_void,
+            tokens as i64,
+            hc_count as i32,
+            hidden as i32,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, dtype, status)
+}
+
+/// Enqueues hyper-connection residual combine on `stream`; `out` may alias `residual`.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel parameter")]
+pub(crate) fn hc_combine(
+    op: &'static str,
+    out: DevicePtr,
+    residual: DevicePtr,
+    branch_out: DevicePtr,
+    inject_logits: DevicePtr,
+    tokens: usize,
+    hc_count: usize,
+    hidden: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_qwen4(op, dtype, -1);
+    };
+    let status = unsafe {
+        velos_hc_combine(
+            addr(residual) as *const c_void,
+            addr(branch_out) as *const c_void,
+            addr(inject_logits) as *const c_void,
+            addr(out) as *mut c_void,
+            tokens as i64,
+            hc_count as i32,
+            hidden as i32,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, dtype, status)
+}
+
+/// Enqueues PLE signed-sqrt dot gate modulation on `stream`.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel parameter")]
+pub(crate) fn ple_gate_mul(
+    op: &'static str,
+    out: DevicePtr,
+    key_normed: DevicePtr,
+    query_normed: DevicePtr,
+    value: DevicePtr,
+    tokens: usize,
+    hc_count: usize,
+    hidden: usize,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_qwen4(op, dtype, -1);
+    };
+    let status = unsafe {
+        velos_ple_gate_mul(
+            addr(key_normed) as *const c_void,
+            addr(query_normed) as *const c_void,
+            addr(value) as *const c_void,
+            addr(out) as *mut c_void,
+            tokens as i64,
+            hc_count as i32,
+            hidden as i32,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, dtype, status)
+}
+
+/// Enqueues per-tensor FP8 E4M3 embedding gather + dequantisation on `stream`.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel parameter")]
+pub(crate) fn embedding_fp8(
+    op: &'static str,
+    out: DevicePtr,
+    table: DevicePtr,
+    scale: DevicePtr,
+    scale_is_bf16: bool,
+    ids: DevicePtr,
+    rows: usize,
+    width: usize,
+    tokens: usize,
+    vocab_start: u32,
+    out_dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(out_dtype) else {
+        return check_qwen4(op, out_dtype, -1);
+    };
+    let status = unsafe {
+        velos_embedding_fp8(
+            addr(table) as *const u8,
+            addr(scale) as *const c_void,
+            i32::from(scale_is_bf16),
+            addr(ids) as *const i32,
+            addr(out) as *mut c_void,
+            rows as i64,
+            width as i64,
+            tokens as i64,
+            i64::from(vocab_start),
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, out_dtype, status)
+}
+
+/// Device operands of [`ple_ngram_hash`].
+pub(crate) struct PleNgramHashArgs {
+    pub(crate) token_ids: DevicePtr,
+    pub(crate) layer_multipliers: DevicePtr,
+    pub(crate) head_vocab_sizes: DevicePtr,
+    pub(crate) head_offsets: DevicePtr,
+    pub(crate) out_ids: DevicePtr,
+    pub(crate) pool: DevicePtr,
+    pub(crate) cu_seqlens: DevicePtr,
+    pub(crate) state_indices: DevicePtr,
+    pub(crate) num_sequences: usize,
+    pub(crate) eos_token_id: i32,
+    pub(crate) ngram_size: usize,
+    pub(crate) heads_per_ngram: usize,
+}
+
+/// Enqueues the EOS-ignoring PLE n-gram hash and rolling state update on `stream`.
+pub(crate) fn ple_ngram_hash(
+    op: &'static str,
+    a: &PleNgramHashArgs,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let status = unsafe {
+        velos_ple_ngram_hash(
+            addr(a.token_ids) as *const i32,
+            addr(a.layer_multipliers) as *const i64,
+            addr(a.head_vocab_sizes) as *const i64,
+            addr(a.head_offsets) as *const i64,
+            addr(a.out_ids) as *mut i32,
+            addr(a.pool) as *mut i32,
+            addr(a.cu_seqlens) as *const i32,
+            addr(a.state_indices) as *const i32,
+            a.num_sequences as i32,
+            a.eos_token_id,
+            a.ngram_size as i32,
+            a.heads_per_ngram as i32,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, DType::I32, status)
+}
+
+/// Enqueues single-tensor partial RoPE on `stream`; `out` may alias `input`.
+#[expect(clippy::too_many_arguments, reason = "one raw operand per kernel parameter")]
+pub(crate) fn rope_single(
+    op: &'static str,
+    out: DevicePtr,
+    input: DevicePtr,
+    pos_ids: DevicePtr,
+    num_tokens: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+    rope_scale: f32,
+    interleave: bool,
+    dtype: DType,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(dtype) else {
+        return check_qwen4(op, dtype, -1);
+    };
+    let status = unsafe {
+        velos_rope_single(
+            addr(input) as *const c_void,
+            addr(pos_ids) as *const i32,
+            addr(out) as *mut c_void,
+            num_tokens as i64,
+            num_heads as i32,
+            head_dim as i32,
+            rotary_dim as i32,
+            rope_theta,
+            rope_scale,
+            i32::from(interleave),
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, dtype, status)
+}
+
+/// Device operands of [`qsa_compress_k_append`].
+pub(crate) struct QsaCompressKLaunchArgs {
+    pub(crate) k_raw: DevicePtr,
+    pub(crate) positions: DevicePtr,
+    pub(crate) k_norm_weight: DevicePtr,
+    pub(crate) eps: f32,
+    pub(crate) rotary_dim: usize,
+    pub(crate) rope_theta: f32,
+    pub(crate) rope_scale: f32,
+    pub(crate) interleave: bool,
+    pub(crate) compress_ratio: u32,
+    pub(crate) units_per_page: u32,
+    pub(crate) qo_indptr: DevicePtr,
+    pub(crate) page_indptr: DevicePtr,
+    pub(crate) page_indices: DevicePtr,
+    pub(crate) comp_k_cache: DevicePtr,
+    pub(crate) comp_k_strides: [i64; 2],
+    pub(crate) tail_k_pool: DevicePtr,
+    pub(crate) tail_pos_pool: DevicePtr,
+    pub(crate) tail_slots: DevicePtr,
+    pub(crate) num_sequences: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) dtype: DType,
+}
+
+/// Enqueues QSA key compression, tail update, and paged append on `stream`.
+pub(crate) fn qsa_compress_k_append(
+    op: &'static str,
+    a: &QsaCompressKLaunchArgs,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(a.dtype) else {
+        return check_qwen4(op, a.dtype, -1);
+    };
+    let status = unsafe {
+        velos_qsa_compress_k_append(
+            addr(a.k_raw) as *const c_void,
+            addr(a.positions) as *const i32,
+            addr(a.k_norm_weight) as *const c_void,
+            a.eps,
+            a.rotary_dim as i32,
+            a.rope_theta,
+            a.rope_scale,
+            i32::from(a.interleave),
+            a.compress_ratio as i32,
+            a.units_per_page as i32,
+            addr(a.qo_indptr) as *const i32,
+            addr(a.page_indptr) as *const i32,
+            addr(a.page_indices) as *const i32,
+            addr(a.comp_k_cache) as *mut c_void,
+            a.comp_k_strides[0],
+            a.comp_k_strides[1],
+            addr(a.tail_k_pool) as *mut c_void,
+            addr(a.tail_pos_pool) as *mut i32,
+            addr(a.tail_slots) as *const i32,
+            a.num_sequences as i32,
+            a.head_dim as i32,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, a.dtype, status)
+}
+
+/// Device operands of [`qsa_indexer_select`].
+pub(crate) struct QsaIndexerSelectLaunchArgs {
+    pub(crate) q: DevicePtr,
+    pub(crate) positions: DevicePtr,
+    pub(crate) qo_indptr: DevicePtr,
+    pub(crate) page_indptr: DevicePtr,
+    pub(crate) page_indices: DevicePtr,
+    pub(crate) comp_k_cache: DevicePtr,
+    pub(crate) comp_k_strides: [i64; 2],
+    pub(crate) out_blocks: DevicePtr,
+    pub(crate) num_tokens: usize,
+    pub(crate) num_sequences: usize,
+    pub(crate) h_idx: usize,
+    pub(crate) d_idx: usize,
+    pub(crate) compress_ratio: u32,
+    pub(crate) units_per_page: u32,
+    pub(crate) block_budget: u32,
+    pub(crate) dtype: DType,
+}
+
+/// Enqueues QSA indexer scoring and streaming bitonic top-k selection on `stream`.
+pub(crate) fn qsa_indexer_select(
+    op: &'static str,
+    a: &QsaIndexerSelectLaunchArgs,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(a.dtype) else {
+        return check_qwen4(op, a.dtype, -1);
+    };
+    let status = unsafe {
+        velos_qsa_indexer_select(
+            addr(a.q) as *const c_void,
+            addr(a.positions) as *const i32,
+            addr(a.qo_indptr) as *const i32,
+            addr(a.page_indptr) as *const i32,
+            addr(a.page_indices) as *const i32,
+            addr(a.comp_k_cache) as *const c_void,
+            a.comp_k_strides[0],
+            a.comp_k_strides[1],
+            addr(a.out_blocks) as *mut i32,
+            a.num_tokens as i32,
+            a.num_sequences as i32,
+            a.h_idx as i32,
+            a.d_idx as i32,
+            a.compress_ratio as i32,
+            a.units_per_page as i32,
+            a.block_budget as i32,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, a.dtype, status)
+}
+
+/// Device operands of [`qsa_sparse_paged_attention`].
+pub(crate) struct QsaSparseAttentionLaunchArgs {
+    pub(crate) q: DevicePtr,
+    pub(crate) positions: DevicePtr,
+    pub(crate) selected_blocks: DevicePtr,
+    pub(crate) qo_indptr: DevicePtr,
+    pub(crate) kv_page_indptr: DevicePtr,
+    pub(crate) kv_page_indices: DevicePtr,
+    pub(crate) k_cache: DevicePtr,
+    pub(crate) v_cache: DevicePtr,
+    pub(crate) k_strides: [i64; 3],
+    pub(crate) v_strides: [i64; 3],
+    pub(crate) out: DevicePtr,
+    pub(crate) num_tokens: usize,
+    pub(crate) num_sequences: usize,
+    pub(crate) num_q_heads: usize,
+    pub(crate) num_kv_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) block_budget: usize,
+    pub(crate) compress_ratio: u32,
+    pub(crate) page_size: u32,
+    pub(crate) sm_scale: f32,
+    pub(crate) dtype: DType,
+}
+
+/// Enqueues QSA sparse paged GQA attention on `stream`.
+pub(crate) fn qsa_sparse_paged_attention(
+    op: &'static str,
+    a: &QsaSparseAttentionLaunchArgs,
+    stream: sys::CUstream,
+) -> Result<()> {
+    let Some(code) = dtype_code(a.dtype) else {
+        return check_qwen4(op, a.dtype, -1);
+    };
+    let status = unsafe {
+        velos_qsa_sparse_paged_attention(
+            addr(a.q) as *const c_void,
+            addr(a.positions) as *const i32,
+            addr(a.selected_blocks) as *const i32,
+            addr(a.qo_indptr) as *const i32,
+            addr(a.kv_page_indptr) as *const i32,
+            addr(a.kv_page_indices) as *const i32,
+            addr(a.k_cache) as *const c_void,
+            addr(a.v_cache) as *const c_void,
+            a.k_strides[0],
+            a.k_strides[1],
+            a.k_strides[2],
+            a.v_strides[0],
+            a.v_strides[1],
+            a.v_strides[2],
+            addr(a.out) as *mut c_void,
+            a.num_tokens as i32,
+            a.num_sequences as i32,
+            a.num_q_heads as i32,
+            a.num_kv_heads as i32,
+            a.head_dim as i32,
+            a.block_budget as i32,
+            a.compress_ratio as i32,
+            a.page_size as i32,
+            a.sm_scale,
+            code,
+            stream as *mut c_void,
+        )
+    };
+    check_qwen4(op, a.dtype, status)
 }

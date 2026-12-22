@@ -21,7 +21,7 @@ use hal_api::error::{KernelError, Result};
 use hal_api::ops::gated_delta::{
     CausalConv1dData, CausalConv1dOpts, CausalConv1dOut, CausalConv1dState, GatedDeltaDecodeData, GatedDeltaOps,
     GatedDeltaPrefillData, GatedDeltaPrefillOpts, GatedDeltaRagged, GatedDeltaShape,
-    GatedDeltaState, GdnGatingData, PAD_STATE_SLOT,
+    GatedDeltaState, GdnGatingData, PleNgramHashData, PleNgramState, PAD_STATE_SLOT,
 };
 use hal_api::stream::{LaunchCtx, LaunchInfo};
 use hal_api::tensor::{TensorDesc, TensorMut};
@@ -145,6 +145,7 @@ struct ConvArgs {
     num_sequences: usize,
     channels: usize,
     width: usize,
+    dilation: usize,
     use_initial_state: bool,
     silu: bool,
 }
@@ -399,10 +400,11 @@ unsafe fn causal_conv1d_scalar<E: Element>(a: &ConvArgs) {
         let x = a.x as *const E;
         let w = a.weight as *const E;
         let pool = a.pool as *mut E;
-        let (c_n, wd) = (a.channels, a.width);
+        let (c_n, wd, dil) = (a.channels, a.width, a.dilation);
         let c_v = c_n - a.c_q - a.c_k;
         let wm1 = wd - 1;
-        let mut win = vec![0.0f32; wm1];
+        let state_len = wm1 * dil;
+        let mut win = vec![0.0f32; state_len];
 
         for seq in 0..a.num_sequences {
             let t0 = *a.cu_seqlens.add(seq) as usize;
@@ -411,9 +413,17 @@ unsafe fn causal_conv1d_scalar<E: Element>(a: &ConvArgs) {
             let slot = *a.state_indices.add(seq);
             let has_state = slot != PAD_STATE_SLOT;
             for c in 0..c_n {
-                let st = if has_state { pool.add((slot as usize * c_n + c) * wm1) } else { core::ptr::null_mut() };
-                for j in 0..wm1 {
-                    win[j] = if a.use_initial_state && has_state { (*st.add(j)).to_f32() } else { 0.0 };
+                let st = if has_state {
+                    pool.add((slot as usize * c_n + c) * state_len)
+                } else {
+                    core::ptr::null_mut()
+                };
+                for j in 0..state_len {
+                    win[j] = if a.use_initial_state && has_state {
+                        (*st.add(j)).to_f32()
+                    } else {
+                        0.0
+                    };
                 }
                 let wrow = w.add(c * wd);
                 // This channel's destination: its part, and its column in it.
@@ -428,19 +438,19 @@ unsafe fn causal_conv1d_scalar<E: Element>(a: &ConvArgs) {
                     let xv = (*x.add(t * a.x_stride + c)).to_f32();
                     let mut acc = (*wrow.add(wm1)).to_f32() * xv;
                     for j in 0..wm1 {
-                        acc += (*wrow.add(j)).to_f32() * win[j];
+                        acc += (*wrow.add(j)).to_f32() * win[j * dil];
                     }
                     if a.silu {
                         acc /= 1.0 + (-acc).exp();
                     }
                     *dst.add(t * width + col) = E::from_f32(acc);
-                    if wm1 > 0 {
+                    if state_len > 0 {
                         win.rotate_left(1);
-                        win[wm1 - 1] = xv;
+                        win[state_len - 1] = xv;
                     }
                 }
                 if has_state {
-                    for j in 0..wm1 {
+                    for j in 0..state_len {
                         *st.add(j) = E::from_f32(win[j]);
                     }
                 }
@@ -818,10 +828,22 @@ impl GatedDeltaOps for CpuKernels {
                 detail: "conv width W must be at least 1".into(),
             });
         }
+        if opts.dilation == 0 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "conv dilation must be at least 1".into(),
+            });
+        }
+        let state_len = (wd - 1)
+            .checked_mul(opts.dilation)
+            .ok_or_else(|| KernelError::InvalidArgument {
+                op: OP,
+                detail: "conv state length (width - 1) * dilation overflows usize".into(),
+            })?;
         let t = ragged.total_tokens as usize;
         let ps = state.pool_size as usize;
         expect_shape(OP, "x", &data.x.desc, &[t, c])?;
-        expect_shape(OP, "conv state pool", &state.pool.desc, &[ps, c, wd - 1])?;
+        expect_shape(OP, "conv state pool", &state.pool.desc, &[ps, c, state_len])?;
         // The three destinations as (pointer, width): a packed output is one part
         // of all `c` channels.
         let (q, k, v, c_q, c_k) = match &data.out {
@@ -876,6 +898,7 @@ impl GatedDeltaOps for CpuKernels {
             num_sequences: ragged.num_sequences as usize,
             channels: c,
             width: wd,
+            dilation: opts.dilation,
             use_initial_state: opts.use_initial_state,
             silu: opts.silu,
         };
@@ -942,6 +965,154 @@ impl GatedDeltaOps for CpuKernels {
         };
         unsafe { (variant.kernel)(&args) };
         Ok(LaunchInfo::with_variant(variant.name))
+    }
+
+    fn ple_ngram_hash(
+        &self,
+        ragged: &GatedDeltaRagged<'_>,
+        data: &PleNgramHashData<'_>,
+        state: PleNgramState<'_>,
+        _lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo> {
+        const OP: &str = "ple_ngram_hash";
+
+        if data.ngram_size < 2 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: format!("ngram_size must be >= 2, got {}", data.ngram_size),
+            });
+        }
+        if data.heads_per_ngram == 0 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "heads_per_ngram must be >= 1".into(),
+            });
+        }
+        let ctx_len = data.ngram_size - 1;
+        let ngram_heads = ctx_len
+            .checked_mul(data.heads_per_ngram)
+            .ok_or_else(|| KernelError::InvalidArgument {
+                op: OP,
+                detail: "ngram_heads overflows usize".into(),
+            })?;
+
+        // Check device and contiguity for all operands (mixed I32/I64 dtypes).
+        let operands = [
+            (&data.token_ids.desc, data.token_ids.device, DType::I32),
+            (&data.layer_multipliers.desc, data.layer_multipliers.device, DType::I64),
+            (&data.head_vocab_sizes.desc, data.head_vocab_sizes.device, DType::I64),
+            (&data.head_offsets.desc, data.head_offsets.device, DType::I64),
+            (&data.out_ids.desc, data.out_ids.device, DType::I32),
+            (&state.pool.desc, state.pool.device, DType::I32),
+        ];
+        for (desc, dev, expected_dt) in operands {
+            if dev != self.device {
+                return Err(KernelError::DeviceMismatch { op: OP, expected: self.device, actual: dev });
+            }
+            if desc.dtype != expected_dt {
+                return Err(KernelError::DTypeMismatch { op: OP, expected: expected_dt, actual: desc.dtype });
+            }
+            if desc.layout != hal_api::shape::Layout::Contiguous {
+                return Err(KernelError::UnsupportedConfig {
+                    op: OP,
+                    detail: "ple_ngram_hash requires contiguous operands".into(),
+                });
+            }
+        }
+
+        let t = ragged.total_tokens as usize;
+        let ns = ragged.num_sequences as usize;
+        let ps = state.pool_size as usize;
+        expect_shape(OP, "token_ids", &data.token_ids.desc, &[t])?;
+        expect_shape(OP, "layer_multipliers", &data.layer_multipliers.desc, &[data.ngram_size])?;
+        expect_shape(OP, "head_vocab_sizes", &data.head_vocab_sizes.desc, &[ngram_heads])?;
+        expect_shape(OP, "head_offsets", &data.head_offsets.desc, &[ngram_heads])?;
+        expect_shape(OP, "out_ids", &data.out_ids.desc, &[t, ngram_heads])?;
+        expect_shape(OP, "ple ngram state pool", &state.pool.desc, &[ps, ctx_len])?;
+        check_ragged(OP, ragged, state.state_indices_host, ps, true)?;
+
+        let vocab_sizes = unsafe {
+            core::slice::from_raw_parts(host_ptr(data.head_vocab_sizes.ptr) as *const i64, ngram_heads)
+        };
+        for (h, &v) in vocab_sizes.iter().enumerate() {
+            if v <= 0 {
+                return Err(KernelError::InvalidArgument {
+                    op: OP,
+                    detail: format!("head_vocab_sizes[{h}] must be > 0, got {v}"),
+                });
+            }
+        }
+        let mult = unsafe {
+            core::slice::from_raw_parts(host_ptr(data.layer_multipliers.ptr) as *const i64, data.ngram_size)
+        };
+        let offsets = unsafe {
+            core::slice::from_raw_parts(host_ptr(data.head_offsets.ptr) as *const i64, ngram_heads)
+        };
+        let tok_ptr = host_ptr(data.token_ids.ptr) as *const i32;
+        let out_ptr = host_ptr(data.out_ids.ptr) as *mut i32;
+        let pool_ptr = host_ptr(state.pool.ptr) as *mut i32;
+        let eos = data.eos_token_id;
+        let decode = |v: i32| if v == 0 { eos } else { v.wrapping_sub(1) };
+        let encode = |tok: i32| if tok == eos { 0 } else { tok.wrapping_add(1) };
+
+        let mut hist: Vec<i32> = Vec::new();
+        let mut shifted = vec![0i32; data.ngram_size];
+        for seq in 0..ns {
+            let t0 = ragged.cu_seqlens_host[seq] as usize;
+            let t1 = ragged.cu_seqlens_host[seq + 1] as usize;
+            let seq_len = t1 - t0;
+            let slot = state.state_indices_host[seq];
+            if slot == PAD_STATE_SLOT {
+                for tok in t0..t1 {
+                    unsafe {
+                        core::ptr::write_bytes(out_ptr.add(tok * ngram_heads), 0, ngram_heads);
+                    }
+                }
+                continue;
+            }
+            if seq_len == 0 {
+                continue;
+            }
+            let st = unsafe { pool_ptr.add(slot as usize * ctx_len) };
+            hist.clear();
+            hist.reserve(ctx_len + seq_len);
+            for j in 0..ctx_len {
+                let encoded = unsafe { *st.add(j) };
+                hist.push(decode(encoded));
+            }
+            for tok in t0..t1 {
+                hist.push(unsafe { *tok_ptr.add(tok) });
+            }
+            for step in 0..seq_len {
+                let p = ctx_len + step;
+                shifted[0] = hist[p];
+                for s in 1..data.ngram_size {
+                    let hit_eos = (1..=s).any(|k| hist[p - k] == eos);
+                    shifted[s] = if hit_eos { eos } else { hist[p - s] };
+                }
+                let out_row = unsafe { out_ptr.add((t0 + step) * ngram_heads) };
+                for ngram in 2..=data.ngram_size {
+                    let mut mixed = (shifted[0] as i64).wrapping_mul(mult[0]);
+                    for pos in 1..ngram {
+                        mixed ^= (shifted[pos] as i64).wrapping_mul(mult[pos]);
+                    }
+                    let base_h = (ngram - 2) * data.heads_per_ngram;
+                    for k in 0..data.heads_per_ngram {
+                        let h = base_h + k;
+                        let rem = mixed.rem_euclid(vocab_sizes[h]);
+                        unsafe {
+                            *out_row.add(h) = rem.wrapping_add(offsets[h]) as i32;
+                        }
+                    }
+                }
+            }
+            for j in 0..ctx_len {
+                unsafe {
+                    *st.add(j) = encode(hist[seq_len + j]);
+                }
+            }
+        }
+        Ok(LaunchInfo::with_variant("scalar_ple_ngram_hash"))
     }
 }
 
@@ -1219,6 +1390,7 @@ mod tests {
             num_sequences: cu.len() - 1,
             channels: c,
             width: wd,
+            dilation: 1,
             use_initial_state: use_init,
             silu,
         };

@@ -72,4 +72,28 @@ impl Executor {
             self.kernels().paged_kv_append(append, &self.launch_ctx())
         })
     }
+
+    /// Forwards to
+    /// [`TransformOps::embedding_fp8`](crate::ops::transform::TransformOps::embedding_fp8)
+    /// on the bound stream — gathers and dequantises rows from an OCP FP8
+    /// `E4M3` table using a per-tensor scale.
+    pub fn embedding_fp8(
+        &self,
+        out: TensorMut<'_>,
+        table: TensorRef<'_>,
+        scale: TensorRef<'_>,
+        ids: TensorRef<'_>,
+        vocab_start: u32,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "table", desc: table.desc },
+            Operand { name: "scale", desc: scale.desc },
+            Operand { name: "ids", desc: ids.desc },
+        ];
+        self.intercept("embedding_fp8", &operands, || {
+            self.kernels()
+                .embedding_fp8(out, table, scale, ids, vocab_start, &self.launch_ctx())
+        })
+    }
 }

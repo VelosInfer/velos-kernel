@@ -109,4 +109,33 @@ impl DeviceAllocator for CpuAllocator {
             allocated_by_us: 0,
         })
     }
+
+    unsafe fn register_host_memory(&self, ptr: *mut u8, size: usize) -> Result<DevicePtr> {
+        if ptr.is_null() {
+            return Err(KernelError::InvalidArgument {
+                op: "register_host_memory",
+                detail: "host pointer must not be null".into(),
+            });
+        }
+        if size == 0 {
+            return Err(KernelError::InvalidArgument {
+                op: "register_host_memory",
+                detail: "host memory size must be > 0".into(),
+            });
+        }
+        Ok(DevicePtr {
+            base: ptr as u64,
+            byte_offset: 0,
+        })
+    }
+
+    unsafe fn unregister_host_memory(&self, ptr: *mut u8) -> Result<()> {
+        if ptr.is_null() {
+            return Err(KernelError::InvalidArgument {
+                op: "unregister_host_memory",
+                detail: "host pointer must not be null".into(),
+            });
+        }
+        Ok(())
+    }
 }

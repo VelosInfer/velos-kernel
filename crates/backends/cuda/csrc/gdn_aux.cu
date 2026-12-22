@@ -54,7 +54,7 @@ __global__ void l2_norm_kernel(const E* __restrict__ x, E* out, int64_t rows, in
 /// `gate` is a window of a wider matrix: row `r` is head `r % heads` of token
 /// `r / heads`, which starts `gate_stride` elements after the previous token's (a
 /// packed gate has `heads == 1`, `gate_stride == hidden`).
-template <typename E>
+template <typename E, bool UseSigmoid>
 __global__ void rms_norm_gated_kernel(const E* __restrict__ x, const E* __restrict__ gate,
                                       const E* __restrict__ w, E* out, int64_t rows, int hidden,
                                       int heads, int64_t gate_stride, float eps) {
@@ -75,8 +75,8 @@ __global__ void rms_norm_gated_kernel(const E* __restrict__ x, const E* __restri
   const float inv_rms = 1.0f / sqrtf(sum_sq / (float)hidden + eps);
   for (int i = lane; i < hidden; i += kLanes) {
     const float g = Conv<E>::to(gr[i]);
-    const float silu = g / (1.0f + expf(-g));
-    orow[i] = Conv<E>::from(Conv<E>::to(xr[i]) * inv_rms * Conv<E>::to(w[i]) * silu);
+    const float act = UseSigmoid ? (1.0f / (1.0f + expf(-g))) : (g / (1.0f + expf(-g)));
+    orow[i] = Conv<E>::from(Conv<E>::to(xr[i]) * inv_rms * Conv<E>::to(w[i]) * act);
   }
 }
 
@@ -98,8 +98,12 @@ __global__ void gdn_gating_kernel(const E* __restrict__ a, const E* __restrict__
 
 /// Widest causal-conv kernel the per-thread window holds in registers.
 constexpr int kMaxConvWidth = 8;
+/// Largest rolling state `(width - 1) * dilation` supported by the dilated kernel.
+/// Must be `<= kConvTile` so only tile 0 reads or writes a sequence's state slot.
+constexpr int kMaxDilatedStateLen = 64;
 constexpr int kConvThreads = 128;
-/// `velos_causal_conv1d` status for a `width` outside `1..=kMaxConvWidth`.
+/// `velos_causal_conv1d` status for a `width` outside `1..=kMaxConvWidth` or
+/// unsupported dilation/state length.
 constexpr int kErrConvWidth = -2;
 
 /// Tokens each thread walks before it stops; a sequence is split into tiles of
@@ -213,6 +217,79 @@ __global__ void causal_conv1d_kernel(const E* __restrict__ x, int64_t x_stride,
   }
 }
 
+/// Dilated depthwise causal conv1d (`dilation >= 1`, `state_len = (width - 1) * dilation <= kConvTile`).
+///
+/// Tile 0 is the sole reader and writer of `pool[slot, c, 0..state_len)` because
+/// `kConvTile >= kMaxDilatedStateLen >= state_len`, so tiles `y > 0` always draw
+/// every tap directly from `x`. Tile 0 reads `st` throughout its token loop and
+/// updates `st` strictly afterwards (shifting left when `seq_len < state_len`,
+/// which is in-place safe because `seq_len + j >= j`).
+template <typename E>
+__global__ void causal_conv1d_dilated_kernel(const E* __restrict__ x, int64_t x_stride,
+                                             const E* __restrict__ weight, E* __restrict__ out_q,
+                                             E* __restrict__ out_k, E* __restrict__ out_v,
+                                             int cq, int ck, E* pool,
+                                             const int* __restrict__ cu,
+                                             const int* __restrict__ slots,
+                                             int channels, int width, int dilation,
+                                             int use_initial, int silu) {
+  pdl_wait();
+  const int c = blockIdx.x * kConvThreads + threadIdx.x;
+  if (c >= channels) return;
+  E* const out = c < cq ? out_q : c < cq + ck ? out_k : out_v;
+  const int64_t ow = c < cq ? cq : c < cq + ck ? ck : channels - cq - ck;
+  const int oc = c < cq ? c : c < cq + ck ? c - cq : c - cq - ck;
+  const int seq = blockIdx.z;
+  const int t0 = cu[seq];
+  const int t1 = cu[seq + 1];
+  const int seq_len = t1 - t0;
+  const int ts = t0 + blockIdx.y * kConvTile;
+  const bool first = blockIdx.y == 0;
+  if (ts >= t1 && !first) return;
+  const int te = min(ts + kConvTile, t1);
+  const int state_len = (width - 1) * dilation;
+  const int slot = slots[seq];
+  const bool has_state = slot >= 0;
+  const bool read_init = use_initial && has_state;
+  E* st = has_state ? pool + ((int64_t)slot * channels + c) * state_len : nullptr;
+  const E* wrow = weight + (int64_t)c * width;
+
+  float w_reg[kMaxConvWidth];
+#pragma unroll
+  for (int k = 0; k < kMaxConvWidth; ++k) {
+    w_reg[k] = k < width ? Conv<E>::to(wrow[k]) : 0.0f;
+  }
+
+  for (int t = ts; t < te; ++t) {
+    float acc = 0.0f;
+    for (int k = 0; k < width; ++k) {
+      const int p_rel = (t - t0) - (width - 1 - k) * dilation;
+      float xv = 0.0f;
+      if (p_rel >= 0) {
+        xv = Conv<E>::to(x[(int64_t)(t0 + p_rel) * x_stride + c]);
+      } else if (read_init) {
+        xv = Conv<E>::to(st[p_rel + state_len]);
+      }
+      acc += w_reg[k] * xv;
+    }
+    if (silu) acc = acc / (1.0f + expf(-acc));
+    out[(int64_t)t * ow + oc] = Conv<E>::from(acc);
+  }
+
+  if (first && has_state) {
+    for (int j = 0; j < state_len; ++j) {
+      const int u_idx = seq_len + j;
+      if (u_idx >= state_len) {
+        st[j] = x[(int64_t)(t0 + u_idx - state_len) * x_stride + c];
+      } else if (read_init) {
+        st[j] = st[u_idx];
+      } else {
+        st[j] = Conv<E>::from(0.0f);
+      }
+    }
+  }
+}
+
 struct alignas(8) Bf16x4 {
   __nv_bfloat16 x[4];
 };
@@ -225,9 +302,10 @@ inline bool pack_aligned(const void* p) {
 /// Keep the same four products per scalar lane and the same XOR reduction
 /// order as warp_sum, including the last two stages within each pack.
 constexpr int kNormGroup = 8;
+template <bool UseSigmoid>
 __global__ void rms_norm_gated_kernel_bf16x4(const Bf16x4* x, const Bf16x4* gate,
-                                            const Bf16x4* w, Bf16x4* out, int64_t rows,
-                                            int heads, int64_t gate_stride, float eps) {
+                                             const Bf16x4* w, Bf16x4* out, int64_t rows,
+                                             int heads, int64_t gate_stride, float eps) {
   pdl_wait();
   const int64_t row = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / kNormGroup;
   if (row >= rows) return;
@@ -263,8 +341,8 @@ __global__ void rms_norm_gated_kernel_bf16x4(const Bf16x4* x, const Bf16x4* gate
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const float z = g[i][j];
-      const float silu = z / (1.0f + expf(-z));
-      result.x[j] = __float2bfloat16(value[i][j] * inv * weight[i][j] * silu);
+      const float act = UseSigmoid ? (1.0f / (1.0f + expf(-z))) : (z / (1.0f + expf(-z)));
+      result.x[j] = __float2bfloat16(value[i][j] * inv * weight[i][j] * act);
     }
     out[row * 32 + i * kNormGroup + lane] = result;
   }
@@ -390,27 +468,37 @@ extern "C" int velos_l2_norm(const void* x, void* out, int64_t rows, int hidden,
   });
 }
 
-extern "C" int velos_rms_norm_gated(const void* x, const void* gate, const void* weight, void* out,
-                                    int64_t rows, int hidden, int heads, int64_t gate_stride,
-                                    float eps, int dtype, void* stream) {
+extern "C" int velos_rms_norm_gated_act(const void* x, const void* gate, const void* weight,
+                                        void* out, int64_t rows, int hidden, int heads,
+                                        int64_t gate_stride, float eps, int use_sigmoid,
+                                        int dtype, void* stream) {
   if (rows == 0 || hidden == 0) return 0;
+  const bool sig = use_sigmoid != 0;
   // Keep the warp-per-row path for small launches and unaligned windows.
   if (dtype == kDtypeBf16 && hidden == 128 && rows >= 512 && gate_stride % 4 == 0 &&
       pack_aligned(x) && pack_aligned(gate) && pack_aligned(weight) && pack_aligned(out)) {
-    rms_norm_gated_kernel_bf16x4
-        <<<blocks_for(rows, kBlockThreads / kNormGroup), kBlockThreads, 0, (cudaStream_t)stream>>>(
-            (const Bf16x4*)x, (const Bf16x4*)gate, (const Bf16x4*)weight, (Bf16x4*)out,
-            rows, heads, gate_stride / 4, eps);
+    auto kernel = sig ? rms_norm_gated_kernel_bf16x4<true> : rms_norm_gated_kernel_bf16x4<false>;
+    kernel<<<blocks_for(rows, kBlockThreads / kNormGroup), kBlockThreads, 0,
+             (cudaStream_t)stream>>>(
+        (const Bf16x4*)x, (const Bf16x4*)gate, (const Bf16x4*)weight, (Bf16x4*)out,
+        rows, heads, gate_stride / 4, eps);
     return (int)cudaGetLastError();
   }
   return by_dtype(dtype, [&](auto* tag) {
     using E = std::remove_pointer_t<decltype(tag)>;
-    rms_norm_gated_kernel<E>
-        <<<blocks_for(rows, kWarpsPerBlock), kBlockThreads, 0, (cudaStream_t)stream>>>(
-            (const E*)x, (const E*)gate, (const E*)weight, (E*)out, rows, hidden, heads, gate_stride,
-            eps);
+    auto kernel = sig ? rms_norm_gated_kernel<E, true> : rms_norm_gated_kernel<E, false>;
+    kernel<<<blocks_for(rows, kWarpsPerBlock), kBlockThreads, 0, (cudaStream_t)stream>>>(
+        (const E*)x, (const E*)gate, (const E*)weight, (E*)out, rows, hidden, heads, gate_stride,
+        eps);
     return (int)cudaGetLastError();
   });
+}
+
+extern "C" int velos_rms_norm_gated(const void* x, const void* gate, const void* weight, void* out,
+                                    int64_t rows, int hidden, int heads, int64_t gate_stride,
+                                    float eps, int dtype, void* stream) {
+  return velos_rms_norm_gated_act(x, gate, weight, out, rows, hidden, heads, gate_stride, eps, 0,
+                                  dtype, stream);
 }
 
 extern "C" int velos_gdn_gating(const void* a, const void* b, int64_t a_stride, int64_t b_stride,
@@ -453,6 +541,33 @@ extern "C" int velos_causal_conv1d(const void* x, int64_t x_stride, const void* 
     kernel<<<grid, kConvThreads, 0, (cudaStream_t)stream>>>(
         (const E*)x, x_stride, (const E*)weight, (E*)out_q, (E*)out_k, (E*)out_v, cq, ck,
         (E*)pool, cu_seqlens, state_indices, channels, width, use_initial_state, silu);
+    return (int)cudaGetLastError();
+  });
+}
+
+extern "C" int velos_causal_conv1d_dilated(const void* x, int64_t x_stride, const void* weight,
+                                           void* out_q, void* out_k, void* out_v, int cq, int ck,
+                                           void* pool, const int* cu_seqlens,
+                                           const int* state_indices, int num_sequences,
+                                           int max_seq_len, int channels, int width, int dilation,
+                                           int use_initial_state, int silu, int dtype,
+                                           void* stream) {
+  if (dilation == 1) {
+    return velos_causal_conv1d(x, x_stride, weight, out_q, out_k, out_v, cq, ck, pool, cu_seqlens,
+                               state_indices, num_sequences, max_seq_len, channels, width,
+                               use_initial_state, silu, dtype, stream);
+  }
+  if (width < 1 || width > kMaxConvWidth || dilation < 1) return kErrConvWidth;
+  if ((int64_t)(width - 1) * dilation > kMaxDilatedStateLen) return kErrConvWidth;
+  if (num_sequences == 0 || channels == 0) return 0;
+  const dim3 grid((unsigned)blocks_for(channels, kConvThreads),
+                  (unsigned)(max_seq_len > 0 ? blocks_for(max_seq_len, kConvTile) : 1),
+                  (unsigned)num_sequences);
+  return by_dtype(dtype, [&](auto* tag) {
+    using E = std::remove_pointer_t<decltype(tag)>;
+    causal_conv1d_dilated_kernel<E><<<grid, kConvThreads, 0, (cudaStream_t)stream>>>(
+        (const E*)x, x_stride, (const E*)weight, (E*)out_q, (E*)out_k, (E*)out_v, cq, ck,
+        (E*)pool, cu_seqlens, state_indices, channels, width, dilation, use_initial_state, silu);
     return (int)cudaGetLastError();
   });
 }

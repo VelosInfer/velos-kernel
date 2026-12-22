@@ -18,7 +18,7 @@ use hal_api::error::{KernelError, Result};
 use hal_api::memory::{Allocation, DeviceAllocator, MemoryInfo, MemoryKind};
 use hal_api::tensor::DevicePtr;
 
-use crate::error::map_driver;
+use crate::error::{check, map_driver};
 
 /// cuMemAlloc guarantees at least this alignment (texture/base alignment).
 const CUDA_BASE_ALIGN: usize = 256;
@@ -68,11 +68,32 @@ impl DeviceAllocator for CudaAllocator {
                 unsafe { result::malloc_sync(bytes) }.map_err(|e| map_driver(OP, e))?
             }
             MemoryKind::HostPinned => {
-                // Page-locked host memory, DMA-capable (MemoryKind docs).
+                // Page-locked, DMA-capable host memory mapped into the device UVA
+                // address space so kernels can gather directly (e.g. offloaded PLE).
                 let ptr = unsafe {
-                    result::malloc_host(bytes, sys::CU_MEMHOSTALLOC_PORTABLE)
+                    result::malloc_host(
+                        bytes,
+                        sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
+                    )
                 }
                 .map_err(|e| map_driver(OP, e))?;
+                let mut dptr: sys::CUdeviceptr = 0;
+                if let Err(err) = check(OP, unsafe {
+                    sys::cuMemHostGetDevicePointer_v2(&mut dptr, ptr, 0)
+                }) {
+                    let _ = unsafe { result::free_host(ptr) };
+                    return Err(err);
+                }
+                if dptr as u64 != ptr as u64 {
+                    let _ = unsafe { result::free_host(ptr) };
+                    return Err(KernelError::UnsupportedConfig {
+                        op: OP,
+                        detail: format!(
+                            "host-pinned allocation is not UVA-identical (host={:#x}, device={:#x})",
+                            ptr as u64, dptr as u64
+                        ),
+                    });
+                }
                 ptr as u64
             }
             // `MemoryKind` is non-exhaustive; anything we do not explicitly
@@ -117,6 +138,60 @@ impl DeviceAllocator for CudaAllocator {
             }
         }
         Ok(())
+    }
+
+    unsafe fn register_host_memory(&self, ptr: *mut u8, size: usize) -> Result<DevicePtr> {
+        const OP: &str = "register_host_memory";
+        if ptr.is_null() || size == 0 {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: format!(
+                    "host memory range must be non-null and non-empty (ptr={ptr:p}, size={size})"
+                ),
+            });
+        }
+        self.bind(OP)?;
+        // SAFETY: caller guarantees `[ptr, ptr + size)` is valid, OS-page-aligned
+        // host memory kept mapped until `unregister_host_memory` succeeds.
+        check(OP, unsafe {
+            sys::cuMemHostRegister_v2(
+                ptr.cast(),
+                size,
+                sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP,
+            )
+        })?;
+        let mut dptr: sys::CUdeviceptr = 0;
+        if let Err(err) = check(OP, unsafe {
+            sys::cuMemHostGetDevicePointer_v2(&mut dptr, ptr.cast(), 0)
+        }) {
+            let _ = unsafe { sys::cuMemHostUnregister(ptr.cast()) };
+            return Err(err);
+        }
+        if dptr as u64 != ptr as u64 {
+            let _ = unsafe { sys::cuMemHostUnregister(ptr.cast()) };
+            return Err(KernelError::UnsupportedConfig {
+                op: OP,
+                detail: format!(
+                    "registered host memory is not UVA-identical (host={:#x}, device={:#x})",
+                    ptr as u64, dptr as u64
+                ),
+            });
+        }
+        Ok(DevicePtr { base: ptr as u64, byte_offset: 0 })
+    }
+
+    unsafe fn unregister_host_memory(&self, ptr: *mut u8) -> Result<()> {
+        const OP: &str = "unregister_host_memory";
+        if ptr.is_null() {
+            return Err(KernelError::InvalidArgument {
+                op: OP,
+                detail: "host memory pointer must be non-null".into(),
+            });
+        }
+        self.bind(OP)?;
+        // SAFETY: caller guarantees `ptr` was registered with this allocator and
+        // no in-flight stream operation still references it.
+        check(OP, unsafe { sys::cuMemHostUnregister(ptr.cast()) })
     }
 
     fn preferred_alignment(&self) -> usize {

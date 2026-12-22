@@ -33,4 +33,25 @@ impl Executor {
                 .rope(q_out, k_out, q, k, pos_ids, params, &self.launch_ctx())
         })
     }
+
+    /// Forwards to
+    /// [`PositionOps::rope_single`](crate::ops::position::PositionOps::rope_single)
+    /// on the bound stream and workspace.
+    pub fn rope_single(
+        &self,
+        out: TensorMut<'_>,
+        input: TensorRef<'_>,
+        pos_ids: TensorRef<'_>,
+        params: RopeParams,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "out", desc: out.desc },
+            Operand { name: "input", desc: input.desc },
+            Operand { name: "pos_ids", desc: pos_ids.desc },
+        ];
+        self.intercept("rope_single", &operands, || {
+            self.kernels()
+                .rope_single(out, input, pos_ids, params, &self.launch_ctx())
+        })
+    }
 }

@@ -54,6 +54,7 @@ use core::any::Any;
 
 use crate::error::Result;
 use crate::memory::Workspace;
+use crate::ops::position::RopeParams;
 use crate::stream::{LaunchCtx, LaunchInfo};
 use crate::tensor::{DevicePtr, TensorMut, TensorRef};
 
@@ -325,6 +326,97 @@ pub trait AttentionPrepared: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Operands for [`AttentionOps::qsa_compress_k_append`].
+///
+/// Compresses completed groups of `compress_ratio` raw indexer keys into the
+/// paged compressed-K cache (f32 mean rounded to activation dtype, then
+/// GemmaRMSNorm with `1 + k_norm_weight`, then RoPE at the group's first token
+/// position), carrying partial group tails in `tail_k_pool` / `tail_pos_pool`.
+pub struct QsaCompressKArgs<'a> {
+    /// Raw indexer keys, contiguous `[T, D_idx]`, `F32`, `F16`, or `Bf16`.
+    pub k_raw: TensorRef<'a>,
+    /// Sequence-local / RoPE token positions, contiguous `[T]`, `I32`.
+    pub positions: TensorRef<'a>,
+    /// GemmaRMSNorm weight (`1 + w`), contiguous `[D_idx]`, same dtype as `k_raw`.
+    pub k_norm_weight: TensorRef<'a>,
+    /// Variance epsilon for GemmaRMSNorm.
+    pub eps: f32,
+    /// RoPE configuration applied to each compressed key at its group start position.
+    pub rope: RopeParams,
+    /// Number of tokens compressed into one block (`G >= 2`, e.g. `4` in Qwen4).
+    pub compress_ratio: u32,
+    /// Ragged batch and compressed-K pool block table (`page_size = units_per_page`).
+    pub ragged: PagedRagged<'a>,
+    /// Compressed-K pool base tensor (same dtype as `k_raw`; indexed via `comp_k_strides`).
+    pub comp_k_cache: TensorMut<'a>,
+    /// `[page_stride, slot_stride]` in elements for `comp_k_cache`.
+    pub comp_k_strides: [i64; 2],
+    /// Pending tail key buffer `[pool_size, G - 1, D_idx]`, same dtype as `k_raw`.
+    pub tail_k_pool: TensorMut<'a>,
+    /// Pending tail position buffer `[pool_size, G - 1]`, `I32`.
+    pub tail_pos_pool: TensorMut<'a>,
+    /// `[num_sequences]` tail slot indices, device buffer of `I32` (`PAD_STATE_SLOT = -1` skipped).
+    pub tail_slots: DevicePtr,
+    /// Host copy of `tail_slots`.
+    pub tail_slots_host: &'a [i32],
+    /// Number of slabs in `tail_k_pool` / `tail_pos_pool`.
+    pub pool_size: u32,
+}
+
+/// Operands for [`AttentionOps::qsa_indexer_select`].
+///
+/// Scores completed compressed-K blocks for each query token and writes the
+/// top `block_budget` block indices (or `0..num_complete` padded with `-1` when
+/// `num_complete <= block_budget`). Ties are broken by smaller block index.
+pub struct QsaIndexerSelectArgs<'a> {
+    /// Normed and RoPE-rotated indexer queries, contiguous `[T, H_idx, D_idx]`, `F32`, `F16`, or `Bf16`.
+    pub q: TensorRef<'a>,
+    /// Sequence-local token positions, contiguous `[T]`, `I32`.
+    pub positions: TensorRef<'a>,
+    /// Ragged batch and compressed-K pool block table (`page_size = units_per_page`).
+    pub ragged: PagedRagged<'a>,
+    /// Compressed-K pool base tensor (same dtype as `q`; indexed via `comp_k_strides`).
+    pub comp_k_cache: TensorRef<'a>,
+    /// `[page_stride, slot_stride]` in elements for `comp_k_cache`.
+    pub comp_k_strides: [i64; 2],
+    /// Output selected block indices, contiguous `[T, block_budget]`, `I32` (`-1` = invalid).
+    pub out_blocks: TensorMut<'a>,
+    /// Number of tokens per compressed block (`G >= 2`).
+    pub compress_ratio: u32,
+    /// Maximum number of compressed blocks selected per query token (`>= 1`).
+    pub block_budget: u32,
+}
+
+/// Operands for [`AttentionOps::qsa_sparse_paged_attention`].
+///
+/// Computes online-softmax GQA in f32 over the tokens belonging to each query's
+/// `selected_blocks` (each expanding to `compress_ratio` consecutive tokens)
+/// plus the incomplete causal tail `[num_complete * G, positions[t] + 1)`.
+pub struct QsaSparseAttentionArgs<'a> {
+    /// Queries, contiguous `[T, H_q, D]`, `F32`, `F16`, or `Bf16`.
+    pub q: TensorRef<'a>,
+    /// Sequence-local token positions, contiguous `[T]`, `I32`.
+    pub positions: TensorRef<'a>,
+    /// Selected compressed block indices, contiguous `[T, block_budget]`, `I32` (`-1` = invalid).
+    pub selected_blocks: TensorRef<'a>,
+    /// Ragged batch and full KV pool block table.
+    pub ragged: PagedRagged<'a>,
+    /// Full KV key cache base tensor (same dtype as `q`).
+    pub k_cache: TensorRef<'a>,
+    /// Full KV value cache base tensor (same dtype as `q`).
+    pub v_cache: TensorRef<'a>,
+    /// `[page, slot, head]` element strides of `k_cache`.
+    pub k_strides: [i64; 3],
+    /// `[page, slot, head]` element strides of `v_cache`.
+    pub v_strides: [i64; 3],
+    /// Attention output, contiguous `[T, H_q, D]`, same dtype as `q`.
+    pub out: TensorMut<'a>,
+    /// Number of tokens per compressed block (`G >= 2`).
+    pub compress_ratio: u32,
+    /// Softmax scale; `0.0` (or non-positive) defaults to `1 / sqrt(D)`.
+    pub sm_scale: f32,
+}
+
 /// Fused attention operations.
 ///
 /// Backends that do not implement the group still implement these methods and
@@ -399,6 +491,31 @@ pub trait AttentionOps {
         data: &PagedPrefillData<'_>,
         prepared: &dyn AttentionPrepared,
         ws: PagedAttnWorkspace<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Compresses completed `compress_ratio`-token blocks of raw indexer keys
+    /// into the paged compressed-K cache and updates each sequence's pending
+    /// tail state pool. Sequences with `PAD_STATE_SLOT` are skipped.
+    fn qsa_compress_k_append(
+        &self,
+        args: QsaCompressKArgs<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Scores completed compressed-K blocks for each query token and selects
+    /// up to `block_budget` block indices into `args.out_blocks`.
+    fn qsa_indexer_select(
+        &self,
+        args: QsaIndexerSelectArgs<'_>,
+        lc: &LaunchCtx<'_>,
+    ) -> Result<LaunchInfo>;
+
+    /// Sparse grouped-query attention over the tokens in `args.selected_blocks`
+    /// plus each token's incomplete causal tail.
+    fn qsa_sparse_paged_attention(
+        &self,
+        args: QsaSparseAttentionArgs<'_>,
         lc: &LaunchCtx<'_>,
     ) -> Result<LaunchInfo>;
 }

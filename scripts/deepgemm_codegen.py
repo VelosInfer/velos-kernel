@@ -45,6 +45,7 @@ import sys
 DEFAULT_PROBLEMS = (
     "gate_up:1024:2048:256,down:2048:512:256,"
     "gate_up_tp2:512:2048:256,down_tp2:2048:256:256,"
+    "gate_up_tp4:256:2048:256,down_tp4:2048:128:256,"
     "test_gate_up:256:256:8,test_down:256:128:8"
 )
 # Dense (num_groups == 1) GEMMs: the model's plain projections. Seeded from

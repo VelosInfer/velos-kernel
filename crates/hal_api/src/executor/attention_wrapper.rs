@@ -7,7 +7,8 @@ use super::Executor;
 use crate::error::Result;
 use crate::ops::attention::{
     AttentionPrepared, PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedPrefillData,
-    PagedPrefillLimits, PagedPrefillShape, PagedRagged, ShapeFingerprint,
+    PagedPrefillLimits, PagedPrefillShape, PagedRagged, QsaCompressKArgs, QsaIndexerSelectArgs,
+    QsaSparseAttentionArgs, ShapeFingerprint,
 };
 use crate::stream::LaunchInfo;
 use crate::trace::Operand;
@@ -134,6 +135,60 @@ impl Executor {
         self.intercept("paged_prefill", &operands, || {
             self.kernels()
                 .paged_prefill(shape, ragged, data, prepared, ws, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`AttentionOps::qsa_compress_k_append`](crate::ops::attention::AttentionOps::qsa_compress_k_append)
+    /// on the bound stream and workspace.
+    pub fn qsa_compress_k_append(&self, args: QsaCompressKArgs<'_>) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "k_raw", desc: args.k_raw.desc },
+            Operand { name: "positions", desc: args.positions.desc },
+            Operand { name: "k_norm_weight", desc: args.k_norm_weight.desc },
+            Operand { name: "comp_k_cache", desc: args.comp_k_cache.desc },
+            Operand { name: "tail_k_pool", desc: args.tail_k_pool.desc },
+            Operand { name: "tail_pos_pool", desc: args.tail_pos_pool.desc },
+        ];
+        self.intercept("qsa_compress_k_append", &operands, || {
+            self.kernels()
+                .qsa_compress_k_append(args, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`AttentionOps::qsa_indexer_select`](crate::ops::attention::AttentionOps::qsa_indexer_select)
+    /// on the bound stream and workspace.
+    pub fn qsa_indexer_select(&self, args: QsaIndexerSelectArgs<'_>) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "q", desc: args.q.desc },
+            Operand { name: "positions", desc: args.positions.desc },
+            Operand { name: "comp_k_cache", desc: args.comp_k_cache.desc },
+            Operand { name: "out_blocks", desc: args.out_blocks.desc },
+        ];
+        self.intercept("qsa_indexer_select", &operands, || {
+            self.kernels().qsa_indexer_select(args, &self.launch_ctx())
+        })
+    }
+
+    /// Forwards to
+    /// [`AttentionOps::qsa_sparse_paged_attention`](crate::ops::attention::AttentionOps::qsa_sparse_paged_attention)
+    /// on the bound stream and workspace.
+    pub fn qsa_sparse_paged_attention(
+        &self,
+        args: QsaSparseAttentionArgs<'_>,
+    ) -> Result<LaunchInfo> {
+        let operands = [
+            Operand { name: "q", desc: args.q.desc },
+            Operand { name: "positions", desc: args.positions.desc },
+            Operand { name: "selected_blocks", desc: args.selected_blocks.desc },
+            Operand { name: "k_cache", desc: args.k_cache.desc },
+            Operand { name: "v_cache", desc: args.v_cache.desc },
+            Operand { name: "out", desc: args.out.desc },
+        ];
+        self.intercept("qsa_sparse_paged_attention", &operands, || {
+            self.kernels()
+                .qsa_sparse_paged_attention(args, &self.launch_ctx())
         })
     }
 }
