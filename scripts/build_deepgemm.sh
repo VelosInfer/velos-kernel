@@ -156,10 +156,11 @@ mkdir -p "$GEN_DIR"
 
 # 6. Compile the heuristic probe. Host-side C++ that links the header-only
 #    get_best_config<SM90ArchSpec>; -O1 keeps constexpr-heavy cutlass headers
-#    fast to compile. No device code is emitted, but the deep_gemm/cutlass
-#    headers demand the sm_90a gencode + relaxed constexpr to parse.
+#    fast to compile. PyTorch >= 2.10 ATen headers require C++20; the emitted
+#    device variants below are torch-free and stay on C++17. No device code is
+#    emitted here, but deep_gemm/cutlass headers demand sm_90a + relaxed constexpr.
 echo "   nvcc dg_heuristic_probe.cu"
-nvcc -std=c++17 -O1 --expt-relaxed-constexpr --expt-extended-lambda \
+nvcc -std=c++20 -O1 --expt-relaxed-constexpr --expt-extended-lambda \
   -gencode "arch=compute_${SM}a,code=sm_${SM}a" \
   -D_GLIBCXX_USE_CXX11_ABI="$TORCH_ABI" \
   -I "$DG" -I "$DG/deep_gemm/include" -I "$CUT" \
@@ -197,10 +198,28 @@ compile() {  # compile <src> <obj>
   OBJS+=("$2")
 }
 
+JOBS="${DEEPGEMM_JOBS:-1}"
 shopt -s nullglob
-for cu in "$GEN_DIR"/*.cu; do
-  compile "$cu" "${cu%.cu}.o"
-done
+if [ "$JOBS" -gt 1 ]; then
+  PIDS=()
+  for cu in "$GEN_DIR"/*.cu; do
+    obj="${cu%.cu}.o"
+    OBJS+=("$obj")
+    compile "$cu" "$obj" &
+    PIDS+=($!)
+    if [ "${#PIDS[@]}" -ge "$JOBS" ]; then
+      wait "${PIDS[0]}"
+      PIDS=("${PIDS[@]:1}")
+    fi
+  done
+  for pid in "${PIDS[@]}"; do
+    wait "$pid"
+  done
+else
+  for cu in "$GEN_DIR"/*.cu; do
+    compile "$cu" "${cu%.cu}.o"
+  done
+fi
 shopt -u nullglob
 compile "$CSRC" "$GEN_DIR/deepgemm_ffi.o"
 
